@@ -1,0 +1,23 @@
+//! `sfoltire-core` — pure, I/O-free domain logic.
+//!
+//! Everything in this crate is deterministic, synchronous and free of database or
+//! network access, which makes it cheap to unit-test exhaustively. The gateway
+//! crate composes these pieces around PostgreSQL and the local model services.
+
+pub mod adapters;
+pub mod canonical;
+pub mod fusion;
+pub mod graph;
+pub mod refold;
+pub mod semantic;
+pub mod types;
+
+pub use adapters::{ReasoningAdapter, ReasoningStyle};
+pub use canonical::{
+    canonicalize_terminal, strip_hanzi, summarize_json_array, truncate_chars, CanonicalOptions,
+};
+pub use fusion::{rrf_fuse, WeightedRanking};
+pub use graph::{personalized_pagerank, CodeGraph, PprConfig};
+pub use refold::{plan_refold, FoldingDecision, RefoldConfig, RefoldInput};
+pub use semantic::{cosine, estimate_tokens, mmr_select, Segmenter, SemanticLoop};
+pub use types::{BlockKind, FoldedBlock};

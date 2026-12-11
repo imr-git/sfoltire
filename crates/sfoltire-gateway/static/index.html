@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>sfoltire · context gateway</title>
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="progress" class="progress" aria-hidden="true"><i></i></div>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">s</span>
+      <div>
+        <h1>sfoltire</h1>
+        <p class="tagline">context gateway · episodic memory</p>
+      </div>
+    </div>
+    <div class="status" id="status-pills" aria-label="Subsystem status"></div>
+    <div class="actions">
+      <label class="field inline">Project
+        <select id="project-select" title="Project namespace used for indexing, search, reports and sessions"></select>
+      </label>
+      <button id="run-diagnostics" class="primary" title="Run a live non-destructive self-check of PostgreSQL HNSW, Harrier embeddings (:8082), TabbyAPI (:8080) and hybrid 4-way RRF search">Run Live Self-Check</button>
+      <button id="generate-report" title="Download a self-contained Markdown report summarizing live DB stats, active flags, recent session token/cache savings and Truth Ledger entries">Generate Report</button>
+      <button id="toggle-theme" title="Switch between dark and light UI themes" aria-label="Toggle theme">◐</button>
+      <label class="toggle" title="Automatically poll health, sessions and blocks every 15s while this tab is visible"><input type="checkbox" id="auto-refresh" title="Automatically poll health, sessions and blocks every 15s while this tab is visible"> Auto</label>
+      <span id="live-status" class="live" title="Last successful refresh timestamp; hover the dot for stream state"><i></i><span>live</span></span>
+    </div>
+  </header>
+
+  <nav class="flags" id="flag-badges" aria-label="Active flags"></nav>
+
+  <nav class="tabs" id="tabs" role="tablist">
+    <button data-tab="sessions" class="active" role="tab" title="Sessions, per-turn telemetry and folded history">Sessions &amp; ReFold</button>
+    <button data-tab="search" role="tab" title="Hybrid lexical, vector, trigram and PPR search">Hybrid Search</button>
+    <button data-tab="truth" role="tab" title="Bi-temporal fact ledger with supersede and stale propagation">Truth Ledger</button>
+  </nav>
+
+  <main>
+    <section id="tab-sessions" class="tab active">
+      <div class="grid two">
+        <article class="panel">
+          <div class="panel-head">
+            <h2>Sessions</h2>
+            <div class="row">
+              <select id="clear-days" aria-label="Clear sessions older than" title="Delete only sessions whose last activity is older than this">
+                <option value="7">&gt; 7 days</option>
+                <option value="30">&gt; 30 days</option>
+                <option value="90">&gt; 90 days</option>
+                <option value="0">all time</option>
+              </select>
+              <button id="clear-sessions" class="danger" title="Delete sessions in this project older than the selected age; messages cascade with them">Clear Sessions</button>
+              <button id="refresh-sessions" title="Reload the session list and telemetry">Refresh</button>
+            </div>
+          </div>
+          <div id="sessions-table" class="table-wrap"><div class="empty">Loading…</div></div>
+          <div class="msg-header">
+            <h2 class="sub">Messages <span id="msg-count" class="muted"></span></h2>
+            <div class="row">
+              <button id="export-session-json" type="button" title="Export selected session as JSON with full messages, folded_blocks and telemetry">Export JSON</button>
+              <button id="export-session-md" type="button" title="Export selected session as Markdown with full messages, folded_blocks and telemetry">Export MD</button>
+            </div>
+          </div>
+          <div class="msg-filters">
+            <div id="msg-role-chips" class="chip-group" role="group" aria-label="Filter messages by role">
+              <button type="button" class="chip active" data-role="" title="Show messages from all roles">All</button>
+              <button type="button" class="chip" data-role="user" title="Show only user messages">user</button>
+              <button type="button" class="chip" data-role="assistant" title="Show only assistant messages">assistant</button>
+              <button type="button" class="chip" data-role="tool" title="Show only tool output messages">tool</button>
+            </div>
+            <label class="toggle" title="Show only messages that were folded/pruned by ReFold"><input type="checkbox" id="msg-only-pruned"> Only pruned</label>
+            <input id="msg-search" class="msg-search" type="search" placeholder="Filter messages…" title="Quick inline text search over loaded messages (content, reasoning, folded mem_id/path)">
+          </div>
+          <div id="messages" class="scrollbox muted">Select a session.</div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <h2>Recent blocks</h2>
+            <div class="row">
+              <select id="block-kind" aria-label="Block kind" title="Filter recent blocks by source kind">
+                <option value="">all kinds</option>
+                <option value="read">read</option>
+                <option value="bash">bash</option>
+                <option value="think">think</option>
+                <option value="prose">prose</option>
+                <option value="tool">tool</option>
+                <option value="folded">folded</option>
+              </select>
+              <button id="refresh-blocks" title="Reload recent memory blocks for this project">Refresh</button>
+              <button id="reindex-project" class="primary" title="Re-scan the registered watch root for this project; refresh read blocks, code_edges and embeddings">Re-index Project</button>
+            </div>
+          </div>
+          <div id="blocks-table" class="table-wrap"><div class="empty">Loading…</div></div>
+        </article>
+      </div>
+    </section>
+
+    <section id="tab-search" class="tab">
+      <form id="search-form" class="panel form-grid">
+        <label class="field span-2">Query
+          <input id="search-query" type="text" placeholder="how does the loop breaker distill reasoning?" required>
+        </label>
+        <label class="field">Project
+          <input id="search-project" type="text" placeholder="sfoltire">
+        </label>
+        <label class="field">top_k
+          <input id="search-top-k" type="number" min="1" max="100" value="10">
+        </label>
+        <label class="field">source_kinds
+          <input id="search-kinds" type="text" placeholder="read,prose,think">
+        </label>
+        <label class="field">path_prefix
+          <input id="search-prefix" type="text" placeholder="crates/">
+        </label>
+        <label class="toggle inline"><input id="search-ppr" type="checkbox" checked> include_ppr</label>
+        <button type="submit" class="primary" title="Run hybrid search: lexical, vector, trigram and personalized pagerank fused with RRF">Search</button>
+      </form>
+      <div id="search-results" class="results muted">Run a query to see the four-way fusion.</div>
+    </section>
+
+    <section id="tab-truth" class="tab">
+      <div class="grid two">
+        <article class="panel">
+          <div class="panel-head">
+            <h2>Truth Ledger</h2>
+            <button id="refresh-truth" title="Reload facts from the truth ledger">Refresh</button>
+          </div>
+          <form id="truth-filter" class="form-grid compact">
+            <label class="field">subject
+              <input id="truth-subject" type="text" placeholder="(all subjects)">
+            </label>
+            <label class="field">status
+              <select id="truth-status">
+                <option value="">all</option>
+                <option value="VERIFIED_TRUE">VERIFIED_TRUE</option>
+                <option value="FALSIFIED">FALSIFIED</option>
+                <option value="SUPERSEDED">SUPERSEDED</option>
+                <option value="STALE">STALE</option>
+                <option value="CLAIMED">CLAIMED</option>
+              </select>
+            </label>
+            <label class="field">limit
+              <input id="truth-limit" type="number" min="1" max="500" value="100">
+            </label>
+            <button type="submit" title="Apply subject, status and limit filters">Filter</button>
+          </form>
+          <div id="truth-table" class="table-wrap"><div class="empty">Loading…</div></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head"><h2>Report Fact</h2></div>
+          <form id="report-form" class="form-grid">
+            <label class="field">subject
+              <input id="report-subject" type="text" required placeholder="crates/foo/src/lib.rs">
+            </label>
+            <label class="field">predicate
+              <input id="report-predicate" type="text" required placeholder="implements">
+            </label>
+            <label class="field span-2">value (JSON)
+              <textarea id="report-value" rows="4" required placeholder='{ "what": "personalized pagerank" }'></textarea>
+            </label>
+            <label class="field">truth_status
+              <select id="report-status">
+                <option value="CLAIMED">CLAIMED</option>
+                <option value="VERIFIED_TRUE">VERIFIED_TRUE</option>
+                <option value="FALSIFIED">FALSIFIED</option>
+              </select>
+            </label>
+            <label class="field">evidence_type
+              <input id="report-evidence-type" type="text" value="manual">
+            </label>
+            <label class="field span-2">depends_on_paths (comma separated)
+              <input id="report-paths" type="text" placeholder="crates/foo/src/lib.rs, README.md">
+            </label>
+            <label class="field span-2">evidence_ref
+              <input id="report-evidence-ref" type="text" placeholder="cargo test graph">
+            </label>
+            <button type="submit" class="primary" title="Store this claim in the truth ledger">Report</button>
+          </form>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <div id="modal-root"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

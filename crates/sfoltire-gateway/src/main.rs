@@ -1,0 +1,456 @@
+//! `sfoltire` CLI.
+//!
+//! ```text
+//! sfoltire serve    # axum proxy + memory API on 127.0.0.1:8083
+//! sfoltire mcp      # MCP server over stdio
+//! sfoltire migrate  # apply SQL migrations
+//! sfoltire index    # tree-sitter index of a project into memory
+//! sfoltire watch    # incremental reindex while you edit
+//! sfoltire query    # hybrid search from the terminal
+//! sfoltire bench    # synthetic retrieval benchmark
+//! ```
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use rmcp::ServiceExt;
+use sfoltire_gateway::config::Config;
+use sfoltire_gateway::db::store;
+use sfoltire_gateway::mcp_server::SfoltireMcp;
+use sfoltire_gateway::proxy;
+use sfoltire_gateway::service::SearchRequest;
+use sfoltire_gateway::{bench, indexer, watch, Gateway, GatewayError};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "sfoltire",
+    version,
+    about = "Context Gateway & Episodic Memory daemon (PostgreSQL + pgvector + tree-sitter)"
+)]
+struct Cli {
+    /// Log filter (tracing EnvFilter syntax).
+    #[arg(
+        long,
+        global = true,
+        env = "SFOLTIRE_LOG",
+        default_value = "sfoltire_gateway=info,tower_http=warn"
+    )]
+    log: String,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the HTTP proxy and memory API.
+    Serve {
+        /// Override the listen address (default 127.0.0.1:8083).
+        #[arg(long)]
+        bind: Option<String>,
+        /// Skip applying migrations at start-up.
+        #[arg(long)]
+        no_migrate: bool,
+        /// Follow this directory and reindex changed files incrementally.
+        /// Repeatable. `DIR:PROJECT` targets a specific project; a bare `DIR`
+        /// uses `SFOLTIRE_PROJECT`. `SFOLTIRE_WATCH` accepts a comma-separated
+        /// list of the same specs.
+        #[arg(long)]
+        watch: Vec<PathBuf>,
+    },
+    /// Apply database migrations and exit.
+    Migrate,
+    /// Index a project with tree-sitter.
+    Index {
+        /// Project root to scan.
+        root: PathBuf,
+        /// Project namespace (defaults to SFOLTIRE_PROJECT).
+        #[arg(long)]
+        project: Option<String>,
+        /// Only record memory; do not call the CPU embedder.
+        #[arg(long)]
+        no_embed: bool,
+        /// Delete existing memory for the project first.
+        #[arg(long)]
+        prune: bool,
+    },
+    /// Follow a project root and reindex changed files incrementally.
+    Watch {
+        /// Project root to watch.
+        root: PathBuf,
+        /// Project namespace (defaults to SFOLTIRE_PROJECT).
+        #[arg(long)]
+        project: Option<String>,
+        /// Do not call the CPU embedder.
+        #[arg(long)]
+        no_embed: bool,
+        /// Quiet period before a batch is processed.
+        #[arg(long, default_value_t = 300)]
+        debounce_ms: u64,
+        /// Skip the initial full scan and only follow new events.
+        #[arg(long)]
+        no_initial: bool,
+    },
+    /// Serve the MCP tools over stdio.
+    Mcp,
+    /// Hybrid search from the terminal.
+    Query {
+        /// Query text.
+        query: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        top_k: usize,
+        /// Comma-separated source kinds (read,bash,think,prose,tool,folded).
+        #[arg(long)]
+        kinds: Option<String>,
+        #[arg(long)]
+        path_prefix: Option<String>,
+        /// Print the full JSON response instead of a table.
+        #[arg(long)]
+        json: bool,
+        /// Do not use Personalized PageRank.
+        #[arg(long)]
+        no_ppr: bool,
+    },
+    /// Synthetic retrieval benchmark (P50/P95 per leg).
+    Bench {
+        #[arg(long, default_value_t = 5_000)]
+        rows: usize,
+        #[arg(long, default_value_t = 50)]
+        iterations: usize,
+        #[arg(long, default_value_t = 10)]
+        top_k: usize,
+        #[arg(long)]
+        project: Option<String>,
+        /// Keep the synthetic rows after the run.
+        #[arg(long)]
+        keep: bool,
+        /// Emit the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let is_mcp = matches!(cli.command, Command::Mcp);
+    init_tracing(&cli.log, is_mcp);
+
+    if let Err(e) = run(cli).await {
+        tracing::error!(error = %e, "sfoltire failed");
+        eprintln!("sfoltire: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn init_tracing(filter: &str, stderr_only: bool) {
+    let env_filter =
+        EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("sfoltire_gateway=info"));
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_target(true);
+    // MCP speaks JSON-RPC on stdout; any log line there breaks the protocol.
+    if stderr_only {
+        builder.with_writer(std::io::stderr).init();
+    } else {
+        builder.init();
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), GatewayError> {
+    let mut cfg = Config::from_env()?;
+
+    match cli.command {
+        Command::Migrate => {
+            let pool = store::connect(&cfg.database_url, 2).await?;
+            store::migrate(&pool).await?;
+            println!("migrations applied to {}", mask_url(&cfg.database_url));
+        }
+
+        Command::Serve {
+            bind,
+            no_migrate,
+            watch: watch_root,
+        } => {
+            if let Some(bind) = bind {
+                cfg.bind = bind
+                    .parse()
+                    .map_err(|e| GatewayError::Config(format!("--bind {bind:?}: {e}")))?;
+            }
+            if !no_migrate {
+                let pool = store::connect(&cfg.database_url, 2).await?;
+                store::migrate(&pool).await?;
+            }
+            let gateway = Gateway::connect(cfg.clone()).await?;
+
+            let mut specs: Vec<String> = watch_root
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if let Ok(list) = std::env::var("SFOLTIRE_WATCH") {
+                specs.extend(
+                    list.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            for spec in specs {
+                let target = watch::parse_target(&spec, &cfg.project);
+                let root = target.root.canonicalize().unwrap_or(target.root.clone());
+                if !root.is_dir() {
+                    return Err(GatewayError::Config(format!(
+                        "--watch is not a directory: {}",
+                        root.display()
+                    )));
+                }
+                gateway.register_watch_root(&target.project, root.to_string_lossy().into_owned());
+                let mut opts = watch::WatchOptions::new(root.clone(), target.project.clone());
+                opts.debounce = std::time::Duration::from_millis(300);
+                let watcher_gateway = gateway.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = watch::follow(watcher_gateway, opts).await {
+                        tracing::error!(error = %e, "filesystem watcher stopped");
+                    }
+                });
+            }
+            let app = proxy::router(gateway.clone());
+            let listener = tokio::net::TcpListener::bind(cfg.bind)
+                .await
+                .map_err(|e| GatewayError::Config(format!("bind {}: {e}", cfg.bind)))?;
+            tracing::info!(
+                addr = %cfg.bind,
+                upstream = %cfg.upstream_url,
+                embed = %cfg.embed_url,
+                project = %cfg.project,
+                watch_roots = ?gateway.watch_roots(),
+                "sfoltire listening"
+            );
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+                .map_err(|e| GatewayError::Config(format!("server error: {e}")))?;
+        }
+
+        Command::Index {
+            root,
+            project,
+            no_embed,
+            prune,
+        } => {
+            let gateway = Gateway::connect(cfg.clone()).await?;
+            store::migrate(&gateway.pool).await?;
+            let project = project.unwrap_or_else(|| cfg.project.clone());
+            let mut req = indexer::IndexRequest::new(root.clone(), project.clone());
+            req.embed = !no_embed;
+            req.prune = prune;
+            let report = indexer::index_project(&gateway, &req).await?;
+            println!(
+                "indexed {project}: {} files, {} symbols, {} blocks, {} edges, {} embedded, {} skipped, {:.1} MiB in {:.2}s",
+                report.files,
+                report.symbols,
+                report.blocks,
+                report.edges,
+                report.embedded,
+                report.skipped,
+                report.bytes as f64 / (1024.0 * 1024.0),
+                report.elapsed_ms as f64 / 1000.0,
+            );
+        }
+
+        Command::Watch {
+            root,
+            project,
+            no_embed,
+            debounce_ms,
+            no_initial,
+        } => {
+            let gateway = Gateway::connect(cfg.clone()).await?;
+            store::migrate(&gateway.pool).await?;
+            let project = project.unwrap_or_else(|| cfg.project.clone());
+            let mut opts = watch::WatchOptions::new(root, project.clone());
+            opts.debounce = std::time::Duration::from_millis(debounce_ms.max(50));
+            opts.embed = !no_embed;
+            println!(
+                "watching {} as project {project} (debounce {} ms)",
+                opts.root.display(),
+                opts.debounce.as_millis()
+            );
+            let run = async {
+                if no_initial {
+                    watch::follow(gateway, opts).await
+                } else {
+                    watch::run(gateway, opts).await
+                }
+            };
+            tokio::select! {
+                result = run => result?,
+                _ = shutdown_signal() => {}
+            }
+        }
+
+        Command::Mcp => {
+            let gateway = Gateway::connect(cfg.clone()).await?;
+            store::migrate(&gateway.pool).await?;
+            let service = SfoltireMcp::new(gateway)
+                .serve(rmcp::transport::stdio())
+                .await
+                .map_err(|e| GatewayError::Config(format!("mcp initialize failed: {e}")))?;
+            tracing::info!("sfoltire MCP server ready on stdio");
+            let _ = service.waiting().await;
+        }
+
+        Command::Query {
+            query,
+            project,
+            top_k,
+            kinds,
+            path_prefix,
+            json,
+            no_ppr,
+        } => {
+            let gateway = Gateway::connect(cfg.clone()).await?;
+            let project = project.unwrap_or_else(|| cfg.project.clone());
+            let hits = gateway
+                .search(SearchRequest {
+                    query: query.clone(),
+                    project: Some(project.clone()),
+                    top_k: Some(top_k),
+                    source_kinds: kinds.map(|k| {
+                        k.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    }),
+                    path_prefix,
+                    include_ppr: !no_ppr,
+                })
+                .await?;
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "query": query,
+                        "project": project,
+                        "hits": hits,
+                    }))?
+                );
+            } else {
+                println!("{} hit(s) in {project} for {query:?}", hits.len());
+                for (i, hit) in hits.iter().enumerate() {
+                    let location = if hit.symbol.is_empty() {
+                        format!("{}:{}-{}", hit.path, hit.line_start, hit.line_end)
+                    } else {
+                        format!(
+                            "{}::{} ({}:{}-{})",
+                            hit.path, hit.symbol, hit.path, hit.line_start, hit.line_end
+                        )
+                    };
+                    println!(
+                        "{:>2}. {:.4}  {}  [{}]  {}",
+                        i + 1,
+                        hit.score,
+                        hit.mem_id,
+                        hit.source_kind,
+                        location
+                    );
+                    println!(
+                        "    fts={:?} trgm={:?} vec={:?} ppr={:?}",
+                        hit.signals.fts, hit.signals.trgm, hit.signals.vector, hit.signals.ppr
+                    );
+                    for line in hit.excerpt.lines().take(2) {
+                        println!("    {line}");
+                    }
+                }
+            }
+        }
+
+        Command::Bench {
+            rows,
+            iterations,
+            top_k,
+            project,
+            keep,
+            json,
+        } => {
+            let gateway = Gateway::connect(cfg.clone()).await?;
+            store::migrate(&gateway.pool).await?;
+            let opts = bench::BenchOptions {
+                project: project.unwrap_or_else(|| "bench".to_string()),
+                rows,
+                iterations,
+                top_k,
+                keep_data: keep,
+            };
+            let report = bench::run(&gateway, &opts).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "bench project={} rows={} edges={} iterations={} top_k={} dim={}",
+                    report.project,
+                    report.rows,
+                    report.edges,
+                    report.iterations,
+                    report.top_k,
+                    report.embedding_dim
+                );
+                println!(
+                    "{:<24} {:>8} {:>8} {:>8} {:>8} {:>8}",
+                    "leg", "mean", "p50", "p95", "min", "max"
+                );
+                for (leg, lat) in &report.leg_latency {
+                    println!(
+                        "{:<24} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3}",
+                        leg, lat.mean_ms, lat.p50_ms, lat.p95_ms, lat.min_ms, lat.max_ms
+                    );
+                }
+                println!("(all values in milliseconds)");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("shutdown signal received");
+}
+
+/// Keep credentials out of logs.
+fn mask_url(url: &str) -> String {
+    match url.rsplit_once('@') {
+        Some((_, host)) => format!("***@{host}"),
+        None => url.to_string(),
+    }
+}
+
+// `Arc` is used by the HTTP router's state; keep the import meaningful if the
+// router signature changes.
+#[allow(dead_code)]
+fn _assert_state_is_cloneable(gateway: Gateway) -> Arc<Gateway> {
+    Arc::new(gateway)
+}
