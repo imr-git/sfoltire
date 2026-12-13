@@ -470,3 +470,45 @@ summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .ctx-menu-btn:hover { background: color-mix(in srgb, var(--accent) 16%, var(--panel-2)); }
 .ctx-menu-btn.danger { color: var(--bad); }
 .ctx-menu-sep { height: 1px; background: var(--line); margin: 3px 4px; }
+
+/* ── Live Context Window Meter & Trajectory Chart ────────────────────────── */
+.ctx-cell-wrap { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 3px; min-width: 112px; }
+.ctx-cell-line { display: inline-flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; }
+.ctx-mini-bar {
+  width: 100%; height: 5px; border-radius: 2px;
+  background: var(--bg-soft); border: 1px solid var(--line); overflow: hidden;
+}
+.ctx-mini-fill { display: block; height: 100%; background: var(--good); transition: width 0.2s ease; }
+.ctx-mini-fill.warn { background: var(--warn); }
+.ctx-mini-fill.bad { background: var(--bad); }
+.compaction-chip {
+  font-size: 10.5px; padding: 0 4px; border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--accent-2) 55%, var(--line));
+  color: var(--accent-2); background: color-mix(in srgb, var(--accent-2) 12%, transparent);
+}
+.ctx-panel {
+  margin-top: 12px; padding: 10px 12px; border-radius: 5px;
+  border: 1px solid var(--line); background: var(--panel-2);
+}
+.ctx-panel-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 12px;
+}
+.ctx-kpis {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+  gap: 7px; margin-bottom: 8px;
+}
+.ctx-kpi {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 6px 9px;
+}
+.ctx-kpi-label { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.ctx-kpi-val { font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 1px; }
+.ctx-kpi-sub { font-size: 11px; color: var(--muted); }
+.ctx-chart-wrap { width: 100%; overflow-x: auto; }
+.ctx-chart {
+  width: 100%; height: 158px; display: block;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 4px;
+}
+.ctx-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11px; color: var(--muted); margin-top: 6px; }
+.ctx-dot { cursor: pointer; transition: r 0.12s ease; }
+.ctx-dot:hover { r: 6; }

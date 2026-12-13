@@ -76,8 +76,9 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/sessions/{id}/messages", get(session_messages))
         .route("/v1/blocks", get(list_blocks))
         .route("/v1/blocks/{mem_id}", delete(delete_block))
-        .route("/v1/diagnostics", post(diagnostics))
+        .route("/v1/diagnostics", get(diagnostics).post(diagnostics))
         .route("/v1/search", post(search))
+        .route("/v1/inspect", post(inspect_code))
         .route("/v1/memory/{mem_id}", get(recall))
         .route("/v1/truth", get(truth_get).post(truth_report))
         .route("/v1/truth/{id}", delete(truth_delete))
@@ -162,6 +163,7 @@ async fn health(State(gw): State<Gateway>) -> Response {
         upstream_model,
         upstream_max_ctx,
         embed_tel,
+        syntax_counts,
     ) = tokio::join!(
         introspect::pending_embeddings(&gw.pool, &project),
         introspect::pending_embeddings_global(&gw.pool),
@@ -171,7 +173,9 @@ async fn health(State(gw): State<Gateway>) -> Response {
         cached_upstream_model(&gw),
         gw.upstream_max_ctx(),
         gw.embed_telemetry(false),
+        introspect::syntax_error_counts(&gw.pool, Some(&project)),
     );
+    let (syntax_error_files, syntax_errors) = syntax_counts.unwrap_or((0, 0));
     let pending_project = pending_project.unwrap_or(-1);
     let pending_global = pending_global.unwrap_or(pending_project);
     let embed_queues = embed_queues.unwrap_or_default();
@@ -225,6 +229,12 @@ async fn health(State(gw): State<Gateway>) -> Response {
                 "dim": cfg.embed_dim,
                 "storage_dim": crate::embed::PG_EMBED_DIM,
                 "model": embed_tel.model,
+                "configured_model": embed_tel.configured_model,
+                "resolved_model": embed_tel.resolved_model,
+                "model_family": embed_tel.model_family,
+                "space_signature": embed_tel.space_signature,
+                "last_error": embed_tel.last_error,
+                "failed_batches": embed_tel.gateway_failed_batches,
                 "runtime": embed_tel.runtime,
                 "device": embed_tel.device,
                 "threads": embed_tel.threads,
@@ -250,7 +260,15 @@ async fn health(State(gw): State<Gateway>) -> Response {
             "db_size_bytes": db_size,
             "reasoning_adapter": gw.adapter.name(),
             "project": cfg.project,
-            "memory": { "blocks": blocks, "embeddings": embeddings, "edges": edges },
+            "memory": {
+                "blocks": blocks,
+                "embeddings": embeddings,
+                "edges": edges,
+                "syntax_error_files": syntax_error_files,
+                "syntax_errors": syntax_errors,
+            },
+            "syntax_error_files": syntax_error_files,
+            "syntax_errors": syntax_errors,
             "active_flags": {
                 "refold_stride": cfg.refold.stride,
                 "pending_max_chars": cfg.refold.pending_max_chars,
@@ -258,6 +276,7 @@ async fn health(State(gw): State<Gateway>) -> Response {
                 "refold_low_pct": cfg.refold.target_low_pct,
                 "admission_crush_chars": cfg.refold.admission_crush_chars,
                 "tail_truth": cfg.tail_truth,
+                "preserve_prefix_below_watermark": cfg.preserve_prefix_below_watermark,
                 "tail_recall_chars": cfg.tail_recall_chars,
                 "query_guard": cfg.refold.query_guard,
                 "query_guard_graph": cfg.refold.query_guard_graph,
@@ -266,7 +285,11 @@ async fn health(State(gw): State<Gateway>) -> Response {
                 "length_rescue": cfg.length_rescue,
                 "clean_alias": cfg.clean_alias,
                 "contract_guard": cfg.contract_guard,
+                "syntax_alerts": cfg.syntax_alerts,
                 "max_body_mb": cfg.max_body_mb,
+                "keep_recent_visuals": cfg.keep_recent_visuals,
+                "max_video_tokens": cfg.max_video_tokens,
+                "max_image_edge": cfg.max_image_edge,
                 "watch_roots": gw.watch_roots(),
             },
         })),
@@ -353,11 +376,12 @@ fn round4(value: f64) -> f64 {
 /// embedding, one upstream metadata call, one hybrid search. Nothing is
 /// written, so `truth_facts` and `memory_blocks` are untouched.
 async fn diagnostics(State(gw): State<Gateway>) -> Response {
-    let (postgres, harrier, tabby, search) = tokio::join!(
+    let (postgres, harrier, tabby, search, privacy_audit) = tokio::join!(
         postgres_diagnostics(&gw),
         harrier_diagnostics(&gw),
         tabby_diagnostics(&gw),
         search_diagnostics(&gw),
+        introspect::privacy_audit(&gw.pool),
     );
     let ok = postgres.0 && harrier.0 && tabby.0 && search.0;
     let status = if ok {
@@ -367,6 +391,10 @@ async fn diagnostics(State(gw): State<Gateway>) -> Response {
     } else {
         "down"
     };
+    let privacy_json = match privacy_audit {
+        Ok(report) => serde_json::to_value(report).unwrap_or_else(|_| json!({ "ok": false })),
+        Err(e) => json!({ "clean": false, "error": e.to_string() }),
+    };
     Json(json!({
         "status": status,
         "ok": ok,
@@ -374,6 +402,7 @@ async fn diagnostics(State(gw): State<Gateway>) -> Response {
         "harrier": harrier.1,
         "tabby": tabby.1,
         "search": search.1,
+        "privacy_audit": privacy_json,
     }))
     .into_response()
 }
@@ -746,6 +775,14 @@ async fn reembed_project(
         .into_response())
 }
 
+async fn inspect_code(
+    State(gw): State<Gateway>,
+    Json(req): Json<introspect::CodeInspectRequest>,
+) -> Result<Response, GatewayError> {
+    let out = gw.code_inspect(req).await?;
+    Ok(Json(out).into_response())
+}
+
 async fn project_graph_info(
     State(gw): State<Gateway>,
     Path(project): Path<String>,
@@ -1064,10 +1101,15 @@ async fn chat_completions(
     let is_tool_continuation = body
         .get("messages")
         .and_then(|m| m.as_array())
-        .and_then(|a| a.last())
-        .and_then(|m| m.get("role"))
-        .and_then(|r| r.as_str())
-        == Some("tool");
+        .is_some_and(|a| {
+            !a.is_empty()
+                && (a
+                    .last()
+                    .and_then(|m| m.get("role"))
+                    .and_then(|r| r.as_str())
+                    == Some("tool")
+                    || crate::service::is_synthetic_tool_user_message(a, a.len() - 1))
+        });
 
     let allowed_media_roots: Vec<std::path::PathBuf> = if gw.config().index_allowlist.is_empty() {
         gw.watch_roots()
@@ -1077,9 +1119,56 @@ async fn chat_completions(
     } else {
         gw.config().index_allowlist.clone()
     };
+    let max_ctx_tokens = gw.upstream_max_ctx().await.unwrap_or(131_072);
+    let reserve_out = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let video_count = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .map(|msgs| {
+            msgs.iter()
+                .filter_map(|m| m.get("content").and_then(|c| c.as_array()))
+                .flat_map(|parts| parts.iter())
+                .filter(|p| {
+                    matches!(
+                        p.get("type").and_then(|t| t.as_str()),
+                        Some("video_url" | "video")
+                    )
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    let available_context_tokens = if video_count > 0 {
+        let msgs_slice = body
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let est_tokens = crate::service::estimate_messages_prompt_chars(msgs_slice) / 3;
+        let used_plus_reserved = est_tokens.saturating_add(reserve_out.min(max_ctx_tokens / 3));
+        (max_ctx_tokens
+            .saturating_sub(used_plus_reserved)
+            .saturating_mul(3)
+            / (4 * video_count))
+            .max(360)
+    } else {
+        max_ctx_tokens / 2
+    };
+    let media_opts = crate::media::MultimodalNormalizeOptions {
+        max_video_tokens: gw.config().max_video_tokens,
+        available_context_tokens,
+        max_image_edge: gw.config().max_image_edge,
+    };
     if let Some(messages_mut) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
-        let converted =
-            crate::media::normalize_multimodal_messages(messages_mut, &allowed_media_roots).await?;
+        let converted = crate::media::normalize_multimodal_messages_with_opts(
+            messages_mut,
+            &allowed_media_roots,
+            media_opts,
+        )
+        .await?;
         if converted > 0 {
             tracing::info!(
                 session = %session.id,
@@ -1545,7 +1634,7 @@ async fn distill_triggered(
         (Some(embedder), false) => {
             match tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                embedder.embed_query(user_text),
+                embedder.embed_query_general(user_text),
             )
             .await
             {
@@ -1675,24 +1764,40 @@ fn sse_response(content_type: String, body: Body) -> Result<Response, GatewayErr
         .map_err(|e| GatewayError::Config(format!("failed to build SSE response: {e}")))
 }
 
+fn extract_message_text(message: &Value) -> Option<String> {
+    match message.get("content") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(parts)) => Some(
+            parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => None,
+    }
+}
+
 fn last_user_text(body: &Value) -> String {
     let Some(messages) = body.get("messages").and_then(|m| m.as_array()) else {
         return String::new();
     };
-    for message in messages.iter().rev() {
-        if message.get("role").and_then(|r| r.as_str()) != Some("user") {
+    for idx in (0..messages.len()).rev() {
+        let message = &messages[idx];
+        if message.get("role").and_then(|r| r.as_str()) != Some("user")
+            || crate::service::is_synthetic_tool_user_message(messages, idx)
+        {
             continue;
         }
-        match message.get("content") {
-            Some(Value::String(s)) => return s.clone(),
-            Some(Value::Array(parts)) => {
-                return parts
-                    .iter()
-                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+        if let Some(text) = extract_message_text(message) {
+            return text;
+        }
+    }
+    for message in messages.iter().rev() {
+        if message.get("role").and_then(|r| r.as_str()) == Some("user") {
+            if let Some(text) = extract_message_text(message) {
+                return text;
             }
-            _ => {}
         }
     }
     String::new()

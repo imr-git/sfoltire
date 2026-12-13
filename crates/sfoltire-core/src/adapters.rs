@@ -4,7 +4,7 @@
 //!
 //! | provider | mechanism |
 //! |---|---|
-//! | Qwen 3 | ` thinking … </think>` inline tags |
+//! | Qwen 3 | `<think>…</think>` inline tags |
 //! | Qwen / R1 style | `Thinking Process:` prose prefix in text |
 //! | DeepSeek | JSON field `reasoning_content` next to `content` |
 //!
@@ -19,7 +19,7 @@ use serde_json::Value as JsonValue;
 pub enum ReasoningStyle {
     /// No reasoning observed.
     None,
-    /// ` think`-style inline tags.
+    /// `<think>`-style inline tags.
     InlineTags,
     /// `reasoning_content`-style JSON sibling field.
     JsonField,
@@ -116,33 +116,41 @@ pub trait ReasoningAdapter: Send + Sync {
     }
 }
 
-/// Extract the *first* balanced `open … close` region. Unclosed tags swallow the
-/// rest of the content (that is what a truncated stream looks like).
+/// Extract one or more consecutive *leading* `open … close` regions.
+///
+/// Only matches when the trimmed content starts with `open` so code blocks or
+/// prose later in the message mentioning `<think>` literally are never stripped.
+/// An unclosed leading tag swallows the rest of the content (truncated stream).
 fn extract_tagged(content: &str, open: &str, close: &str) -> Option<Extracted> {
-    let start = content.find(open)?;
-    let after_open = start + open.len();
-    let (reasoning, body_end, tail_start) = match content[after_open..].find(close) {
-        Some(rel) => {
-            let end = after_open + rel;
-            (&content[after_open..end], start, Some(end + close.len()))
-        }
-        None => (&content[after_open..], start, None),
-    };
+    let mut rest = content.trim_start();
+    if !rest.starts_with(open) {
+        return None;
+    }
 
-    let mut body = String::new();
-    body.push_str(content[..body_end].trim_end());
-    if let Some(ts) = tail_start {
-        let tail = content[ts..].trim_start();
-        if !tail.is_empty() {
-            if !body.is_empty() {
-                body.push('\n');
+    let mut reasoning_parts: Vec<&str> = Vec::new();
+    while let Some(after_open) = rest.strip_prefix(open) {
+        match after_open.find(close) {
+            Some(rel) => {
+                let piece = after_open[..rel].trim();
+                if !piece.is_empty() {
+                    reasoning_parts.push(piece);
+                }
+                rest = after_open[rel + close.len()..].trim_start();
             }
-            body.push_str(tail);
+            None => {
+                let piece = after_open.trim();
+                if !piece.is_empty() {
+                    reasoning_parts.push(piece);
+                }
+                rest = "";
+                break;
+            }
         }
     }
+
     Some(Extracted {
-        reasoning: Some(reasoning.trim().to_string()),
-        body,
+        reasoning: Some(reasoning_parts.join("\n\n")),
+        body: rest.to_string(),
         style: ReasoningStyle::InlineTags,
     })
 }
@@ -198,7 +206,7 @@ impl ReasoningAdapter for QwenAdapter {
     }
     fn inline_tags(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            (" thinking", "</think>"),
+            ("<think>", "</think>"),
             ("<thinking>", "</thinking>"),
             ("<|begin_of_thought|>", "<|end_of_thought|>"),
         ]
@@ -218,7 +226,7 @@ impl ReasoningAdapter for DeepSeekAdapter {
         "deepseek"
     }
     fn inline_tags(&self) -> &'static [(&'static str, &'static str)] {
-        &[(" thinking", "</think>"), ("<thought>", "</thought>")]
+        &[("<think>", "</think>"), ("<thought>", "</thought>")]
     }
     fn json_fields(&self) -> &'static [&'static str] {
         &["reasoning_content", "reasoning"]
@@ -232,7 +240,7 @@ impl ReasoningAdapter for GenericAdapter {
         "generic"
     }
     fn inline_tags(&self) -> &'static [(&'static str, &'static str)] {
-        &[(" thinking", "</think>")]
+        &[("<think>", "</think>")]
     }
     fn json_fields(&self) -> &'static [&'static str] {
         &["reasoning_content"]
@@ -300,22 +308,55 @@ mod tests {
     }
 
     #[test]
-    fn unclosed_tag_swallows_rest() {
+    fn qwen_think_tag_extracts_reasoning_and_preserves_code() {
+        let a = QwenAdapter;
+        let got = a.extract("<think>step 1\nstep 2</think>\n\nfn main() {}");
+        assert_eq!(got.style, ReasoningStyle::InlineTags);
+        assert_eq!(got.reasoning.as_deref(), Some("step 1\nstep 2"));
+        assert_eq!(got.body, "fn main() {}");
+    }
+
+    #[test]
+    fn unclosed_leading_think_swallows_rest() {
         let a = QwenAdapter;
         let got = a.extract("before </think>after");
         assert!(got.reasoning.is_none());
 
-        let got = a.extract("answer  thinkingstill going");
-        assert_eq!(got.reasoning.as_deref(), Some("still going"));
-        assert_eq!(got.body, "answer");
+        let got = a.extract("<think>partial chain of thought...");
+        assert_eq!(got.style, ReasoningStyle::InlineTags);
+        assert_eq!(
+            got.reasoning.as_deref(),
+            Some("partial chain of thought...")
+        );
+        assert_eq!(got.body, "");
     }
 
     #[test]
-    fn balanced_tag_only_once() {
+    fn consecutive_leading_think_tags_are_extracted_together() {
         let a = QwenAdapter;
-        let got = a.extract("a  thinkingr1</think> b  thinkingr2</think> c");
-        assert_eq!(got.reasoning.as_deref(), Some("r1"));
-        assert_eq!(got.body, "a\nb  thinkingr2</think> c");
+        let got = a.extract("<think>r1</think>\n<think>r2</think>\nvisible answer");
+        assert_eq!(got.reasoning.as_deref(), Some("r1\n\nr2"));
+        assert_eq!(got.body, "visible answer");
+    }
+
+    #[test]
+    fn inline_think_literal_in_code_is_not_stripped() {
+        let a = QwenAdapter;
+        let code = "let tag = \"<think>...</think>\";\nfn ok() {}";
+        let got = a.extract(code);
+        assert_eq!(got.style, ReasoningStyle::None);
+        assert!(got.reasoning.is_none());
+        assert_eq!(got.body, code);
+    }
+
+    #[test]
+    fn leading_think_preserves_later_think_in_code_fence() {
+        let a = QwenAdapter;
+        let raw = "<think>thought</think>\n```rust\nlet t = \"<think></think>\";\n```";
+        let got = a.extract(raw);
+        assert_eq!(got.style, ReasoningStyle::InlineTags);
+        assert_eq!(got.reasoning.as_deref(), Some("thought"));
+        assert_eq!(got.body, "```rust\nlet t = \"<think></think>\";\n```");
     }
 
     #[test]
@@ -343,12 +384,12 @@ mod tests {
     fn json_field_with_tagged_content_strips_both() {
         let mut msg = serde_json::json!({
             "role": "assistant",
-            "content": "keep  thinkinginner</think> removed",
+            "content": "<think>inner</think> kept",
             "reasoning_content": "field reasoning"
         });
         let got = QwenAdapter.extract_json(&mut msg).unwrap();
         assert_eq!(got.reasoning.as_deref(), Some("field reasoning"));
-        assert_eq!(msg["content"], "keep\nremoved");
+        assert_eq!(msg["content"], "kept");
     }
 
     #[test]

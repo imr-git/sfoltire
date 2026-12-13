@@ -468,7 +468,7 @@ pub async fn hybrid_search_with_truth(
                 score *= 0.58;
             }
         }
-        let mut excerpt = make_excerpt(block, 700);
+        let mut excerpt = make_excerpt(block, &params.query, 700);
         let mut folded_summary = block.folded_summary.clone();
         let mut truth_status = None;
         let mut truth_note = None;
@@ -526,8 +526,10 @@ async fn load_project_truth_facts(
                valid_from, invalidated_at, created_at
         FROM truth_facts
         WHERE ($1 = '*' OR project = $1)
-        ORDER BY created_at DESC, id DESC
-        LIMIT 500
+        ORDER BY (invalidated_at IS NULL AND truth_status IN ('VERIFIED_TRUE', 'FALSIFIED')) DESC,
+                 created_at DESC,
+                 id DESC
+        LIMIT 1000
         "#,
     )
     .bind(project)
@@ -692,7 +694,7 @@ fn matching_active_truth_facts(
 ) -> Vec<TruthFact> {
     let query_tokens: Vec<String> = query
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '/')
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().to_lowercase())
         .filter(|s| s.chars().count() >= 3)
         .collect();
     let hit_paths: HashSet<&str> = hits
@@ -738,7 +740,7 @@ fn matching_active_truth_facts(
                     .map(|d| d.join(" "))
                     .unwrap_or_default()
             )
-            .to_ascii_lowercase();
+            .to_lowercase();
             query_tokens.iter().any(|tok| hay.contains(tok))
         })
         .cloned()
@@ -765,7 +767,7 @@ pub async fn matching_tail_truth_facts(
     }
     let query_tokens: Vec<String> = query
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '/')
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().to_lowercase())
         .filter(|s| s.chars().count() >= 3)
         .collect();
 
@@ -810,7 +812,7 @@ pub async fn matching_tail_truth_facts(
                 .map(|d| d.join(" "))
                 .unwrap_or_default()
         )
-        .to_ascii_lowercase();
+        .to_lowercase();
         if query_tokens.iter().any(|tok| hay.contains(tok)) {
             out.push(f.clone());
             if out.len() >= limit {
@@ -834,31 +836,35 @@ fn escape_like_prefix(value: &str) -> String {
     out
 }
 
-fn make_excerpt(block: &MemoryBlock, max_chars: usize) -> String {
+fn make_excerpt(block: &MemoryBlock, query: &str, max_chars: usize) -> String {
     // Prefer the real content: a filename-shaped summary tells the caller
-    // nothing about the match, while a bounded snippet of the block does.
+    // nothing about the match, while a query-aware snippet locates exact lines.
     let source = if block.raw_content.trim().is_empty() {
         &block.folded_summary
     } else {
         &block.raw_content
     };
+    if !query.trim().is_empty() && source.chars().count() > max_chars {
+        let targeted = crate::service::extract_relevant_snippet(source, query, max_chars);
+        if !targeted.trim().is_empty() {
+            return targeted;
+        }
+    }
     let mut out = String::with_capacity(max_chars.min(source.len()));
+    let mut chars_so_far = 0usize;
     for line in source.lines() {
-        if out.len() >= max_chars {
+        if chars_so_far >= max_chars {
             break;
         }
         if !out.is_empty() {
             out.push('\n');
+            chars_so_far += 1;
         }
         out.push_str(line);
+        chars_so_far += line.chars().count();
     }
-    if out.chars().count() > max_chars {
-        let mut cut = max_chars;
-        while cut > 0 && !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.truncate(cut);
-        out.push('…');
+    if chars_so_far > max_chars {
+        return format!("{}…", sfoltire_core::truncate_chars(&out, max_chars));
     }
     out
 }

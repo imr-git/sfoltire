@@ -21,6 +21,7 @@ pub struct SseTelemetry {
     usage: Option<Value>,
     timings: Option<Value>,
     saw_tool_calls: bool,
+    tool_calls: Vec<(String, String)>,
     finish_reason: Option<String>,
     saw_done: bool,
     bytes: usize,
@@ -154,13 +155,36 @@ impl SseTelemetry {
                     self.content.push_str(text);
                 }
             }
-            if source
-                .get("tool_calls")
-                .and_then(|t| t.as_array())
-                .is_some_and(|arr| !arr.is_empty())
-            {
-                self.mark_first_token();
-                self.saw_tool_calls = true;
+            if let Some(arr) = source.get("tool_calls").and_then(|t| t.as_array()) {
+                if !arr.is_empty() {
+                    self.mark_first_token();
+                    self.saw_tool_calls = true;
+                    for tc in arr {
+                        let idx = tc
+                            .get("index")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0)
+                            .min(15) as usize;
+                        if self.tool_calls.len() <= idx {
+                            self.tool_calls
+                                .resize_with(idx + 1, || (String::new(), String::new()));
+                        }
+                        if let Some(name) = tc.pointer("/function/name").and_then(|v| v.as_str()) {
+                            if !name.is_empty() {
+                                self.tool_calls[idx].0 = name.to_string();
+                            }
+                        }
+                        if let Some(args_piece) =
+                            tc.pointer("/function/arguments").and_then(|v| v.as_str())
+                        {
+                            let buf = &mut self.tool_calls[idx].1;
+                            if buf.len() < 220 && !args_piece.is_empty() {
+                                let rem = 220usize.saturating_sub(buf.len());
+                                buf.push_str(sfoltire_core::truncate_chars(args_piece, rem));
+                            }
+                        }
+                    }
+                }
             }
             for field in ["reasoning_content", "reasoning"] {
                 if let Some(text) = source.get(field).and_then(|c| c.as_str()) {
@@ -201,8 +225,14 @@ impl SseTelemetry {
             }
         }
 
+        let content = if self.content.trim().is_empty() && !self.tool_calls.is_empty() {
+            format_tool_calls_preview(&self.tool_calls)
+        } else {
+            self.content
+        };
+
         SseSummary {
-            content: self.content,
+            content,
             reasoning: self.reasoning,
             usage,
             saw_done: self.saw_done,
@@ -210,6 +240,42 @@ impl SseTelemetry {
             chunks: self.chunks,
         }
     }
+}
+
+/// Build a concise human-readable `[tool_call: name(args)]` preview for
+/// tool-only assistant turns (stored strictly for DB/UI observability).
+pub fn format_tool_calls_preview(calls: &[(String, String)]) -> String {
+    let valid: Vec<(&str, &str)> = calls
+        .iter()
+        .filter(|(name, args)| !name.trim().is_empty() || !args.trim().is_empty())
+        .map(|(n, a)| {
+            (
+                if n.trim().is_empty() {
+                    "tool"
+                } else {
+                    n.trim()
+                },
+                a.as_str(),
+            )
+        })
+        .collect();
+    if valid.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    for (name, args) in valid.iter().take(3) {
+        let compact: String = args.split_whitespace().collect::<Vec<_>>().join(" ");
+        let preview = sfoltire_core::truncate_chars(&compact, 120);
+        if preview.is_empty() {
+            lines.push(format!("[tool_call: {name}()]"));
+        } else {
+            lines.push(format!("[tool_call: {name}({preview})]"));
+        }
+    }
+    if valid.len() > 3 {
+        lines.push(format!("[+{} more tool_calls]", valid.len() - 3));
+    }
+    lines.join("\n")
 }
 
 /// Merge a second upstream stream's `usage` onto the first one.
@@ -316,6 +382,22 @@ mod tests {
         tel.feed(b"{\"content\":\"x\"}}]}\n");
         let summary = tel.finish();
         assert_eq!(summary.content, "x");
+    }
+
+    #[test]
+    fn synthesizes_tool_call_preview_when_stream_content_is_empty() {
+        let mut tel = SseTelemetry::new();
+        tel.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"comm\"}}]}}]}\n");
+        tel.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"and\\\":\\\"ls -la\\\"}\"}}]}}],\"finish_reason\":\"tool_calls\"}\n");
+        tel.feed(b"data: [DONE]\n");
+        assert!(tel.has_visible_or_tool_output());
+        let summary = tel.finish();
+        assert!(
+            summary.content.starts_with("[tool_call: bash("),
+            "{}",
+            summary.content
+        );
+        assert!(summary.content.contains("ls -la"), "{}", summary.content);
     }
 
     #[test]

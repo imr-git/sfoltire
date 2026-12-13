@@ -125,16 +125,21 @@ impl NewMemoryBlock {
         let mut s = String::with_capacity(
             self.path.len() + self.symbol.len() + self.folded_summary.len() + 64,
         );
-        if !self.path.is_empty() {
+        let summary = self.folded_summary.trim();
+        let include_path = !self.path.is_empty() && !summary.contains(&self.path);
+        let include_symbol = !self.symbol.is_empty()
+            && !summary.starts_with(&self.symbol)
+            && !summary.contains(&format!(" {}", self.symbol));
+        if include_path {
             s.push_str(&self.path);
             s.push('\n');
         }
-        if !self.symbol.is_empty() {
+        if include_symbol {
             s.push_str(&self.symbol);
             s.push('\n');
         }
-        if !self.folded_summary.is_empty() {
-            s.push_str(&self.folded_summary);
+        if !summary.is_empty() {
+            s.push_str(summary);
             s.push('\n');
         }
         s.push_str(self.raw_content.as_str());
@@ -350,5 +355,17 @@ mod tests {
             block("fn main() {}").text_for_embedding(),
             "src/lib.rs\nf\nsummary\nfn main() {}"
         );
+    }
+
+    #[test]
+    fn embedding_text_avoids_redundant_path_and_symbol_headers() {
+        let mut blk = block("pub fn prune_chat() {}");
+        blk.path = "src/service.rs".into();
+        blk.symbol = "prune_chat".into();
+        blk.folded_summary = "function prune_chat — src/service.rs:10-20".into();
+        let txt = blk.text_for_embedding();
+        assert!(txt.starts_with("function prune_chat — src/service.rs:10-20\n"));
+        assert_eq!(txt.matches("src/service.rs").count(), 1);
+        assert_eq!(txt.matches("prune_chat").count(), 2);
     }
 }

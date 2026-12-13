@@ -15,7 +15,8 @@ pub mod types;
 
 pub use adapters::{ReasoningAdapter, ReasoningStyle};
 pub use canonical::{
-    canonicalize_terminal, strip_hanzi, summarize_json_array, truncate_chars, CanonicalOptions,
+    canonicalize_terminal, sanitize_json_nuls, strip_hanzi, strip_nul, summarize_json_array,
+    truncate_chars, CanonicalOptions,
 };
 pub use contracts::{
     check_code_syntax, collapse_box_runs, detect_identifier_drift, expand_live_macros,
@@ -23,6 +24,6 @@ pub use contracts::{
 };
 pub use fusion::{rrf_fuse, WeightedRanking};
 pub use graph::{personalized_pagerank, CodeGraph, PprConfig};
-pub use refold::{plan_refold, FoldingDecision, RefoldConfig, RefoldInput};
+pub use refold::{is_error_signal_line, plan_refold, FoldingDecision, RefoldConfig, RefoldInput};
 pub use semantic::{cosine, estimate_tokens, mmr_select, Segmenter, SemanticLoop};
 pub use types::{BlockKind, FoldedBlock};

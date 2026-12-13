@@ -76,24 +76,65 @@ pub struct ParsedCall {
     pub line: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHeritage {
+    pub child: String,
+    pub parent: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyntaxDiagnostic {
+    pub line: usize,
+    pub col: usize,
+    pub kind: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParsedFile {
     pub symbols: Vec<ParsedSymbol>,
     pub imports: Vec<ParsedImport>,
     pub calls: Vec<ParsedCall>,
+    pub inherits: Vec<ParsedHeritage>,
+    pub syntax_errors: Vec<SyntaxDiagnostic>,
+    pub line_count: usize,
 }
 
+const MAX_SYNTAX_DIAGNOSTICS_PER_FILE: usize = 5;
+
 pub fn parse(language: Language, source: &str) -> ParsedFile {
+    let line_count = if source.is_empty() {
+        0
+    } else {
+        source.lines().count()
+    };
     let mut parser = tree_sitter::Parser::new();
     let ts_language = language.ts_language();
     if parser.set_language(&ts_language).is_err() {
-        return ParsedFile::default();
+        return ParsedFile {
+            line_count,
+            ..Default::default()
+        };
     }
     let Some(tree) = parser.parse(source, None) else {
-        return ParsedFile::default();
+        return ParsedFile {
+            line_count,
+            ..Default::default()
+        };
     };
-    let mut out = ParsedFile::default();
-    walk(tree.root_node(), source.as_bytes(), language, &mut out, 0);
+    let mut out = ParsedFile {
+        line_count,
+        ..Default::default()
+    };
+    walk(
+        tree.root_node(),
+        source.as_bytes(),
+        language,
+        &mut out,
+        0,
+        false,
+    );
     out
 }
 
@@ -103,10 +144,51 @@ fn walk(
     language: Language,
     out: &mut ParsedFile,
     depth: usize,
+    in_error: bool,
 ) {
     if depth > 200 {
         return;
     }
+
+    let is_err = node.is_error();
+    let is_miss = node.is_missing();
+    if (is_miss || (is_err && !in_error))
+        && out.syntax_errors.len() < MAX_SYNTAX_DIAGNOSTICS_PER_FILE
+    {
+        let pos = node.start_position();
+        let line = pos.row + 1;
+        let col = pos.column + 1;
+        if !out
+            .syntax_errors
+            .iter()
+            .any(|d| d.line == line && d.col == col)
+        {
+            let (kind, message) = if is_miss {
+                ("missing".to_string(), format!("missing {}", node.kind()))
+            } else {
+                let first_line = text(node, source)
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let snippet: String = first_line.chars().take(60).collect();
+                let msg = if snippet.is_empty() {
+                    "unexpected syntax".to_string()
+                } else {
+                    format!("unexpected syntax near `{snippet}`")
+                };
+                ("error".to_string(), msg)
+            };
+            out.syntax_errors.push(SyntaxDiagnostic {
+                line,
+                col,
+                kind,
+                message,
+            });
+        }
+    }
+
     match node.kind() {
         "use_declaration" | "import_statement" | "import_from_statement" | "export_statement" => {
             collect_imports(node, source, language, out);
@@ -118,6 +200,13 @@ fn walk(
                     line: node.start_position().row + 1,
                 });
             }
+        }
+        "impl_item"
+        | "class_definition"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "interface_declaration" => {
+            collect_inherits(node, source, language, out);
         }
         _ => {}
     }
@@ -133,9 +222,148 @@ fn walk(
         });
     }
 
+    let next_in_error = in_error || is_err;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk(child, source, language, out, depth + 1);
+        walk(child, source, language, out, depth + 1, next_in_error);
+    }
+}
+
+fn trailing_ident(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let raw = text(node, source)?;
+    let no_generics = raw
+        .split('<')
+        .next()
+        .unwrap_or(raw)
+        .split('[')
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    let last = no_generics
+        .rsplit("::")
+        .next()
+        .unwrap_or(no_generics)
+        .rsplit('.')
+        .next()
+        .unwrap_or(no_generics)
+        .trim();
+    let first = last.chars().next()?;
+    if !first.is_alphabetic() && first != '_' {
+        return None;
+    }
+    if last.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        Some(last.to_string())
+    } else {
+        None
+    }
+}
+
+fn collect_inherits(
+    node: tree_sitter::Node,
+    source: &[u8],
+    language: Language,
+    out: &mut ParsedFile,
+) {
+    let line = node.start_position().row + 1;
+    match language {
+        Language::Rust if node.kind() == "impl_item" => {
+            if let (Some(tr), Some(ty)) = (
+                node.child_by_field_name("trait"),
+                node.child_by_field_name("type"),
+            ) {
+                if let (Some(parent), Some(child)) =
+                    (trailing_ident(tr, source), trailing_ident(ty, source))
+                {
+                    out.inherits.push(ParsedHeritage {
+                        child,
+                        parent,
+                        line,
+                    });
+                }
+            }
+        }
+        Language::Python if node.kind() == "class_definition" => {
+            let Some(child_node) = node.child_by_field_name("name") else {
+                return;
+            };
+            let Some(child) = trailing_ident(child_node, source) else {
+                return;
+            };
+            let Some(supers) = node.child_by_field_name("superclasses") else {
+                return;
+            };
+            let mut cur = supers.walk();
+            for base in supers.named_children(&mut cur) {
+                if base.kind() == "keyword_argument" {
+                    continue;
+                }
+                if let Some(parent) = trailing_ident(base, source) {
+                    out.inherits.push(ParsedHeritage {
+                        child: child.clone(),
+                        parent,
+                        line,
+                    });
+                }
+            }
+        }
+        Language::TypeScript | Language::Tsx | Language::JavaScript => {
+            let Some(child_node) = node.child_by_field_name("name") else {
+                return;
+            };
+            let Some(child) = trailing_ident(child_node, source) else {
+                return;
+            };
+            let mut cur = node.walk();
+            for child_node in node.children(&mut cur) {
+                if matches!(
+                    child_node.kind(),
+                    "class_heritage"
+                        | "extends_clause"
+                        | "implements_clause"
+                        | "extends_type_clause"
+                ) {
+                    collect_ts_heritage_parents(child_node, source, &child, line, out, 0);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_ts_heritage_parents(
+    node: tree_sitter::Node,
+    source: &[u8],
+    child_name: &str,
+    line: usize,
+    out: &mut ParsedFile,
+    depth: usize,
+) {
+    if depth > 6 {
+        return;
+    }
+    match node.kind() {
+        "type_arguments" | "arguments" => return,
+        "identifier" | "type_identifier" | "member_expression" | "nested_type_identifier" => {
+            if let Some(parent) = trailing_ident(node, source) {
+                if !out
+                    .inherits
+                    .iter()
+                    .any(|h| h.child == child_name && h.parent == parent && h.line == line)
+                {
+                    out.inherits.push(ParsedHeritage {
+                        child: child_name.to_string(),
+                        parent,
+                        line,
+                    });
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        collect_ts_heritage_parents(ch, source, child_name, line, out, depth + 1);
     }
 }
 
@@ -383,18 +611,39 @@ fn resolve_rust(from_path: &str, module: &str, all_paths: &[String]) -> Option<S
     if parts.is_empty() {
         return None;
     }
-    let base = parts.join("/");
-    let mut candidates = Vec::new();
-    let relative = dir.join(&base);
-    candidates.push(format!("{}.rs", relative.to_string_lossy()));
-    candidates.push(format!("{}/mod.rs", relative.to_string_lossy()));
-    candidates.push(format!("src/{}.rs", base));
-    candidates.push(format!("src/{}/mod.rs", base));
+    // Detect crate workspace prefix (`crates/foo/` in `crates/foo/src/...`).
+    let crate_src_prefix = from_path
+        .find("/src/")
+        .map(|idx| format!("{}/src", &from_path[..idx]))
+        .unwrap_or_else(|| "src".to_string());
 
-    candidates
-        .into_iter()
-        .map(|c| normalize_rel(&c))
-        .find(|c| all_paths.iter().any(|p| p == c))
+    // Try exact module path first, then fall back to parent module when the
+    // trailing segment imports an item (`use crate::base::Worker;`).
+    let slices: &[&[&str]] = if parts.len() > 1 {
+        &[parts.as_slice(), &parts[..parts.len() - 1]]
+    } else {
+        &[parts.as_slice()]
+    };
+    for slice in slices {
+        let base = slice.join("/");
+        let mut candidates = Vec::new();
+        let relative = dir.join(&base);
+        candidates.push(format!("{}.rs", relative.to_string_lossy()));
+        candidates.push(format!("{}/mod.rs", relative.to_string_lossy()));
+        candidates.push(format!("{crate_src_prefix}/{base}.rs"));
+        candidates.push(format!("{crate_src_prefix}/{base}/mod.rs"));
+        candidates.push(format!("src/{base}.rs"));
+        candidates.push(format!("src/{base}/mod.rs"));
+
+        if let Some(hit) = candidates
+            .into_iter()
+            .map(|c| normalize_rel(&c))
+            .find(|c| all_paths.iter().any(|p| p == c))
+        {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 fn resolve_python(from_path: &str, module: &str, all_paths: &[String]) -> Option<String> {
@@ -579,6 +828,16 @@ export interface Hit { id: string }
             ),
             None
         );
+        assert_eq!(
+            resolve_module(
+                "crates/core/src/lib.rs",
+                "crate::db::store::indexed_files",
+                &files,
+                Language::Rust
+            )
+            .as_deref(),
+            Some("crates/core/src/db/store.rs")
+        );
     }
 
     #[test]
@@ -641,5 +900,58 @@ export interface Hit { id: string }
     fn unknown_language_is_none() {
         assert!(Language::from_path(Path::new("a.txt")).is_none());
         assert_eq!(Language::from_path(Path::new("a.tsx")), Some(Language::Tsx));
+    }
+
+    #[test]
+    fn collects_syntax_diagnostics_and_heritage_edges() {
+        let valid_rs = "pub trait Runner { fn go(&self); }
+pub struct App;
+impl Runner for App { fn go(&self) {} }
+";
+        let ok = parse(Language::Rust, valid_rs);
+        assert!(ok.syntax_errors.is_empty(), "{:?}", ok.syntax_errors);
+        assert_eq!(ok.line_count, 3);
+        assert!(ok
+            .inherits
+            .iter()
+            .any(|h| h.child == "App" && h.parent == "Runner"));
+
+        let broken_rs = "pub fn broken(a: i32 {
+    let x = 1;
+";
+        let bad = parse(Language::Rust, broken_rs);
+        assert!(!bad.syntax_errors.is_empty(), "expected syntax error");
+        assert!(bad.syntax_errors.len() <= MAX_SYNTAX_DIAGNOSTICS_PER_FILE);
+
+        let py_src = "class Base: pass
+class Mixin: pass
+class Child(Base, pkg.Mixin):
+    pass
+";
+        let py = parse(Language::Python, py_src);
+        assert!(py.syntax_errors.is_empty(), "{:?}", py.syntax_errors);
+        assert!(py
+            .inherits
+            .iter()
+            .any(|h| h.child == "Child" && h.parent == "Base"));
+        assert!(py
+            .inherits
+            .iter()
+            .any(|h| h.child == "Child" && h.parent == "Mixin"));
+
+        let ts_src = "interface Printable { p(): void; }
+class Base {}
+class Widget extends Base implements Printable { p() {} }
+";
+        let ts = parse(Language::TypeScript, ts_src);
+        assert!(ts.syntax_errors.is_empty(), "{:?}", ts.syntax_errors);
+        assert!(ts
+            .inherits
+            .iter()
+            .any(|h| h.child == "Widget" && h.parent == "Base"));
+        assert!(ts
+            .inherits
+            .iter()
+            .any(|h| h.child == "Widget" && h.parent == "Printable"));
     }
 }

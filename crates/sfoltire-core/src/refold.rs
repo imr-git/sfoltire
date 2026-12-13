@@ -76,6 +76,9 @@ pub struct RefoldConfig {
     /// Pre-prefill admission crushing threshold (characters) for noisy `bash`
     /// logs and large JSON arrays. `0` disables admission crushing.
     pub admission_crush_chars: usize,
+    /// Maximum size (chars) for keeping the latest substantial `BlockKind::Prose`
+    /// working-state reply inline past `tail_horizon` (`0` disables the floor).
+    pub prose_floor_max_chars: usize,
 }
 
 impl Default for RefoldConfig {
@@ -98,6 +101,7 @@ impl Default for RefoldConfig {
             activate_pct: 0.45,
             target_low_pct: 0.25,
             admission_crush_chars: 4_000,
+            prose_floor_max_chars: 16_000,
         }
     }
 }
@@ -441,8 +445,20 @@ pub fn plan_refold_session(
     for (slot, indices) in by_kind.iter().enumerate() {
         let total = indices.len();
         let mut keep_count = total.min(keep);
+        // Working-state preservation: keep at least the latest substantial `Prose`
+        // assistant deliverable inline past `tail_horizon` unless it exceeds
+        // `prose_floor_max_chars`, so bursts of file reads never erase the active code state.
+        let min_keep = if slot == kind_slot(BlockKind::Prose)
+            && total > 0
+            && cfg.prose_floor_max_chars > 0
+            && inputs[indices[total - 1]].content.len() <= cfg.prose_floor_max_chars
+        {
+            1.min(keep)
+        } else {
+            0
+        };
         if tail_horizon > 0 {
-            while keep_count > 0 && indices[total - keep_count] < tail_horizon {
+            while keep_count > min_keep && indices[total - keep_count] < tail_horizon {
                 keep_count -= 1;
             }
         }
@@ -877,35 +893,39 @@ pub fn extract_summary(canonical: &str, budget: usize) -> String {
 }
 
 /// Keep structure-bearing lines: definitions, JSON keys, imports, errors.
+///
+/// Error-signal lines (`FAIL`, `FATAL`, `ERROR`, `ENOSPC`, tracebacks) are
+/// prioritized so leading `import` / `def` declarations never evict buried
+/// runtime failures when `budget_lines` is tight.
 pub fn extract_symbols(canonical: &str, budget_lines: usize) -> Vec<String> {
     if budget_lines > 0 {
         if let Some(json_summary) = crate::canonical::summarize_json_array(canonical, 400) {
             return vec![format!("│ {json_summary}")];
         }
     }
-    let mut kept: Vec<String> = Vec::new();
+    if budget_lines == 0 {
+        return Vec::new();
+    }
+
+    struct Cand {
+        formatted: String,
+        is_err: bool,
+    }
+
+    let mut cands: Vec<Cand> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut extra_skipped = 0usize;
 
     for line in canonical.lines() {
         let t = line.trim_end();
-        if t.trim().is_empty() {
-            continue;
-        }
-        if !is_symbol_line(t) {
+        if t.trim().is_empty() || !is_symbol_line(t) {
             continue;
         }
         let normalized = t.trim().to_string();
-        // Deduplicate identical symbol lines (very common in repeated test output).
         if !seen.insert(normalized.clone()) {
             continue;
         }
-        if kept.len() >= budget_lines {
-            extra_skipped += 1;
-            continue;
-        }
-        // Cap absurdly long lines (minified JSON) but keep their head.
-        let mut line = if normalized.len() > 200 {
+        let is_err = is_error_signal_line(&normalized.to_ascii_lowercase());
+        let mut formatted = if normalized.len() > 200 {
             let mut cut = 200;
             while cut > 0 && !normalized.is_char_boundary(cut) {
                 cut -= 1;
@@ -914,16 +934,76 @@ pub fn extract_symbols(canonical: &str, budget_lines: usize) -> Vec<String> {
         } else {
             normalized
         };
-        if line.len() > 1 && !line.starts_with('│') {
-            line = format!("│ {line}");
+        if formatted.len() > 1 && !formatted.starts_with('│') {
+            formatted = format!("│ {formatted}");
         }
-        kept.push(line);
+        cands.push(Cand { formatted, is_err });
     }
 
+    if cands.len() <= budget_lines {
+        return cands.into_iter().map(|c| c.formatted).collect();
+    }
+
+    let err_quota = (budget_lines / 2).max(4).min(budget_lines);
+    let mut picked_flags = vec![false; cands.len()];
+    let mut picked_count = 0usize;
+
+    for (pos, c) in cands.iter().enumerate() {
+        if picked_count >= err_quota {
+            break;
+        }
+        if c.is_err {
+            picked_flags[pos] = true;
+            picked_count += 1;
+        }
+    }
+    for (pos, _) in cands.iter().enumerate() {
+        if picked_count >= budget_lines {
+            break;
+        }
+        if !picked_flags[pos] {
+            picked_flags[pos] = true;
+            picked_count += 1;
+        }
+    }
+
+    let extra_skipped = cands.len().saturating_sub(picked_count);
+    let mut kept: Vec<String> = cands
+        .into_iter()
+        .enumerate()
+        .filter_map(|(pos, c)| picked_flags[pos].then_some(c.formatted))
+        .collect();
     if extra_skipped > 0 {
         kept.push(format!("│ … (+{extra_skipped} more symbols)"));
     }
     kept
+}
+
+/// Return true if a lowercased line carries a runtime failure/crash signal.
+pub fn is_error_signal_line(lower: &str) -> bool {
+    if lower.contains("0 failed") || lower.contains("0 errors") {
+        return false;
+    }
+    lower.starts_with("error")
+        || lower.starts_with("fatal")
+        || lower.starts_with("panic")
+        || lower.starts_with("traceback")
+        || lower.starts_with("failed")
+        || lower.starts_with("fail ")
+        || lower.starts_with("fail:")
+        || lower.starts_with("fail\t")
+        || lower.starts_with("✗")
+        || lower.starts_with("error[")
+        || lower.contains(" fatal ")
+        || lower.contains("[fatal]")
+        || lower.contains(" error:")
+        || lower.contains("[error]")
+        || lower.contains(" failed")
+        || lower.contains(" fail ")
+        || lower.contains("assertionerror")
+        || lower.contains("enospc")
+        || lower.contains("exception:")
+        || lower.contains("panicked at")
 }
 
 fn is_symbol_line(line: &str) -> bool {
@@ -988,14 +1068,7 @@ fn is_symbol_line(line: &str) -> bool {
 
     // Errors are the highest-value lines in a terminal capture.
     let lower = t.to_ascii_lowercase();
-    if lower.starts_with("error")
-        || lower.starts_with("fatal")
-        || lower.starts_with("panic")
-        || lower.starts_with("traceback")
-        || lower.starts_with("failed")
-        || lower.starts_with("✗")
-        || lower.starts_with("error[")
-    {
+    if is_error_signal_line(&lower) {
         return true;
     }
 
@@ -1490,6 +1563,50 @@ mod tests {
     }
 
     #[test]
+    fn extract_symbols_preserves_fail_case_and_timestamped_fatal_lines() {
+        let mut lines = Vec::new();
+        for i in 1..=200 {
+            if i == 147 {
+                lines.push("FAIL CASE #147 edges=[('n7','n7')] expected=CycleError".to_string());
+            } else if i == 190 {
+                lines.push(
+                    "2026-12-13T04:14:50Z FATAL shard=/mnt/wal err_code=WAL_ENOSPC_77".to_string(),
+                );
+            } else {
+                lines.push(format!("PASS case_{i:03} ok"));
+            }
+        }
+        let joined = lines.join("\n");
+        let syms = extract_symbols(&joined, 20).join("\n");
+        assert!(
+            syms.contains("FAIL CASE #147"),
+            "missing FAIL CASE #147 in: {syms}"
+        );
+        assert!(
+            syms.contains("WAL_ENOSPC_77"),
+            "missing WAL_ENOSPC_77 in: {syms}"
+        );
+    }
+
+    #[test]
+    fn extract_symbols_never_evicts_errors_behind_definitions() {
+        let mut lines = Vec::new();
+        for i in 1..=25 {
+            lines.push(format!("def helper_{i}(x): return x + {i}"));
+        }
+        lines.push("FAIL CASE #147 self-loop cycle missing".to_string());
+        lines.push("2026-12-13T04:14:50Z FATAL err_code=WAL_ENOSPC_77".to_string());
+        let joined = lines.join("\n");
+        let syms = extract_symbols(&joined, 8).join("\n");
+        assert!(syms.contains("FAIL CASE #147"), "error evicted: {syms}");
+        assert!(syms.contains("WAL_ENOSPC_77"), "fatal evicted: {syms}");
+        assert!(
+            syms.contains("def helper_1"),
+            "expected leading def too: {syms}"
+        );
+    }
+
+    #[test]
     fn extract_symbols_respects_utf8_boundaries() {
         // "let " + one ASCII byte puts byte offset 200 in the middle of a
         // two-byte char: slicing at 200 verbatim would panic.
@@ -1925,6 +2042,7 @@ mod tests {
             activate_pct: 0.50,
             target_low_pct: 0.25,
             query_guard: false,
+            prose_floor_max_chars: 0,
             ..Default::default()
         };
         // Turn 1..12: 1 ancient prose block at index 0 followed by 11 read blocks (~7,000 chars each).
@@ -1983,5 +2101,91 @@ mod tests {
         assert!(next_plan[10..]
             .iter()
             .all(|d| d.reason == FoldReason::KeptRecent));
+    }
+
+    #[test]
+    fn prose_floor_keeps_latest_working_state_inline_past_tail_horizon() {
+        let cfg = RefoldConfig {
+            keep_recent: 2,
+            stride: 3,
+            max_ctx_tokens: 40_000,
+            activate_pct: 0.45,
+            target_low_pct: 0.25,
+            query_guard: false,
+            ..Default::default()
+        };
+        let mut inputs = Vec::new();
+        let mut older_prose = big(BlockKind::Prose, "older_cp1");
+        older_prose.content = format!("older cp1\n{}", "x".repeat(4_800));
+        inputs.push(older_prose);
+
+        let mut latest_prose = big(BlockKind::Prose, "latest_cp2");
+        latest_prose.content = format!("latest cp2 graph_topo\n{}", "y".repeat(5_200));
+        inputs.push(latest_prose);
+
+        for i in 0..20 {
+            let mut r = big(BlockKind::Read, &format!("mod_{i:02}"));
+            r.content = format!("def mod_{i}():\n{}", "    return 1\n".repeat(450));
+            inputs.push(r);
+        }
+
+        let empty = std::collections::HashSet::new();
+        let links = QueryLinks::default();
+        let opts = RefoldSessionOptions {
+            query: None,
+            links: &links,
+            committed_mem_ids: &empty,
+            base_prompt_chars: 0,
+            chars_per_token_x100: 400,
+            reserve_output_tokens: 0,
+            cold_cache: false,
+        };
+        let plan = plan_refold_session(&inputs, &cfg, &opts);
+        assert!(plan[0].is_folded(), "older prose before latest should fold");
+        assert_eq!(
+            plan[1].reason,
+            FoldReason::KeptRecent,
+            "latest working-state prose must stay inline past tail_horizon"
+        );
+    }
+
+    #[test]
+    fn monstrous_prose_exceeding_floor_cap_still_folds_past_horizon() {
+        let cfg = RefoldConfig {
+            keep_recent: 2,
+            stride: 1,
+            max_ctx_tokens: 40_000,
+            activate_pct: 0.45,
+            target_low_pct: 0.25,
+            query_guard: false,
+            prose_floor_max_chars: 16_000,
+            ..Default::default()
+        };
+        let mut inputs = Vec::new();
+        let mut huge_prose = big(BlockKind::Prose, "huge_prose");
+        huge_prose.content = format!("huge\n{}", "z".repeat(25_000));
+        inputs.push(huge_prose);
+        for i in 0..16 {
+            let mut r = big(BlockKind::Read, &format!("mod_{i:02}"));
+            r.content = format!("def m_{i}():\n{}", "    pass\n".repeat(450));
+            inputs.push(r);
+        }
+
+        let empty = std::collections::HashSet::new();
+        let links = QueryLinks::default();
+        let opts = RefoldSessionOptions {
+            query: None,
+            links: &links,
+            committed_mem_ids: &empty,
+            base_prompt_chars: 0,
+            chars_per_token_x100: 400,
+            reserve_output_tokens: 0,
+            cold_cache: false,
+        };
+        let plan = plan_refold_session(&inputs, &cfg, &opts);
+        assert!(
+            plan[0].is_folded(),
+            "prose exceeding prose_floor_max_chars must fold under pressure"
+        );
     }
 }

@@ -650,8 +650,9 @@ async fn pruning_classifies_tools_and_folds_replayed_reasoning(pool: PgPool) {
             "tool_call_id": format!("call_{i}")
         }));
     }
-    // Four replayed reasoning blocks: the three newest survive, the oldest is
-    // folded into a `think` block while `content` stays untouched.
+    // Four active-turn reasoning blocks after the user message: the two newest
+    // survive intact while older ones are stripped to 0 tokens without polluting
+    // `memory_blocks`, and `content` stays untouched.
     for i in 0..4 {
         messages.push(serde_json::json!({
             "role": "assistant",
@@ -665,8 +666,8 @@ async fn pruning_classifies_tools_and_folds_replayed_reasoning(pool: PgPool) {
 
     let mut kinds: Vec<&str> = outcome.folded.iter().map(|r| r.kind.as_str()).collect();
     kinds.sort();
-    assert_eq!(kinds, vec!["bash", "read", "think"], "{:?}", outcome.folded);
-    assert_eq!(outcome.kept_large_blocks, 9);
+    assert_eq!(kinds, vec!["bash", "read"], "{:?}", outcome.folded);
+    assert_eq!(outcome.kept_large_blocks, 6);
 
     // The two oldest tool outputs are stubs, the three newest of each kind are
     // byte-identical to the input.
@@ -691,26 +692,19 @@ async fn pruning_classifies_tools_and_folds_replayed_reasoning(pool: PgPool) {
         );
     }
 
-    // Reasoning is folded into `reasoning_content`; the visible answer survives.
-    let folded_think = outcome
-        .folded
-        .iter()
-        .find(|r| r.kind == "think")
-        .expect("think block");
-    assert!(body["messages"][10]["reasoning_content"]
+    // Older active-turn CoT (`10`, `11`) is stripped cleanly; newest two (`12`, `13`) stay intact.
+    assert!(body["messages"][10].get("reasoning_content").is_none());
+    assert!(body["messages"][11].get("reasoning_content").is_none());
+    assert!(body["messages"][12]["reasoning_content"]
         .as_str()
         .unwrap()
-        .contains(&folded_think.mem_id));
+        .contains("think2: step 0"));
+    assert!(body["messages"][13]["reasoning_content"]
+        .as_str()
+        .unwrap()
+        .contains("think3: step 0"));
     assert_eq!(body["messages"][10]["content"], "answer 0");
     assert_eq!(body["messages"][11]["content"], "answer 1");
-
-    let stored = gw
-        .recall(&folded_think.mem_id)
-        .await
-        .unwrap()
-        .expect("block");
-    assert_eq!(stored.source_kind, "think");
-    assert!(stored.raw_content.contains("think0: step 0"));
 }
 
 // ── tree-sitter indexer ────────────────────────────────────────────────────
@@ -2654,9 +2648,20 @@ async fn doc_graph_edges_and_session_fold_depollution_work(pool: PgPool) {
     // 2. Code KB de-pollution: canonical indexed symbol beats `think` scratchpad fold.
     let canonical_id =
         sfoltire_core::FoldedBlock::symbol_mem_id("code-kb", "src/rescue.rs", "hc_pending", 0);
-    store::upsert_indexed_file(&pool, "code-kb", "src/rescue.rs", &[9; 32], 1, 100)
-        .await
-        .unwrap();
+    store::upsert_indexed_file(
+        &pool,
+        "code-kb",
+        &store::IndexedFile {
+            path: "src/rescue.rs".to_string(),
+            content_sha256: vec![9; 32],
+            mtime_ns: 1,
+            size_bytes: 100,
+            line_count: 30,
+            syntax_errors: serde_json::json!([]),
+        },
+    )
+    .await
+    .unwrap();
     store::upsert_memory_blocks(
         &pool,
         &[
@@ -3382,4 +3387,893 @@ async fn upsert_project_kb_handles_multibyte_chunk_boundaries(pool: PgPool) {
         .await
         .unwrap();
     assert!(outcome.ingested_blocks >= 2);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cot_two_phase_pruning_strips_historical_and_caps_active(pool: PgPool) {
+    let cfg = Config {
+        project: "cot-test".to_string(),
+        preserve_prefix_below_watermark: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let sess = store::create_session(&pool, "cot-test", "qwen4")
+        .await
+        .unwrap();
+
+    let huge_cot = format!(
+        "{}\n{}",
+        "step alpha beta gamma. ".repeat(350),
+        "final reasoning check ".repeat(350)
+    );
+    assert!(huge_cot.len() > 12_000);
+
+    let msgs = vec![
+        serde_json::json!({ "role": "system", "content": "Be concise." }),
+        serde_json::json!({ "role": "user", "content": "Turn 1 question" }),
+        serde_json::json!({
+            "role": "assistant",
+            "reasoning_content": "Historical CoT that should be stripped cleanly.",
+            "content": "<think>Inline historical leak</think>Turn 1 visible answer"
+        }),
+        serde_json::json!({ "role": "user", "content": "Turn 2 question with active tool loop" }),
+        // Sub-step 0 (older than newest 2 -> should be stripped)
+        serde_json::json!({
+            "role": "assistant",
+            "reasoning_content": "Substep 0 reasoning should be pruned.",
+            "content": "<think>substep 0 inline</think>",
+            "tool_calls": [{ "id": "c0", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"ls\"}" } }]
+        }),
+        serde_json::json!({ "role": "tool", "tool_call_id": "c0", "content": "ok0" }),
+        // Sub-step 1 (second newest -> preserved, but huge CoT capped via collapse_reasoning)
+        serde_json::json!({
+            "role": "assistant",
+            "reasoning_content": huge_cot,
+            "content": "",
+            "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"pwd\"}" } }]
+        }),
+        serde_json::json!({ "role": "tool", "tool_call_id": "c1", "content": "ok1" }),
+        // Sub-step 2 (newest -> preserved)
+        serde_json::json!({
+            "role": "assistant",
+            "reasoning_content": "Latest reasoning preserved intact.",
+            "content": "",
+            "tool_calls": [{ "id": "c2", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"date\"}" } }]
+        }),
+        serde_json::json!({ "role": "tool", "tool_call_id": "c2", "content": "ok2" }),
+    ];
+
+    let mut body = serde_json::json!({ "model": "qwen4", "messages": msgs });
+    let outcome = gw
+        .prune_chat_request_session(&mut body, "cot-test", None, Some(&sess))
+        .await
+        .unwrap();
+    let out_msgs = body["messages"].as_array().unwrap();
+
+    // Historical assistant turn (idx 2): CoT completely stripped, visible answer kept.
+    assert!(
+        out_msgs[2].get("reasoning_content").is_none(),
+        "msg 2 reasoning_content still present"
+    );
+    assert_eq!(
+        out_msgs[2]["content"].as_str(),
+        Some("Turn 1 visible answer")
+    );
+
+    // Active sub-step 0 (idx 4): CoT completely stripped.
+    assert!(
+        out_msgs[4].get("reasoning_content").is_none(),
+        "active substep 0 CoT should be pruned"
+    );
+    assert_eq!(out_msgs[4]["content"].as_str(), Some(""));
+
+    // Active sub-step 1 (idx 6): preserved but capped below 12_000 chars.
+    let rc6 = out_msgs[6]["reasoning_content"].as_str().unwrap_or("");
+    assert!(
+        !rc6.is_empty() && rc6.len() < 12_000,
+        "oversized active CoT len={}",
+        rc6.len()
+    );
+
+    // Active sub-step 2 (idx 8): preserved intact.
+    assert_eq!(
+        out_msgs[8]["reasoning_content"].as_str(),
+        Some("Latest reasoning preserved intact.")
+    );
+
+    // Zero think rows folded/persisted to memory_blocks.
+    assert!(outcome.folded.iter().all(|f| f.kind != "think"));
+    assert!(outcome.saved_chars > 10_000);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn toolless_auto_recall_and_nul_utf8_safety(pool: PgPool) {
+    let mut cfg = Config {
+        project: "nul-utf8-kb".to_string(),
+        tail_recall_chars: 2500,
+        embed_enabled: false,
+        ..Config::default()
+    };
+    cfg.refold.activate_pct = 0.0;
+    cfg.refold.target_low_pct = 0.0;
+    cfg.refold.keep_recent = 0;
+    cfg.refold.stride = 1;
+    cfg.refold.max_inline_chars = 800;
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let session = store::create_session(&pool, "nul-utf8-kb", "qwen4")
+        .await
+        .unwrap();
+
+    // Verify NUL byte stripping on DB insert + live ReFold auto_recall without tools.
+    let mut raw = "cabecera segura ¿•ó漢字\0\n".to_string();
+    raw.push_str(&"línea de relleno estándar — datos nominales.\n".repeat(120));
+    raw.push_str("hallazgo crítico: DiagSentinel77 token=¿OK?\0 finalizado.\n");
+    raw.push_str(&"cola de texto estándar.\n".repeat(20));
+
+    // Turn 1: user doesn't mention DiagSentinel77 yet -> block folds into DB (stripping \0)
+    // and is committed to `session.folded_mem_ids`.
+    let turn1_msgs = vec![
+        serde_json::json!({ "role": "user", "content": "Analizá el log" }),
+        serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{ "id": "t_read", "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"logs/diag.txt\"}" } }]
+        }),
+        serde_json::json!({
+            "role": "tool",
+            "tool_call_id": "t_read",
+            "content": raw
+        }),
+        serde_json::json!({
+            "role": "assistant",
+            "content": "Listo, archivo leído."
+        }),
+        serde_json::json!({
+            "role": "user",
+            "content": "Resumí brevemente qué viste."
+        }),
+    ];
+    let mut body1 = serde_json::json!({ "model": "qwen4", "messages": turn1_msgs });
+    let outcome1 = gw
+        .prune_chat_request_session(
+            &mut body1,
+            "nul-utf8-kb",
+            Some("Resumí brevemente qué viste."),
+            Some(&session),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !outcome1.folded.is_empty(),
+        "expected Turn 1 tool log to be folded"
+    );
+    let folded_id = outcome1.folded[0].mem_id.clone();
+
+    let fetched = store::get_memory_block(&pool, &folded_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !fetched.raw_content.contains('\0'),
+        "NUL byte survived DB write"
+    );
+
+    // Turn 2: reload session with committed block ID and ask about DiagSentinel77 without tools.
+    let updated_session = store::get_session(&pool, session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut turn2_msgs = body1["messages"].as_array().unwrap().clone();
+    turn2_msgs.push(serde_json::json!({ "role": "assistant", "content": "Archivo procesado." }));
+    turn2_msgs.push(serde_json::json!({
+        "role": "user",
+        "content": "Revisá hallazgo crítico DiagSentinel77"
+    }));
+    let mut body2 = serde_json::json!({ "model": "qwen4", "messages": turn2_msgs });
+    // Also verify monotonic replay of raw tool content commits/recalls cleanly with zero tools.
+    body2["messages"][2]["content"] = serde_json::json!(raw);
+    gw.prune_chat_request_session(
+        &mut body2,
+        "nul-utf8-kb",
+        Some("Revisá hallazgo crítico DiagSentinel77"),
+        Some(&updated_session),
+    )
+    .await
+    .unwrap();
+
+    let tail = body2["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !tail.contains("call recall_memory"),
+        "dead tool prompt leaked: {tail}"
+    );
+    assert!(
+        tail.contains("token=¿OK?"),
+        "auto_recall missing recalled snippet payload: {tail}"
+    );
+    assert!(
+        tail.contains("[auto_recall "),
+        "expected auto_recall injection: {tail}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn code_inspect_and_passive_syntax_diagnostics_end_to_end(pool: PgPool) {
+    let dir = std::env::temp_dir().join(format!("sfoltire-inspect-{}", uuid::Uuid::new_v4()));
+    let src_dir = dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // >2200 chars function so indexer splits into #1 and #2 chunks, plus trait definition.
+    let mut big_body = String::from("pub trait Worker {\n    fn work(&self);\n}\n\npub fn leaf_helper() {}\n\npub fn long_runner() -> usize {\n    let mut acc = 0usize;\n");
+    for i in 0..70 {
+        big_body.push_str(&format!(
+            "    acc += {i}; // padding line for multi-chunk symbol span {i}\n"
+        ));
+    }
+    big_body.push_str("    acc + 999\n}\n");
+    std::fs::write(src_dir.join("base.rs"), &big_body).unwrap();
+
+    let app_ok = r#"use crate::base::Worker;
+
+pub struct Runner;
+
+impl Worker for Runner {
+    fn work(&self) {
+        leaf_helper();
+    }
+}
+
+pub fn entry_point(r: &Runner) {
+    r.work();
+}
+"#;
+    std::fs::write(src_dir.join("app.rs"), app_ok).unwrap();
+
+    let cfg = Config {
+        project: "inspect-e2e".to_string(),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    let mut req = sfoltire_gateway::indexer::IndexRequest::new(&dir, "inspect-e2e");
+    req.embed = false;
+    let report = sfoltire_gateway::indexer::index_project(&gw, &req)
+        .await
+        .unwrap();
+    assert_eq!(report.files, 2);
+
+    // 1. `symbol`: stitches full untruncated source across multi-chunk symbol.
+    let sym = gw
+        .code_inspect(sfoltire_gateway::db::introspect::CodeInspectRequest {
+            action: "symbol".into(),
+            project: Some("inspect-e2e".into()),
+            target: Some("long_runner".into()),
+            path: Some("src/base.rs".into()),
+            depth: None,
+            direction: None,
+            top_k: None,
+            max_chars: Some(20_000),
+        })
+        .await
+        .unwrap();
+    let code = sym.code.expect("symbol code");
+    assert!(code.contains("pub fn long_runner"), "{code}");
+    assert!(code.contains("acc + 999"), "tail chunk missing: {code}");
+
+    // 2. `neighbors`: follows call/inherit edges, never explodes through `define`.
+    let nb = gw
+        .code_inspect(sfoltire_gateway::db::introspect::CodeInspectRequest {
+            action: "neighbors".into(),
+            project: Some("inspect-e2e".into()),
+            target: Some("Runner".into()),
+            path: Some("src/app.rs".into()),
+            depth: Some(2),
+            direction: Some("both".into()),
+            top_k: Some(20),
+            max_chars: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        nb.neighbors
+            .iter()
+            .all(|n| n.edge_kind == "call" || n.edge_kind == "inherit"),
+        "define edge leaked into neighbors: {:?}",
+        nb.neighbors
+    );
+    assert!(
+        nb.neighbors
+            .iter()
+            .any(|n| n.edge_kind == "inherit" && n.symbol == "Worker"),
+        "expected inherit -> Worker edge: {:?}",
+        nb.neighbors
+    );
+    assert!(
+        nb.imports.iter().any(|i| i.path == "src/base.rs"),
+        "expected file import edge to src/base.rs: {:?}",
+        nb.imports
+    );
+
+    // 3. `outline`: clean syntax_errors = [], excludes `#N` continuation chunks.
+    let outline_ok = gw
+        .code_inspect(sfoltire_gateway::db::introspect::CodeInspectRequest {
+            action: "outline".into(),
+            project: Some("inspect-e2e".into()),
+            target: None,
+            path: Some("src/base.rs".into()),
+            depth: None,
+            direction: None,
+            top_k: None,
+            max_chars: None,
+        })
+        .await
+        .unwrap();
+    assert!(outline_ok.syntax_errors.is_empty());
+    assert!(outline_ok.symbols.iter().all(|s| !s.symbol.contains('#')));
+
+    // 4. Introduce syntax error -> indexed + [syntax_alert] injected on user turn -> fix clears it.
+    std::fs::write(
+        src_dir.join("app.rs"),
+        "pub fn broken(a: i32 {\n    let x = 1;\n",
+    )
+    .unwrap();
+    req.force = true;
+    sfoltire_gateway::indexer::index_project(&gw, &req)
+        .await
+        .unwrap();
+
+    let (err_files, err_total) =
+        sfoltire_gateway::db::introspect::syntax_error_counts(&pool, Some("inspect-e2e"))
+            .await
+            .unwrap();
+    assert_eq!(err_files, 1);
+    assert!(err_total >= 1);
+
+    let mut chat = serde_json::json!({
+        "model": "qwen4",
+        "messages": [{ "role": "user", "content": "Check app.rs" }]
+    });
+    gw.prune_chat_request_session(&mut chat, "inspect-e2e", Some("Check app.rs"), None)
+        .await
+        .unwrap();
+    assert!(
+        chat["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[syntax_alert: src/app.rs:"),
+        "expected syntax_alert note: {}",
+        chat["messages"][0]["content"]
+    );
+
+    // Fix app.rs and reindex -> error count drops to 0.
+    std::fs::write(src_dir.join("app.rs"), app_ok).unwrap();
+    sfoltire_gateway::indexer::index_project(&gw, &req)
+        .await
+        .unwrap();
+    let (err_files_after, err_total_after) =
+        sfoltire_gateway::db::introspect::syntax_error_counts(&pool, Some("inspect-e2e"))
+            .await
+            .unwrap();
+    assert_eq!((err_files_after, err_total_after), (0, 0));
+
+    let audit = sfoltire_gateway::db::introspect::privacy_audit(&pool)
+        .await
+        .unwrap();
+    assert!(audit.clean, "unexpected privacy hits: {audit:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn synthetic_tool_image_user_wrapper_preserves_cot_and_prevents_collapse(pool: PgPool) {
+    let gw = Gateway::for_tests(
+        Config {
+            project: "cot-anticollapse".to_string(),
+            embed_enabled: false,
+            tail_truth: true,
+            preserve_prefix_below_watermark: false,
+            ..Config::default()
+        },
+        pool.clone(),
+    );
+    let sess = gw
+        .ensure_session("cot-anticollapse", "qwen4")
+        .await
+        .unwrap();
+    gw.report_fact(sfoltire_gateway::db::models::NewFact {
+        project: "cot-anticollapse".into(),
+        subject: "shader".into(),
+        predicate: "pin".into(),
+        value_json: serde_json::json!("WebGPU must check canvas dimensions"),
+        truth_status: "VERIFIED_TRUE".into(),
+        author_agent: "audit".into(),
+        author_model: "qwen4".into(),
+        session_id: Some(sess.id),
+        confidence: 1.0,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let mut body_a = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            { "role": "user", "content": "Investigate shader readback" },
+            {
+                "role": "assistant",
+                "reasoning_content": "Oldest substep CoT #0 beyond tail 2 should be stripped.",
+                "content": "",
+                "tool_calls": [{ "id": "c0", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"echo 0\"}" } }]
+            },
+            { "role": "tool", "tool_call_id": "c0", "content": "ok0" },
+            {
+                "role": "assistant",
+                "reasoning_content": "Substep 1 reasoning stays alive.",
+                "content": "",
+                "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"echo 1\"}" } }]
+            },
+            { "role": "tool", "tool_call_id": "c1", "content": "ok1" },
+            {
+                "role": "assistant",
+                "reasoning_content": "Substep 2 reasoning stays alive across synthetic image.",
+                "content": "",
+                "tool_calls": [{ "id": "c2", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"cdp_shot\"}" } }]
+            },
+            { "role": "tool", "tool_call_id": "c2", "content": "saved shot" },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Attached image(s) from tool result:" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" } }
+                ]
+            }
+        ]
+    });
+    assert!(sfoltire_gateway::service::is_synthetic_tool_user_message(
+        body_a["messages"].as_array().unwrap(),
+        7
+    ));
+    gw.prune_chat_request_session(
+        &mut body_a,
+        "cot-anticollapse",
+        Some("Investigate shader readback"),
+        Some(&sess),
+    )
+    .await
+    .unwrap();
+    let msgs_a = body_a["messages"].as_array().unwrap();
+    assert!(
+        msgs_a[1].get("reasoning_content").is_none(),
+        "oldest turn beyond tail 2 should be stripped"
+    );
+    assert_eq!(
+        msgs_a[5]["reasoning_content"].as_str(),
+        Some("Substep 2 reasoning stays alive across synthetic image."),
+        "active CoT before synthetic tool image must remain intact"
+    );
+    let synth_text = msgs_a[7]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        !synth_text.contains("[truth_ledger"),
+        "truth pins must stay on real human turn, not synthetic image wrapper: {synth_text}"
+    );
+    assert!(
+        msgs_a[0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[truth_ledger"),
+        "truth pin should attach to last REAL human turn"
+    );
+
+    let long_cot = "Hypothesis check step. ".repeat(160);
+    let mut body_b = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            { "role": "user", "content": "Turn 1" },
+            { "role": "assistant", "reasoning_content": "Old CoT #1 stripped", "content": "Ans 1" },
+            { "role": "user", "content": "Turn 2" },
+            { "role": "assistant", "reasoning_content": long_cot, "content": "Ans 2" },
+            { "role": "user", "content": "Turn 3" },
+            { "role": "assistant", "reasoning_content": "Recent anchor CoT #3", "content": "Ans 3" },
+            { "role": "user", "content": "Turn 4 new real question" }
+        ]
+    });
+    gw.prune_chat_request_session(
+        &mut body_b,
+        "cot-anticollapse",
+        Some("Turn 4 new real question"),
+        Some(&sess),
+    )
+    .await
+    .unwrap();
+    let msgs_b = body_b["messages"].as_array().unwrap();
+    assert!(msgs_b[1].get("reasoning_content").is_none());
+    let anchor2 = msgs_b[3]["reasoning_content"].as_str().unwrap_or("");
+    assert!(
+        !anchor2.is_empty() && anchor2.len() <= 1_600,
+        "anchor 2 should remain collapsed <= 1600 chars, got len={}",
+        anchor2.len()
+    );
+    assert_eq!(
+        msgs_b[5]["reasoning_content"].as_str(),
+        Some("Recent anchor CoT #3"),
+        "most recent tail anchor should remain alive to prevent <think></think> collapse"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn inspect_symbol_source_isolates_homonymous_methods_in_same_file(pool: PgPool) {
+    let gw = Gateway::for_tests(
+        Config {
+            project: "homo-sym".to_string(),
+            embed_enabled: false,
+            ..Config::default()
+        },
+        pool.clone(),
+    );
+    let dir = std::env::temp_dir().join(format!("sfoltire-homo-{}", uuid::Uuid::new_v4()));
+    let src_dir = dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let filler: String = (0..22).map(|i| format!("// filler line {i}\n")).collect();
+    let file_src = format!(
+        "pub struct Alpha;\nimpl Alpha {{\n    pub fn new() -> i32 {{\n        111\n    }}\n}}\n{filler}pub struct Beta;\nimpl Beta {{\n    pub fn new() -> i32 {{\n        222\n    }}\n}}\n"
+    );
+    std::fs::write(src_dir.join("lib.rs"), &file_src).unwrap();
+
+    let req = sfoltire_gateway::indexer::IndexRequest {
+        root: dir.clone(),
+        project: "homo-sym".into(),
+        embed: false,
+        queue_embeddings: false,
+        force: true,
+        prune: false,
+        include_docs: false,
+        max_file_bytes: 1_000_000,
+        chunk_chars: 2_000,
+        chunk_overlap: 200,
+    };
+    sfoltire_gateway::indexer::index_project(&gw, &req)
+        .await
+        .unwrap();
+
+    let id_alpha = sfoltire_core::FoldedBlock::symbol_mem_id("homo-sym", "src/lib.rs", "new", 0);
+    let id_beta = sfoltire_core::FoldedBlock::symbol_mem_id("homo-sym", "src/lib.rs", "new", 1);
+
+    let res_a = gw
+        .code_inspect(sfoltire_gateway::db::introspect::CodeInspectRequest {
+            action: "symbol".into(),
+            project: Some("homo-sym".into()),
+            target: Some(id_alpha),
+            path: Some("src/lib.rs".into()),
+            depth: None,
+            direction: None,
+            top_k: None,
+            max_chars: None,
+        })
+        .await
+        .unwrap();
+    let code_a = res_a.code.as_deref().unwrap_or("");
+    assert!(
+        code_a.contains("111") && !code_a.contains("222"),
+        "leaked Beta into Alpha: {code_a}"
+    );
+
+    let res_b = gw
+        .code_inspect(sfoltire_gateway::db::introspect::CodeInspectRequest {
+            action: "symbol".into(),
+            project: Some("homo-sym".into()),
+            target: Some(id_beta),
+            path: Some("src/lib.rs".into()),
+            depth: None,
+            direction: None,
+            top_k: None,
+            max_chars: None,
+        })
+        .await
+        .unwrap();
+    let code_b = res_b.code.as_deref().unwrap_or("");
+    assert!(
+        code_b.contains("222") && !code_b.contains("111"),
+        "leaked Alpha into Beta: {code_b}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn monotonic_historical_visual_folding_folds_old_images_and_keeps_recent(pool: PgPool) {
+    let gw = Gateway::for_tests(
+        Config {
+            project: "vis-fold".to_string(),
+            embed_enabled: false,
+            keep_recent_visuals: 3,
+            ..Config::default()
+        },
+        pool.clone(),
+    );
+    let mut sess = gw.ensure_session("vis-fold", "qwen4").await.unwrap();
+
+    let mut messages = Vec::new();
+    for i in 0..7u8 {
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, i]);
+        let uri = format!(
+            "data:image/png;base64,{}",
+            sfoltire_gateway::media::encode_base64(&png)
+        );
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": format!("[frame {}/7 <{:.1} seconds>]", i + 1, i as f64) },
+                { "type": "image_url", "image_url": { "url": uri } }
+            ]
+        }));
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": format!("Observed frame {}", i + 1)
+        }));
+    }
+    let mut png_cur = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+    png_cur.extend_from_slice(&1920u32.to_be_bytes());
+    png_cur.extend_from_slice(&1080u32.to_be_bytes());
+    png_cur.extend_from_slice(&[8, 6, 0, 0, 99]);
+    let cur_uri = format!(
+        "data:image/png;base64,{}",
+        sfoltire_gateway::media::encode_base64(&png_cur)
+    );
+    messages.push(serde_json::json!({
+        "role": "user",
+        "content": [
+            { "type": "text", "text": "Current screenshot question" },
+            { "type": "image_url", "image_url": { "url": cur_uri } }
+        ]
+    }));
+
+    let mut body = serde_json::json!({ "model": "qwen4", "messages": messages.clone() });
+    let outcome = gw
+        .prune_chat_request_session(
+            &mut body,
+            "vis-fold",
+            Some("Current screenshot question"),
+            Some(&sess),
+        )
+        .await
+        .unwrap();
+
+    let media_folds: Vec<_> = outcome
+        .folded
+        .iter()
+        .filter(|f| f.kind == "media")
+        .collect();
+    assert_eq!(
+        media_folds.len(),
+        4,
+        "expected oldest 4 of 7 historical images folded: {media_folds:?}"
+    );
+
+    let out_msgs = body["messages"].as_array().unwrap();
+    for idx in 0..4usize {
+        let txt = out_msgs[idx * 2]["content"][1]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            txt.starts_with("[folded:image image/png 1920x1080 (~2042 vision tok)"),
+            "expected folded visual stub at msg {idx}: {txt}"
+        );
+    }
+    for idx in 4..7usize {
+        assert_eq!(
+            out_msgs[idx * 2]["content"][1]["type"].as_str(),
+            Some("image_url"),
+            "newest 3 historical images must stay raw"
+        );
+    }
+    assert_eq!(
+        out_msgs[14]["content"][1]["type"].as_str(),
+        Some("image_url"),
+        "current user image must stay raw"
+    );
+
+    let stored_raw: String =
+        sqlx::query_scalar("SELECT raw_content FROM memory_blocks WHERE mem_id = $1")
+            .bind(&media_folds[0].mem_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!stored_raw.contains("data:image/png;base64,"));
+    assert!(stored_raw.contains("1920x1080"));
+
+    sess = gw.session(sess.id).await.unwrap().unwrap();
+    let mut body2 = serde_json::json!({ "model": "qwen4", "messages": messages });
+    let outcome2 = gw
+        .prune_chat_request_session(&mut body2, "vis-fold", Some("Follow-up"), Some(&sess))
+        .await
+        .unwrap();
+    let mono_count = outcome2
+        .folded
+        .iter()
+        .filter(|f| f.kind == "media" && f.reason == "FoldedMonotonic")
+        .count();
+    assert_eq!(
+        mono_count, 4,
+        "expected monotonic re-fold of committed visual ids"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn list_sessions_computes_live_peak_and_compaction_count(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let sess = gw.ensure_session("default", "qwen4").await.unwrap();
+    for (pt, ct) in [(12_000, 4_096), (35_000, 12_000), (14_000, 8_192)] {
+        let usage = sfoltire_gateway::service::UsageReport {
+            prompt_tokens: Some(pt),
+            cached_tokens: Some(ct),
+            ..Default::default()
+        };
+        gw.record_assistant_turn(sess.id, "ok", None, &usage)
+            .await
+            .unwrap();
+    }
+    let rows = sfoltire_gateway::db::introspect::list_sessions(&pool, Some("default"), 10)
+        .await
+        .unwrap();
+    let row = rows.iter().find(|s| s.id == sess.id).unwrap();
+    assert_eq!(row.last_prompt_tokens, 14_000);
+    assert_eq!(row.last_cached_tokens, 8_192);
+    assert_eq!(row.peak_prompt_tokens, 35_000);
+    assert_eq!(row.compaction_count, 1);
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn claimed_after_verified_never_supersedes_active_truth(pool: PgPool) {
+    let gw = gateway(pool);
+    gw.report_fact(NewFact {
+        project: "default".into(),
+        subject: "db_cluster".into(),
+        predicate: "port".into(),
+        value_json: serde_json::json!(5433),
+        truth_status: "VERIFIED_TRUE".into(),
+        depends_on_paths: vec![],
+        evidence_type: "manual".into(),
+        evidence_ref: "verified".into(),
+        author_agent: "verifier".into(),
+        author_model: "m".into(),
+        session_id: None,
+        confidence: 1.0,
+    })
+    .await
+    .unwrap();
+
+    gw.report_fact(NewFact {
+        project: "default".into(),
+        subject: "db_cluster".into(),
+        predicate: "port".into(),
+        value_json: serde_json::json!(9999),
+        truth_status: "CLAIMED".into(),
+        depends_on_paths: vec![],
+        evidence_type: "manual".into(),
+        evidence_ref: "guess".into(),
+        author_agent: "rogue_hypothesis".into(),
+        author_model: "m".into(),
+        session_id: None,
+        confidence: 0.4,
+    })
+    .await
+    .unwrap();
+
+    let answer = gw
+        .truth(Some("default".into()), "db_cluster", Some("port"))
+        .await
+        .unwrap();
+    let cur = answer.current.expect("live truth intact");
+    assert_eq!(cur.truth_status, "VERIFIED_TRUE");
+    assert_eq!(cur.value_json, serde_json::json!(5433));
+    assert!(cur.invalidated_at.is_none());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn live_truth_pin_survives_515_superseded_rows(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    gw.report_fact(NewFact {
+        project: "churn".into(),
+        subject: "core_policy".into(),
+        predicate: "pin:encryption".into(),
+        value_json: serde_json::json!("Ed25519"),
+        truth_status: "VERIFIED_TRUE".into(),
+        depends_on_paths: vec![],
+        evidence_type: "manual".into(),
+        evidence_ref: "".into(),
+        author_agent: "audit".into(),
+        author_model: "m".into(),
+        session_id: None,
+        confidence: 1.0,
+    })
+    .await
+    .unwrap();
+
+    for i in 0..515 {
+        sqlx::query(
+            "INSERT INTO truth_facts (project, subject, predicate, value_json, truth_status, invalidated_at) \
+             VALUES ('churn', 'noise_subject', 'counter', to_jsonb($1::int), 'SUPERSEDED', now())",
+        )
+        .bind(i)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let pinned = search::matching_tail_truth_facts(&pool, "churn", "anything", 4)
+        .await
+        .unwrap();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0].value_json, serde_json::json!("Ed25519"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn preserve_prefix_below_watermark_keeps_cot_until_watermark_hit(pool: PgPool) {
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "id": "local", "meta": { "n_ctx": 131_072 } }]
+        })))
+        .mount(&upstream)
+        .await;
+
+    let cfg = Config {
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", upstream.uri()),
+        preserve_prefix_below_watermark: true,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool);
+    assert_eq!(gw.upstream_max_ctx().await, Some(131_072));
+
+    let make_msgs = || {
+        serde_json::json!({
+            "messages": [
+                { "role": "user", "content": "step 1" },
+                { "role": "assistant", "content": "ans 0", "reasoning_content": "first reasoning thought" },
+                { "role": "assistant", "content": "ans 1", "reasoning_content": "second reasoning thought" },
+                { "role": "assistant", "content": "ans 2", "reasoning_content": "third reasoning thought" },
+                { "role": "user", "content": "step 2" }
+            ]
+        })
+    };
+
+    let mut sub_body = make_msgs();
+    gw.prune_chat_request(&mut sub_body, "test").await.unwrap();
+    assert_eq!(
+        sub_body["messages"][1]["reasoning_content"],
+        "first reasoning thought"
+    );
+    assert_eq!(
+        sub_body["messages"][2]["reasoning_content"],
+        "second reasoning thought"
+    );
+    assert_eq!(
+        sub_body["messages"][3]["reasoning_content"],
+        "third reasoning thought"
+    );
+
+    sfoltire_gateway::settings::persist_and_apply(
+        &gw,
+        sfoltire_gateway::settings::SettingsPatch {
+            preserve_prefix_below_watermark: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut over_body = make_msgs();
+    gw.prune_chat_request(&mut over_body, "test").await.unwrap();
+    assert!(over_body["messages"][1].get("reasoning_content").is_none());
+    assert_eq!(
+        over_body["messages"][2]["reasoning_content"],
+        "second reasoning thought"
+    );
+    assert_eq!(
+        over_body["messages"][3]["reasoning_content"],
+        "third reasoning thought"
+    );
 }

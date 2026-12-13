@@ -38,3 +38,10 @@ const [ledger, hits] = await Promise.all([
 ]);
 return { ledger, hits };
 ```
+
+## 5. AST Code Inspection (`code_inspect`)
+- Use `code_inspect` instead of chunked `recall_memory` or grep loops on indexed repos:
+  - `code_inspect({ action: "symbol", target: "fn_or_mem_id", path })` -> full untruncated source stitched from file line span.
+  - `code_inspect({ action: "neighbors", target, depth: 1|2, direction: "out"|"in"|"both" })` -> `call`/`inherit` graph + `imports` (no `define` hub noise).
+  - `code_inspect({ action: "outline", path })` -> ordered file symbols + passive `tree-sitter` `syntax_errors`.
+  - `code_inspect({ action: "similar", target, top_k: 8 })` -> nearest semantic code neighbors.

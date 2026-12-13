@@ -164,29 +164,44 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
         .await?;
     }
 
-    let supersedes = active.as_ref().map(|f| f.id).or(latest_stale_id);
+    // Only VERIFIED_TRUE and FALSIFIED retire an active verified truth;
+    // CLAIMED hypotheses coexist without touching live verified facts.
+    let mutates_truth = matches!(status.as_str(), "VERIFIED_TRUE" | "FALSIFIED");
+    let supersedes = if mutates_truth {
+        active.as_ref().map(|f| f.id).or(latest_stale_id)
+    } else {
+        None
+    };
 
-    if let Some(existing) = &active {
-        // Retire the live fact; keep its value for history.
-        sqlx::query(
-            r#"
-            UPDATE truth_facts
-            SET truth_status = 'SUPERSEDED', invalidated_at = now()
-            WHERE id = $1
-            "#,
-        )
-        .bind(existing.id)
-        .execute(&mut *tx)
-        .await?;
+    if mutates_truth {
+        if let Some(existing) = &active {
+            // Retire the live fact; keep its value for history.
+            sqlx::query(
+                r#"
+                UPDATE truth_facts
+                SET truth_status = 'SUPERSEDED', invalidated_at = now()
+                WHERE id = $1
+                "#,
+            )
+            .bind(existing.id)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
 
+    let subordinate_claimed = status == "CLAIMED" && active.is_some();
+    let initial_invalidated_at = if subordinate_claimed {
+        Some(Utc::now())
+    } else {
+        None
+    };
     let inserted = sqlx::query_as::<_, TruthFact>(
         r#"
         INSERT INTO truth_facts
             (project, subject, predicate, value_json, truth_status, supersedes_id,
              depends_on_paths, evidence_type, evidence_ref,
-             author_agent, author_model, session_id, confidence, valid_from)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now())
+             author_agent, author_model, session_id, confidence, valid_from, invalidated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now(), $14)
         RETURNING id, project, subject, predicate, value_json, truth_status,
                   supersedes_id, depends_on_paths, evidence_type, evidence_ref,
                   author_agent, author_model, session_id, confidence,
@@ -206,6 +221,7 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
     .bind(&fact.author_model)
     .bind(fact.session_id)
     .bind(confidence)
+    .bind(initial_invalidated_at)
     .fetch_one(&mut *tx)
     .await?;
 

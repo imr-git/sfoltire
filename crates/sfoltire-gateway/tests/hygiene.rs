@@ -54,13 +54,51 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn forbidden_needles() -> Vec<(&'static str, String)> {
+fn forbidden_needles() -> Vec<(&'static str, String, bool)> {
     vec![
-        ("absolute home path", ["", "home", ""].join("/")),
-        ("LAN address", ["192", "168", ""].join(".")),
-        ("HuggingFace token", ["h", "f", "_"].concat()),
-        ("database password", ["cortex", "_gw"].concat()),
+        ("absolute home path", ["", "home", ""].join("/"), true),
+        ("macOS home path", ["", "Users", ""].join("/"), true),
+        ("LAN address", ["192", "168", ""].join("."), true),
+        (
+            "LAN hostname",
+            ["j", "o", "n", "p", "c", "0", "1"].concat(),
+            false,
+        ),
+        (
+            "sudo credential",
+            ["J", "o", "n", "i", "D", "i", "m", "o"].concat(),
+            true,
+        ),
+        ("HuggingFace token", ["h", "f", "_"].concat(), true),
+        ("GitHub token", ["g", "h", "p", "_"].concat(), true),
+        (
+            "OpenAI project token",
+            ["s", "k", "-", "p", "r", "o", "j", "-"].concat(),
+            true,
+        ),
+        ("AWS access key", ["A", "K", "I", "A"].concat(), true),
+        ("database password", ["cortex", "_gw"].concat(), true),
     ]
+}
+
+fn collect_git_tracked(root: &Path) -> Vec<PathBuf> {
+    let Ok(out) = std::process::Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    out.stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .map(|rel| root.join(rel))
+        .filter(|p| p.is_file() && fs::metadata(p).is_ok_and(|m| m.len() <= MAX_SCAN_BYTES))
+        .collect()
 }
 
 #[test]
@@ -68,24 +106,32 @@ fn tracked_files_carry_no_private_paths_or_secrets() {
     let root = repo_root();
     let mut files = Vec::new();
     collect_files(&root, &mut files);
-    assert!(!files.is_empty(), "no files found under {}", root.display());
+    let mut seen: std::collections::BTreeSet<PathBuf> = files.into_iter().collect();
+    seen.extend(collect_git_tracked(&root));
+    assert!(!seen.is_empty(), "no files found under {}", root.display());
 
     let needles = forbidden_needles();
     let mut violations = Vec::new();
-    for path in &files {
+    for path in &seen {
         let Ok(bytes) = fs::read(path) else {
             continue;
         };
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
-        for (label, needle) in &needles {
-            if text.contains(needle) {
-                let line = text
-                    .lines()
-                    .position(|l| l.contains(needle))
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
+        let lower = text.to_ascii_lowercase();
+        for (label, needle, case_sensitive) in &needles {
+            let matched_line = if *case_sensitive {
+                text.contains(needle)
+                    .then(|| text.lines().position(|l| l.contains(needle)))
+            } else {
+                let nl = needle.to_ascii_lowercase();
+                lower
+                    .contains(&nl)
+                    .then(|| lower.lines().position(|l| l.contains(&nl)))
+            };
+            if let Some(pos) = matched_line {
+                let line = pos.map(|i| i + 1).unwrap_or(0);
                 let rel = path.strip_prefix(&root).unwrap_or(path);
                 violations.push(format!("{}:{} ({label})", rel.display(), line));
             }

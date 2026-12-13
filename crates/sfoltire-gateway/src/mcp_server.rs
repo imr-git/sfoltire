@@ -1,7 +1,7 @@
 //! MCP server (stdio) exposing the memory system and multi-agent Blackboard to
 //! agent runtimes (`OpenCode`, `Pi` / `codemode`, `Hermes`, `Claude Code`, etc.).
 //!
-//! Six focused tools, engineered for minimum token overhead:
+//! Seven focused tools (+ `upsert_project`), engineered for minimum token overhead:
 //!
 //! | tool | purpose |
 //! |---|---|
@@ -11,6 +11,7 @@
 //! | `report_fact` | write `CLAIMED` / `VERIFIED_TRUE` / `FALSIFIED` / `pin` to the Blackboard |
 //! | `list_projects` | list Knowledge Bases with block/embedding/edge/truth counters |
 //! | `blackboard_stats` | multi-agent Blackboard telemetry & cross-agent verification metrics |
+//! | `code_inspect` | AST `symbol` source, `neighbors` call/inherit graph, `outline`, or `similar` code |
 //!
 //! Design choices for token efficiency:
 //! * Returns `CallToolResult::success(vec![ContentBlock::text(...)])` rather than
@@ -358,6 +359,33 @@ pub struct ReportFactInput {
     pub confidence: Option<f32>,
     #[serde(default)]
     pub project: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CodeInspectInput {
+    #[schemars(description = "Inspection mode: symbol, neighbors, outline, or similar")]
+    pub action: String,
+    #[serde(default)]
+    #[schemars(description = "Symbol name, mem:id, or file path")]
+    pub target: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "File path for outline or symbol disambiguation")]
+    pub path: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "KB slug or * (defaults to active KB)")]
+    pub project: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Traversal hops for neighbors (1 or 2)")]
+    pub depth: Option<u8>,
+    #[serde(default)]
+    #[schemars(description = "Edge direction for neighbors: out, in, or both")]
+    pub direction: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Result cap (default 20 neighbors, 8 similar, 100 outline)")]
+    pub top_k: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Source character cap for symbol mode (default 12000)")]
+    pub max_chars: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -969,6 +997,35 @@ impl SfoltireMcp {
             .map_err(internal)?;
         json_result(&outcome)
     }
+    #[tool(
+        description = "Inspect indexed AST/graph code cleanly: `symbol` (full untruncated source), `neighbors` (1-2 hop call/inherit graph + imports), `outline` (file symbols + tree-sitter syntax errors), or `similar` (nearest code symbols).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn code_inspect(
+        &self,
+        Parameters(input): Parameters<CodeInspectInput>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = self
+            .gateway
+            .code_inspect(introspect::CodeInspectRequest {
+                action: input.action,
+                project: input.project,
+                target: input.target,
+                path: input.path,
+                depth: input.depth,
+                direction: input.direction,
+                top_k: input.top_k,
+                max_chars: input.max_chars,
+            })
+            .await
+            .map_err(internal)?;
+        json_result(&out)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -978,7 +1035,7 @@ impl ServerHandler for SfoltireMcp {
             "sfoltire memory, 4-leg RAG & Blackboard:\n\
              1. DeLoop: never re-read `[folded:... -> mem:id]` files; call `recall_memory` with `grep`, line range, or comma-separated `mem:a,mem:b`.\n\
              2. Tail priority: `[truth_ledger]` and `[recall_hint]` notes override older turns.\n\
-             3. Isolation & Retrieval: use `upsert_project({ project, root_path, activate: true })` to create/switch isolated KBs; run `truth_query({})` or `search_hybrid` before guessing.\n\
+             3. Isolation & Retrieval: use `upsert_project({ project, root_path, activate: true })` to create/switch isolated KBs; run `truth_query({})`, `search_hybrid`, or `code_inspect({ action: \"symbol|neighbors|outline|similar\", target })` before guessing.\n\
              4. Blackboard: report `CLAIMED` hypotheses; upgrade to `VERIFIED_TRUE`/`FALSIFIED` with `evidence_ref` + `author_agent` after deterministic proof.",
         )
     }

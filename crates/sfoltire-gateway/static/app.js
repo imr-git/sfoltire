@@ -835,10 +835,38 @@ function renderActivityPill() {
     : "Live gateway & CPU embedder status (click to open System & CPU)";
 }
 
+function effectiveMaxCtx() {
+  return Number(
+    state.health?.upstream?.max_ctx ||
+      state.settings?.upstream_max_ctx ||
+      state.settings?.detected_max_ctx ||
+      131072
+  );
+}
+
+function activeContextSession() {
+  const list = state.sessions || [];
+  if (state.selectedSession) {
+    const sel = list.find((s) => s.id === state.selectedSession);
+    if (sel) return sel;
+  }
+  return list.find((s) => Number(s.last_prompt_tokens || 0) > 0) || list[0] || null;
+}
+
 function renderPills() {
   const health = state.health;
   const host = $("#status-pills");
-  if (!health || unchanged("pills", health)) return;
+  const ctxSess = activeContextSession();
+  const effMaxCtx = effectiveMaxCtx();
+  const inUse = Number(ctxSess?.last_prompt_tokens || 0);
+  const pillSig = {
+    health,
+    sel: state.selectedSession,
+    inUse,
+    peak: Number(ctxSess?.peak_prompt_tokens || 0),
+    effMaxCtx,
+  };
+  if (!health || unchanged("pills", pillSig)) return;
   host.replaceChildren();
 
   const model = health.upstream_model || health.upstream?.model || "";
@@ -859,16 +887,21 @@ function renderPills() {
   const emb = health.embedding || {};
   const embHost = shortEndpoint(emb.url, ":8082");
   const thrLabel = emb.threads ? `/${emb.threads}t` : "";
+  const embHealthy = Boolean(emb.ok) && !emb.last_error;
   host.append(
     pill(
       `Embed ${embHost}`,
-      `${emb.dim || "?"}d${thrLabel} · ${num(health.embedding_pending_blocks)} pend`,
-      Boolean(emb.ok),
+      emb.last_error
+        ? `ERR · ${num(emb.failed_batches || 1)} fail`
+        : `${emb.dim || "?"}d${thrLabel} · ${num(health.embedding_pending_blocks)} pend`,
+      embHealthy,
       [
         `Embedder at ${emb.url || ""} (${emb.device || "cpu"} / ${emb.runtime || "http"})`,
-        `Model: ${emb.model || "?"} (requested ${emb.dim || "?"}d -> PG halfvec(${emb.storage_dim || 1024}))`,
+        `Resolved Model: ${emb.resolved_model || emb.model || "?"} (configured: ${emb.configured_model || "auto"} · family: ${emb.model_family || "?"})`,
+        emb.space_signature ? `Vector Space Signature: ${emb.space_signature} -> PG halfvec(${emb.storage_dim || 1024})` : "",
         emb.rss_mb ? `RAM RSS: ${Number(emb.rss_mb).toFixed(1)} MB · Threads: ${emb.threads || "?"}` : "",
         emb.cache_entries != null ? `Cache: ${num(emb.cache_entries)} entries, ${num(emb.cache_hits)} hits` : "",
+        emb.last_error ? `LAST ERROR: ${emb.last_error}` : "",
         `Global pending blocks across all KBs: ${num(health.embedding_pending_blocks)}`,
       ]
         .filter(Boolean)
@@ -894,6 +927,41 @@ function renderPills() {
       roots.length
         ? roots.map((r) => `${r.project} → ${r.root}`).join("\n")
         : "No watch roots registered (--watch DIR)"
+    )
+  );
+
+  const wmPct = Number(health.active_flags?.refold_activate_pct ?? 0.45);
+  const ctxRatio = effMaxCtx > 0 ? inUse / effMaxCtx : 0;
+  const effCtxLabel = inUse > 0
+    ? `${compactTok(inUse)} / ${compactTok(effMaxCtx)} (${Math.round(ctxRatio * 100)}%)`
+    : `0 / ${compactTok(effMaxCtx)}`;
+  host.append(
+    pill(
+      "Context",
+      effCtxLabel,
+      ctxRatio < Math.max(wmPct, 0.85) || inUse === 0,
+      ctxSess
+        ? [
+            `Live session: ${ctxSess.id}`,
+            `In use (prompt): ${num(inUse)} / ${num(effMaxCtx)} tok (${pct(ctxRatio * 100)})`,
+            `KV cached: ${num(ctxSess.last_cached_tokens || 0)} tok`,
+            `Session peak: ${num(ctxSess.peak_prompt_tokens || inUse)} tok`,
+            `Compactions detected: ${num(ctxSess.compaction_count || 0)}`,
+          ].join("\n")
+        : `Context ceiling: ${num(effMaxCtx)} tok`
+    )
+  );
+
+  const synFiles = Number(health.syntax_error_files || 0);
+  const synTotal = Number(health.syntax_errors || 0);
+  host.append(
+    pill(
+      "Syntax",
+      synFiles > 0 ? `${synFiles} file${synFiles === 1 ? "" : "s"} (${synTotal} err)` : "0 err",
+      synFiles === 0,
+      synFiles > 0
+        ? `${num(synFiles)} indexed files currently carry tree-sitter syntax diagnostics (${num(synTotal)} errors total). Click Refresh in Graph/Outline or fix the source files.`
+        : "tree-sitter AST syntax checker active across indexed project files (0 syntax errors)."
     )
   );
 }
@@ -1010,14 +1078,54 @@ function renderSavedCell(session) {
   );
 }
 
+function renderContextCell(session) {
+  const maxCtx = effectiveMaxCtx();
+  const live = Number(session.last_prompt_tokens || 0);
+  const peak = Number(session.peak_prompt_tokens || live);
+  const cached = Number(session.last_cached_tokens || 0);
+  const compactions = Number(session.compaction_count || 0);
+  if (live <= 0) return cell("—", "num muted");
+  const ratio = maxCtx > 0 ? Math.min(1, live / maxCtx) : 0;
+  const pctVal = Math.round(ratio * 100);
+  const wmPct = Number(state.health?.active_flags?.refold_activate_pct ?? 0.45);
+  const fillClass = ratio >= 0.8 ? "bad" : ratio >= wmPct ? "warn" : "";
+  const tip = [
+    `In use (latest turn): ${num(live)} / ${num(maxCtx)} tok (${pctVal}%)`,
+    `Latest KV cached: ${num(cached)} tok`,
+    `Peak in session: ${num(peak)} tok`,
+    `Compactions (⚡ >=10% drop): ${num(compactions)}`,
+  ].join("\n");
+  const line = h(
+    "span",
+    { class: "ctx-cell-line" },
+    h("span", {}, `${compactTok(live)} (${pctVal}%)`),
+    compactions > 0
+      ? h("span", { class: "compaction-chip" }, `⚡${num(compactions)}`)
+      : null
+  );
+  const bar = h(
+    "span",
+    { class: "ctx-mini-bar" },
+    h("i", { class: ("ctx-mini-fill " + fillClass).trim(), style: `width:${Math.max(3, pctVal)}%` })
+  );
+  return h("td", { class: "num", title: tip }, h("div", { class: "ctx-cell-wrap" }, line, bar));
+}
+
 function renderSessions() {
   const host = $("#sessions-table");
+  const sig = {
+    sessions: state.sessions,
+    sel: state.selectedSession,
+    maxCtx: effectiveMaxCtx(),
+  };
   if (!state.sessions.length) {
-    if (unchanged("sessions", state.sessions)) return;
+    if (unchanged("sessions", sig)) return;
     host.replaceChildren(h("div", { class: "empty" }, t("no_sessions")));
+    renderPills();
+    renderSessionContextPanel();
     return;
   }
-  if (unchanged("sessions", state.sessions)) return;
+  if (unchanged("sessions", sig)) return;
   const rows = state.sessions.map((session) => {
     const row = h(
       "tr",
@@ -1030,6 +1138,7 @@ function renderSessions() {
       cell(fmtTime(session.last_activity)),
       cell(short(session.model, 24), "mono"),
       cell(num(session.message_count), "num"),
+      renderContextCell(session),
       cell(pct(session.cache_hit_pct), "num"),
       cell(num(session.folded_count), "num"),
       renderSavedCell(session),
@@ -1057,17 +1166,20 @@ function renderSessions() {
       state.selectedSession = session.id;
       $$("#sessions-table tbody tr").forEach((tr) => tr.classList.remove("selected"));
       row.classList.add("selected");
+      renderPills();
       loadMessages(session.id).catch(report);
     });
     return row;
   });
   host.replaceChildren(
     table(
-      ["updated", "model", "msgs", "cache", "folded", "saved (%)", "tok/s", "ttft", ""],
+      ["updated", "model", "msgs", "context (live)", "cache", "folded", "saved (%)", "tok/s", "ttft", ""],
       rows,
       t("no_sessions")
     )
   );
+  renderPills();
+  renderSessionContextPanel();
 }
 
 async function deleteSession(sessionId) {
@@ -1132,7 +1244,18 @@ function messageCard(message) {
     message.tok_s == null ? null : h("span", { class: "muted" }, `${Number(message.tok_s).toFixed(1)} tok/s`)
   );
 
-  const card = h("div", { class: "msg" }, head, h("pre", { class: "content" }, message.raw_content || ""));
+  if (message.role === "assistant" && (message.raw_content || "").startsWith("[tool_call:")) {
+    head.insertBefore(
+      badge("tool", "tool_call", "Assistant invoked tool(s) without visible prose text"),
+      head.children[1] || null
+    );
+  }
+  const card = h(
+    "div",
+    { class: "msg", "data-msg-id": String(message.id || "") },
+    head,
+    h("pre", { class: "content" }, message.raw_content || "")
+  );
 
   if (message.reasoning) {
     card.append(
@@ -1197,10 +1320,288 @@ function messageMatchesFilter(message) {
   return haystack.includes(query);
 }
 
+function svgEl(tag, attrs = {}, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, val] of Object.entries(attrs)) {
+    if (val != null) node.setAttribute(key, String(val));
+  }
+  for (const ch of children.flat()) {
+    if (ch == null || ch === false) continue;
+    node.append(typeof ch === "string" || typeof ch === "number" ? document.createTextNode(String(ch)) : ch);
+  }
+  return node;
+}
+
+function ctxKpi(label, val, sub, cls) {
+  return h(
+    "div",
+    { class: "ctx-kpi" },
+    h("div", { class: "ctx-kpi-label" }, label),
+    h("div", { class: ("ctx-kpi-val " + (cls || "")).trim() }, val),
+    sub ? h("div", { class: "ctx-kpi-sub" }, sub) : null
+  );
+}
+
+function renderSessionContextPanel() {
+  const host = $("#session-context-panel");
+  if (!host) return;
+  if (!state.selectedSession) {
+    host.hidden = true;
+    host.replaceChildren();
+    return;
+  }
+  const maxCtx = Math.max(1024, effectiveMaxCtx());
+  const flags = state.health?.active_flags || {};
+  const highPct = Number(flags.refold_activate_pct ?? 0.45);
+  const lowPct = Number(flags.refold_low_pct ?? 0.25);
+
+  const turns = (state.messages || [])
+    .filter((m) => m.role === "assistant" && Number(m.prompt_tokens || 0) > 0)
+    .slice()
+    .sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+
+  const sessMeta = (state.sessions || []).find((s) => s.id === state.selectedSession);
+  const inUse = turns.length
+    ? Number(turns[turns.length - 1].prompt_tokens || 0)
+    : Number(sessMeta?.last_prompt_tokens || 0);
+  const lastCached = turns.length
+    ? Number(turns[turns.length - 1].cached_tokens || 0)
+    : Number(sessMeta?.last_cached_tokens || 0);
+  const peak = turns.length
+    ? Math.max(...turns.map((m) => Number(m.prompt_tokens || 0)))
+    : Number(sessMeta?.peak_prompt_tokens || inUse);
+
+  if (inUse <= 0 && !turns.length) {
+    host.hidden = true;
+    host.replaceChildren();
+    return;
+  }
+
+  let compactionCount = 0;
+  const compactionIndices = new Set();
+  for (let i = 1; i < turns.length; i++) {
+    const prev = Number(turns[i - 1].prompt_tokens || 0);
+    const cur = Number(turns[i].prompt_tokens || 0);
+    if (prev - cur >= Math.max(2048, prev * 0.1)) {
+      compactionCount++;
+      compactionIndices.add(i);
+    }
+  }
+  if (!turns.length && sessMeta) {
+    compactionCount = Number(sessMeta.compaction_count || 0);
+  }
+
+  const ratio = inUse / maxCtx;
+  const pctInUse = (ratio * 100).toFixed(1);
+  const headroom = Math.max(0, maxCtx - inUse);
+  const cachePct = inUse > 0 ? ((100 * lastCached) / inUse).toFixed(1) : "0.0";
+  const useClass = ratio >= 0.8 ? "bad-text" : ratio >= highPct ? "" : "ok-text";
+
+  const kpis = h(
+    "div",
+    { class: "ctx-kpis" },
+    ctxKpi("Live Context (In Use)", `${num(inUse)} tok`, `${pctInUse}% of ${compactTok(maxCtx)}`, useClass),
+    ctxKpi("Free Headroom", `${num(headroom)} tok`, `Watermark: ${Math.round(highPct * 100)}% → ${Math.round(lowPct * 100)}%`),
+    ctxKpi("Last KV Cached", `${num(lastCached)} tok`, `${cachePct}% of live prompt`),
+    ctxKpi("Session Peak", `${num(peak)} tok`, `${((100 * peak) / maxCtx).toFixed(1)}% max seen`),
+    ctxKpi("Compactions (⚡)", `${num(compactionCount)}`, turns.length ? `Over ${turns.length} LLM turns` : "From DB telemetry")
+  );
+
+  const head = h(
+    "div",
+    { class: "ctx-panel-head" },
+    h("b", {}, "Live Context Window & KV Cache Trajectory"),
+    h("span", { class: "muted mono" }, short(state.selectedSession, 36))
+  );
+
+  host.hidden = false;
+  host.replaceChildren(head, kpis);
+
+  if (turns.length >= 1) {
+    const W = 760;
+    const H = 158;
+    const padL = 48;
+    const padR = 16;
+    const padT = 14;
+    const padB = 22;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const yCeil = Math.max(maxCtx, Math.round(peak * 1.05));
+    const xAt = (i) =>
+      turns.length === 1 ? padL + plotW / 2 : padL + (i / (turns.length - 1)) * plotW;
+    const yAt = (tok) =>
+      padT + plotH - (Math.max(0, Math.min(yCeil, tok)) / yCeil) * plotH;
+
+    const svg = svgEl("svg", {
+      class: "ctx-chart",
+      viewBox: `0 0 ${W} ${H}`,
+      preserveAspectRatio: "none",
+      role: "img",
+      "aria-label": "Context window usage trajectory across turns",
+    });
+
+    const addGuide = (val, label, stroke, dash) => {
+      if (val <= 0 || val > yCeil) return;
+      const y = yAt(val).toFixed(1);
+      svg.append(
+        svgEl("line", {
+          x1: padL,
+          x2: W - padR,
+          y1: y,
+          y2: y,
+          stroke,
+          "stroke-width": 1,
+          "stroke-dasharray": dash || "4 3",
+          opacity: "0.75",
+        }),
+        svgEl(
+          "text",
+          { x: 4, y: Number(y) + 3, fill: stroke, "font-size": 9.5, "font-family": "ui-monospace, monospace" },
+          label
+        )
+      );
+    };
+    addGuide(maxCtx, compactTok(maxCtx), "var(--bad)", "5 3");
+    addGuide(maxCtx * highPct, `${Math.round(highPct * 100)}%`, "var(--warn)", "4 4");
+    addGuide(maxCtx * lowPct, `${Math.round(lowPct * 100)}%`, "var(--good)", "2 4");
+    svg.append(
+      svgEl("line", {
+        x1: padL,
+        x2: W - padR,
+        y1: padT + plotH,
+        y2: padT + plotH,
+        stroke: "var(--line)",
+        "stroke-width": 1,
+      })
+    );
+
+    if (turns.length >= 2) {
+      const areaPts = [`${xAt(0).toFixed(1)},${(padT + plotH).toFixed(1)}`];
+      for (let i = 0; i < turns.length; i++) {
+        const cTok = Number(turns[i].cached_tokens || 0);
+        areaPts.push(`${xAt(i).toFixed(1)},${yAt(cTok).toFixed(1)}`);
+      }
+      areaPts.push(`${xAt(turns.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`);
+      svg.append(
+        svgEl("polygon", {
+          points: areaPts.join(" "),
+          fill: "var(--good)",
+          opacity: "0.22",
+        })
+      );
+
+      const linePts = turns
+        .map((m, i) => `${xAt(i).toFixed(1)},${yAt(Number(m.prompt_tokens || 0)).toFixed(1)}`)
+        .join(" ");
+      svg.append(
+        svgEl("polyline", {
+          points: linePts,
+          fill: "none",
+          stroke: "var(--accent-2)",
+          "stroke-width": 2.2,
+          "stroke-linejoin": "round",
+        })
+      );
+    }
+
+    for (let i = 0; i < turns.length; i++) {
+      const m = turns[i];
+      const pt = Number(m.prompt_tokens || 0);
+      const ct = Number(m.cached_tokens || 0);
+      const cx = xAt(i).toFixed(1);
+      const cy = yAt(pt).toFixed(1);
+      const isCompact = compactionIndices.has(i);
+      const prevPt = i > 0 ? Number(turns[i - 1].prompt_tokens || 0) : pt;
+      const delta = i > 0 ? pt - prevPt : pt;
+      const deltaLabel = i > 0 ? `${delta >= 0 ? "+" : ""}${num(delta)} tok` : "initial";
+
+      if (isCompact) {
+        svg.append(
+          svgEl("line", {
+            x1: cx,
+            x2: cx,
+            y1: padT,
+            y2: padT + plotH,
+            stroke: "var(--accent)",
+            "stroke-width": 1.2,
+            "stroke-dasharray": "2 2",
+          }),
+          svgEl(
+            "text",
+            {
+              x: cx,
+              y: padT + 9,
+              "text-anchor": "middle",
+              fill: "var(--accent)",
+              "font-size": 10.5,
+            },
+            "⚡"
+          )
+        );
+      }
+
+      const dot = svgEl(
+        "circle",
+        {
+          class: "ctx-dot",
+          cx,
+          cy,
+          r: isCompact ? 4.5 : i === turns.length - 1 ? 4.2 : 2.8,
+          fill: isCompact ? "var(--accent)" : i === turns.length - 1 ? "var(--warn)" : "var(--accent-2)",
+          stroke: "var(--panel)",
+          "stroke-width": 1,
+        },
+        svgEl(
+          "title",
+          {},
+          `Turn #${i + 1} (${fmtTime(m.created_at)})\nPrompt: ${num(pt)} / ${num(maxCtx)} tok (${((100 * pt) / maxCtx).toFixed(1)}%)\nCached: ${num(ct)} tok\nΔ vs prev: ${deltaLabel}${isCompact ? "\n⚡ Context compacted" : ""}`
+        )
+      );
+      if (m.id != null) {
+        dot.addEventListener("click", () => {
+          const el = $(`#messages .msg[data-msg-id="${String(m.id)}"]`);
+          if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+      }
+      svg.append(dot);
+    }
+
+    svg.append(
+      svgEl(
+        "text",
+        { x: padL, y: H - 5, fill: "var(--muted)", "font-size": 9.5, "font-family": "ui-monospace, monospace" },
+        `Turn 1 (${fmtTime(turns[0].created_at)})`
+      ),
+      svgEl(
+        "text",
+        {
+          x: W - padR,
+          y: H - 5,
+          "text-anchor": "end",
+          fill: "var(--muted)",
+          "font-size": 9.5,
+          "font-family": "ui-monospace, monospace",
+        },
+        `Turn ${turns.length} (${compactTok(inUse)} live)`
+      )
+    );
+
+    const legend = h(
+      "div",
+      { class: "ctx-legend" },
+      h("span", {}, "━ Prompt Tokens (In Use)"),
+      h("span", {}, "▓ KV Cached Tokens"),
+      h("span", {}, "⚡ Compaction Drop (click any dot to jump to message)")
+    );
+    host.append(h("div", { class: "ctx-chart-wrap" }, svg), legend);
+  }
+}
+
 function renderMessages(preserveScroll) {
   const host = $("#messages");
   const countNode = $("#msg-count");
   const scroll = preserveScroll ? host.scrollTop : 0;
+  renderSessionContextPanel();
   if (!state.selectedSession) {
     if (countNode) countNode.textContent = "";
     host.replaceChildren(h("div", { class: "muted" }, t("select_session")));
@@ -2510,7 +2911,7 @@ async function refreshGraph() {
           {},
           h(
             "button",
-            { type: "button", class: "mem-link", onclick: () => openMemory(n.mem_id).catch(report) },
+            { type: "button", class: "mem-link", onclick: () => inspectGraphNode(proj, n.mem_id).catch(report) },
             n.mem_id
           )
         ),
@@ -2535,7 +2936,7 @@ async function refreshGraph() {
           {},
           h(
             "button",
-            { type: "button", class: "mem-link", onclick: () => openMemory(e.src_mem_id).catch(report) },
+            { type: "button", class: "mem-link", onclick: () => inspectGraphNode(proj, e.src_mem_id).catch(report) },
             short(e.src_label || e.src_mem_id, 40)
           )
         ),
@@ -2545,7 +2946,7 @@ async function refreshGraph() {
           {},
           h(
             "button",
-            { type: "button", class: "mem-link", onclick: () => openMemory(e.dst_mem_id).catch(report) },
+            { type: "button", class: "mem-link", onclick: () => inspectGraphNode(proj, e.dst_mem_id).catch(report) },
             short(e.dst_label || e.dst_mem_id, 40)
           )
         ),
@@ -2556,6 +2957,78 @@ async function refreshGraph() {
       table(["source", "edge_kind", "target", "weight"], edgeRows, "0 graph edges in this KB yet.")
     );
   }
+}
+
+async function inspectGraphNode(project, memId) {
+  const host = $("#graph-inspector");
+  if (!host) {
+    return openMemory(memId);
+  }
+  host.hidden = false;
+  host.replaceChildren(h("div", { class: "muted" }, `Inspecting ${memId}…`));
+  const [nbData, symData] = await Promise.all([
+    api("/v1/inspect", {
+      method: "POST",
+      body: JSON.stringify({ action: "neighbors", project, target: memId, depth: 2, direction: "both", top_k: 20 }),
+    }),
+    api("/v1/inspect", {
+      method: "POST",
+      body: JSON.stringify({ action: "symbol", project, target: memId, max_chars: 4000 }),
+    }).catch(() => null),
+  ]);
+  const target = nbData.target || symData?.target || { mem_id: memId };
+  const label = target.symbol ? `${target.path || ""}:${target.line_start || 0} · ${target.symbol}` : (target.path || memId);
+  const head = h(
+    "div",
+    { class: "panel-head" },
+    h("h3", { class: "sub mono" }, `Inspector · ${label}`),
+    h(
+      "div",
+      { class: "row" },
+      h("button", { type: "button", class: "sm", onclick: () => openMemory(memId).catch(report) }, "Raw Block"),
+      h("button", { type: "button", class: "sm", onclick: () => { host.hidden = true; } }, "Close")
+    )
+  );
+  const nbRows = (nbData.neighbors || []).map((n) =>
+    h(
+      "tr",
+      {},
+      cell(`${n.hop}`, "num"),
+      cell(n.direction, "mono"),
+      cell(n.edge_kind, "mono"),
+      h(
+        "td",
+        {},
+        h(
+          "button",
+          { type: "button", class: "mem-link", onclick: () => inspectGraphNode(project, n.mem_id).catch(report) },
+          short(n.symbol || n.path || n.mem_id, 44)
+        )
+      ),
+      cell(n.path ? `${n.path}:${n.line_start}` : "—", "mono"),
+      cell(Number(n.weight || 0).toFixed(2), "num")
+    )
+  );
+  const impList = (nbData.imports || []).map((imp) =>
+    h(
+      "button",
+      { type: "button", class: "sm mono", onclick: () => inspectGraphNode(project, imp.mem_id).catch(report) },
+      `${imp.direction === "out" ? "→" : "←"} ${imp.path || imp.mem_id}`
+    )
+  );
+  const parts = [head];
+  if (impList.length) {
+    parts.push(h("div", { class: "row mt-8" }, h("span", { class: "muted" }, "Imports:"), ...impList));
+  }
+  parts.push(
+    h("div", { class: "table-wrap mt-8" }, table(["hop", "dir", "kind", "neighbor", "location", "weight"], nbRows, "0 call/inherit neighbors for this node."))
+  );
+  if (symData && symData.code) {
+    parts.push(
+      h("pre", { class: "content mt-8" }, symData.code + (symData.truncated ? "\n… [truncated]" : ""))
+    );
+  }
+  host.replaceChildren(...parts);
 }
 
 async function rebuildAstGraphForSelection() {
@@ -2603,7 +3076,9 @@ function renderSystem() {
         ),
         metaList([
           ["Endpoint", emb.url || "disabled"],
-          ["Model", emb.model || "—"],
+          ["Model", emb.resolved_model && emb.configured_model && emb.resolved_model !== emb.configured_model ? `${emb.resolved_model} (auto-resolved from ${emb.configured_model})` : (emb.model || "—")],
+          ["Family / Space", `${emb.model_family || "—"} · sig=${emb.space_signature || "—"}`],
+          ["Last Embed Error", emb.last_error || "none"],
           ["Device / Runtime", `${emb.device || "cpu"} · ${emb.runtime || "openai-http"}`],
           ["RAM (RSS)", emb.rss_mb != null ? `${Number(emb.rss_mb).toFixed(1)} MB (${(Number(emb.rss_mb) / 1024).toFixed(2)} GB)` : "—"],
           ["CPU Threads", emb.threads != null ? num(emb.threads) : "—"],

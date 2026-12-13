@@ -87,6 +87,8 @@ pub struct Config {
     /// Inject matching live `VERIFIED_TRUE`/`FALSIFIED` facts and `pin`/`live_*`
     /// fields at the tail of `/v1/chat/completions` without mutating prefix cache.
     pub tail_truth: bool,
+    /// Keep assistant reasoning_content untouched below the ReFold watermark so KV cache prefixes stay byte-identical.
+    pub preserve_prefix_below_watermark: bool,
     /// Bounded character budget for automatic tail snippet recall when a client
     /// has no MCP `recall_memory` tool registered (`0` disables auto-recall).
     pub tail_recall_chars: usize,
@@ -120,6 +122,17 @@ pub struct Config {
     /// (`date_1` vs `date_01`, invalid JSON/Python/HTML, escaped newlines) and
     /// cross-lingual semantic session recall hints at the prompt tail.
     pub contract_guard: bool,
+    /// Inject passive tree-sitter `[syntax_alert: ...]` hints on user turns
+    /// when indexed workspace files contain syntax errors.
+    pub syntax_alerts: bool,
+    /// Number of newest historical images/keyframes kept raw in live context before
+    /// monotonically folding older visuals into deterministic stubs (`0` disables).
+    pub keep_recent_visuals: usize,
+    /// Hard per-video Qwen4-VL vision-token ceiling when transcoding `video_url` inputs.
+    pub max_video_tokens: usize,
+    /// Maximum pixel edge (`width` or `height`) for incoming `data:image/...` parts
+    /// (`0` disables downscaling; non-zero downscales 4K/oversized captures deterministically).
+    pub max_image_edge: u32,
 }
 
 impl Default for Config {
@@ -151,12 +164,13 @@ impl Default for Config {
             hnsw_ef_search: 100,
             trgm_threshold: 0.15,
             tail_truth: true,
+            preserve_prefix_below_watermark: true,
             tail_recall_chars: 1_200,
             clean_alias: true,
             hanzi_ban_path: None,
             hanzi_ban_ids: Vec::new(),
             length_rescue: true,
-            length_rescue_max_tokens: 600,
+            length_rescue_max_tokens: 1_600,
             loop_break: false,
             loop_break_cosine: 0.90,
             loop_break_min_tokens: 1_200,
@@ -167,6 +181,10 @@ impl Default for Config {
             date_format: "24h".to_string(),
             max_body_mb: 512,
             contract_guard: true,
+            syntax_alerts: true,
+            keep_recent_visuals: 6,
+            max_video_tokens: 3_600,
+            max_image_edge: 1_536,
         }
     }
 }
@@ -183,10 +201,9 @@ impl Config {
         if let Ok(v) = std::env::var("DATABASE_URL") {
             cfg.database_url = v;
         }
-        if let Ok(v) = std::env::var("SFOLTIRE_API_TOKEN") {
-            let v = v.trim().to_string();
-            cfg.api_token = (!v.is_empty()).then_some(v);
-        }
+        let api_tok_env = std::env::var("SFOLTIRE_API_TOKEN").ok();
+        let api_key_env = std::env::var("SFOLTIRE_API_KEY").ok();
+        cfg.api_token = resolve_api_token_values(api_tok_env.as_deref(), api_key_env.as_deref());
         if let Ok(v) = std::env::var("SFOLTIRE_INDEX_ALLOWLIST") {
             cfg.index_allowlist = split_allowlist_paths(&v);
         }
@@ -274,6 +291,9 @@ impl Config {
         if let Ok(v) = std::env::var("SFOLTIRE_TAIL_TRUTH") {
             cfg.tail_truth = truthy(&v);
         }
+        if let Ok(v) = std::env::var("SFOLTIRE_PRESERVE_PREFIX_BELOW_WATERMARK") {
+            cfg.preserve_prefix_below_watermark = truthy(&v);
+        }
         if let Ok(v) = std::env::var("SFOLTIRE_TAIL_RECALL_CHARS") {
             cfg.tail_recall_chars = parse_env("SFOLTIRE_TAIL_RECALL_CHARS", &v)?;
         }
@@ -321,6 +341,21 @@ impl Config {
         }
         if let Ok(v) = std::env::var("SFOLTIRE_CONTRACT_GUARD") {
             cfg.contract_guard = truthy(&v);
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_SYNTAX_ALERTS") {
+            cfg.syntax_alerts = truthy(&v);
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_KEEP_RECENT_VISUALS") {
+            cfg.keep_recent_visuals =
+                parse_env::<usize>("SFOLTIRE_KEEP_RECENT_VISUALS", &v)?.min(64);
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_MAX_VIDEO_TOKENS") {
+            cfg.max_video_tokens =
+                parse_env::<usize>("SFOLTIRE_MAX_VIDEO_TOKENS", &v)?.clamp(300, 32_768);
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_MAX_IMAGE_EDGE") {
+            let edge = parse_env::<u32>("SFOLTIRE_MAX_IMAGE_EDGE", &v)?;
+            cfg.max_image_edge = if edge == 0 { 0 } else { edge.clamp(256, 4096) };
         }
         if let Ok(v) = std::env::var("SFOLTIRE_LOG") {
             // handled by main via tracing-subscriber; kept for completeness
@@ -397,6 +432,15 @@ pub fn normalize_v1_base_url(raw: &str) -> String {
     s
 }
 
+fn resolve_api_token_values(primary: Option<&str>, alias: Option<&str>) -> Option<String> {
+    [primary, alias]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn parse_env<T: std::str::FromStr>(name: &str, raw: &str) -> Result<T, GatewayError>
 where
     T::Err: std::fmt::Display,
@@ -449,4 +493,22 @@ pub fn split_allowlist_paths(raw: &str) -> Vec<PathBuf> {
         out.push(PathBuf::from(tail));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_api_token_prefers_primary_and_falls_back_to_api_key_alias() {
+        assert_eq!(
+            resolve_api_token_values(Some("  tok-1  "), Some("key-2")),
+            Some("tok-1".to_string())
+        );
+        assert_eq!(
+            resolve_api_token_values(Some("   "), Some("  key-2  ")),
+            Some("key-2".to_string())
+        );
+        assert_eq!(resolve_api_token_values(None, Some("   ")), None);
+    }
 }

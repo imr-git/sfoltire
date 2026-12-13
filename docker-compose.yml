@@ -1,12 +1,5 @@
-# sfoltire with its own PostgreSQL. The gateway still expects TabbyAPI (:8080)
-# and Harrier (:8082) on the host.
-#
-# Linux: `network_mode: host` is what lets the container reach the host
-# services on 127.0.0.1. On Docker Desktop (macOS/Windows) host networking does
-# not exist; delete that line, keep the published port, and replace the host
-# 127.0.0.1 in SFOLTIRE_UPSTREAM/SFOLTIRE_EMBED_URL with
-# `host.docker.internal`, adding:
-#   extra_hosts: ["host.docker.internal:host-gateway"]
+# sfoltire with its own PostgreSQL 17 + pgvector (cross-platform bridge: Linux / Windows / macOS).
+# Expects your local inference server on host :8080 and optional embedder on :8082.
 
 services:
   db:
@@ -16,8 +9,7 @@ services:
       POSTGRES_PASSWORD: CHANGE_ME
       POSTGRES_DB: sfoltire
     ports:
-      # 5434 on the host so it does not collide with a local cluster on 5433.
-      - "5434:5432"
+      - "127.0.0.1:5434:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
@@ -32,13 +24,19 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    network_mode: host
+    ports:
+      - "127.0.0.1:8083:8083"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
-      DATABASE_URL: postgres://sfoltire:CHANGE_ME@127.0.0.1:5434/sfoltire
-      SFOLTIRE_BIND: 127.0.0.1:8083
+      DATABASE_URL: postgres://sfoltire:CHANGE_ME@db:5432/sfoltire
+      SFOLTIRE_BIND: 0.0.0.0:8083
       SFOLTIRE_PROJECT: sfoltire
-      SFOLTIRE_UPSTREAM: http://127.0.0.1:8080/v1
-      SFOLTIRE_EMBED_URL: http://127.0.0.1:8082
+      SFOLTIRE_UPSTREAM: http://host.docker.internal:8080/v1
+      SFOLTIRE_EMBED_URL: http://host.docker.internal:8082
+      SFOLTIRE_EMBED_MODEL: auto
+      SFOLTIRE_LENGTH_RESCUE_MAX_TOKENS: "1600"
+      SFOLTIRE_LOOP_BREAK: "true"
       SFOLTIRE_LOG: info
     volumes:
       - ./:/repo:ro

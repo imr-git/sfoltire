@@ -52,6 +52,8 @@ pub struct SettingsPatch {
     #[serde(default)]
     pub tail_truth: Option<bool>,
     #[serde(default)]
+    pub preserve_prefix_below_watermark: Option<bool>,
+    #[serde(default)]
     pub tail_recall_chars: Option<usize>,
     #[serde(default)]
     pub length_rescue: Option<bool>,
@@ -63,6 +65,14 @@ pub struct SettingsPatch {
     pub clean_alias: Option<bool>,
     #[serde(default)]
     pub contract_guard: Option<bool>,
+    #[serde(default)]
+    pub syntax_alerts: Option<bool>,
+    #[serde(default)]
+    pub keep_recent_visuals: Option<usize>,
+    #[serde(default)]
+    pub max_video_tokens: Option<usize>,
+    #[serde(default)]
+    pub max_image_edge: Option<u32>,
 }
 
 impl SettingsPatch {
@@ -143,6 +153,9 @@ impl SettingsPatch {
         if let Some(tt) = self.tail_truth {
             cfg.tail_truth = tt;
         }
+        if let Some(pp) = self.preserve_prefix_below_watermark {
+            cfg.preserve_prefix_below_watermark = pp;
+        }
         if let Some(trc) = self.tail_recall_chars {
             cfg.tail_recall_chars = trc.min(32_000);
         }
@@ -160,6 +173,18 @@ impl SettingsPatch {
         }
         if let Some(cg) = self.contract_guard {
             cfg.contract_guard = cg;
+        }
+        if let Some(sa) = self.syntax_alerts {
+            cfg.syntax_alerts = sa;
+        }
+        if let Some(krv) = self.keep_recent_visuals {
+            cfg.keep_recent_visuals = krv.min(64);
+        }
+        if let Some(mvt) = self.max_video_tokens {
+            cfg.max_video_tokens = mvt.clamp(300, 32_768);
+        }
+        if let Some(mie) = self.max_image_edge {
+            cfg.max_image_edge = if mie == 0 { 0 } else { mie.clamp(256, 4096) };
         }
     }
 }
@@ -213,13 +238,18 @@ pub fn view_from_config(cfg: &Config, detected_max_ctx: Option<usize>) -> Value 
         "query_guard_graph": cfg.refold.query_guard_graph,
         "coordinated_epoch": cfg.refold.coordinated_epoch,
         "tail_truth": cfg.tail_truth,
+        "preserve_prefix_below_watermark": cfg.preserve_prefix_below_watermark,
         "tail_recall_chars": cfg.tail_recall_chars,
         "length_rescue": cfg.length_rescue,
         "length_rescue_max_tokens": cfg.length_rescue_max_tokens,
         "loop_break": cfg.loop_break,
         "clean_alias": cfg.clean_alias,
         "contract_guard": cfg.contract_guard,
+        "syntax_alerts": cfg.syntax_alerts,
         "max_body_mb": cfg.max_body_mb,
+        "keep_recent_visuals": cfg.keep_recent_visuals,
+        "max_video_tokens": cfg.max_video_tokens,
+        "max_image_edge": cfg.max_image_edge,
     })
 }
 
@@ -243,5 +273,6 @@ pub async fn persist_and_apply(gw: &Gateway, patch: SettingsPatch) -> Result<Con
     let mut next_cfg = (*gw.config()).clone();
     patch.apply_to(&mut next_cfg);
     gw.apply_config(next_cfg.clone())?;
+    let _ = gw.reconcile_embed_space().await;
     Ok(next_cfg)
 }

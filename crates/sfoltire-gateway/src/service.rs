@@ -81,7 +81,6 @@ pub struct WatchRoot {
 #[derive(Debug, Clone)]
 enum Slot {
     Content(usize, usize),
-    Field(usize, &'static str),
     ToolArg {
         msg_idx: usize,
         call_idx: usize,
@@ -706,6 +705,32 @@ impl Gateway {
 
     /// Live or 2s-cached embedder `/health` telemetry (CPU RSS, threads, ONNX
     /// runtime, cache stats, and gateway counters).
+    /// Reconcile the live embedder's vector-space signature against Postgres so
+    /// switching embedding model families automatically invalidates incompatible
+    /// vectors and queues a clean background re-embed.
+    pub async fn reconcile_embed_space(&self) -> Result<u64, GatewayError> {
+        if self.embed_client().is_none() {
+            return Ok(0);
+        }
+        let tel = self.embed_telemetry(true).await;
+        if !tel.ok {
+            return Ok(0);
+        }
+        let sig = tel
+            .space_signature
+            .clone()
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            .unwrap_or_default();
+        if sig.is_empty() {
+            return Ok(0);
+        }
+        let invalidated = store::sync_embed_space_signature(&self.pool, &sig).await?;
+        if invalidated > 0 {
+            let _ = crate::indexer::spawn_reembed_job(self.clone(), None, true);
+        }
+        Ok(invalidated)
+    }
+
     pub async fn embed_telemetry(&self, force_live: bool) -> crate::embed::EmbedderTelemetry {
         let cfg = self.config();
         let Some(client) = self.embed_client() else {
@@ -900,6 +925,120 @@ impl Gateway {
         truth::blackboard_stats(&self.pool, &project).await
     }
 
+    /// Unified AST/Graph/Similarity code inspection (`symbol`, `neighbors`,
+    /// `outline`, `similar`) shared by `POST /v1/inspect`, MCP `code_inspect`,
+    /// and the interactive Web UI Graph Inspector.
+    pub async fn code_inspect(
+        &self,
+        req: crate::db::introspect::CodeInspectRequest,
+    ) -> Result<crate::db::introspect::CodeInspectResponse, GatewayError> {
+        use crate::db::introspect;
+        let project = match req
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => p.to_string(),
+            None => self.active_default_project().await,
+        };
+        let target = req.target.as_deref();
+        let path = req.path.as_deref();
+        match req.action.trim().to_ascii_lowercase().as_str() {
+            "symbol" => {
+                introspect::inspect_symbol_source(
+                    &self.pool,
+                    &project,
+                    target,
+                    path,
+                    req.max_chars.unwrap_or(12_000),
+                )
+                .await
+            }
+            "outline" => {
+                introspect::inspect_file_outline(
+                    &self.pool,
+                    &project,
+                    target,
+                    path,
+                    req.top_k.unwrap_or(100),
+                )
+                .await
+            }
+            "neighbors" => {
+                introspect::inspect_neighbors(
+                    &self.pool,
+                    &project,
+                    target,
+                    path,
+                    req.depth.unwrap_or(1),
+                    req.direction.as_deref().unwrap_or("both"),
+                    req.top_k.unwrap_or(20),
+                )
+                .await
+            }
+            "similar" => {
+                let node = introspect::resolve_inspect_target(&self.pool, &project, target, path)
+                    .await?
+                    .ok_or_else(|| GatewayError::NotFound("target node not found".into()))?;
+                let (stored_vec, raw_content) =
+                    introspect::fetch_symbol_embedding_or_raw(&self.pool, &node.mem_id).await?;
+                let vec = match stored_vec {
+                    Some(v) => v,
+                    None => {
+                        let client = self.embed_client().ok_or_else(|| {
+                            GatewayError::bad_request(
+                                "target block has no stored embedding and embedder is disabled",
+                            )
+                        })?;
+                        let snippet = sfoltire_core::truncate_chars(
+                            &raw_content,
+                            crate::db::models::EMBED_TEXT_MAX_CHARS,
+                        )
+                        .to_string();
+                        let mut embs = client.embed_documents(&[snippet]).await?;
+                        let raw_vec = embs.pop().ok_or_else(|| {
+                            GatewayError::Embed("empty embedding response".into())
+                        })?;
+                        crate::embed::to_storage_halfvec(&raw_vec).0
+                    }
+                };
+                let base_sym = node
+                    .symbol
+                    .split('#')
+                    .next()
+                    .unwrap_or(&node.symbol)
+                    .to_string();
+                let similar = introspect::find_similar_symbols(
+                    &self.pool,
+                    &project,
+                    &node.mem_id,
+                    &node.path,
+                    &base_sym,
+                    &vec,
+                    req.top_k.unwrap_or(8),
+                )
+                .await?;
+                Ok(introspect::CodeInspectResponse {
+                    action: "similar".to_string(),
+                    project: node.project.clone(),
+                    target: Some(node),
+                    code: None,
+                    line_count: None,
+                    truncated: None,
+                    syntax_errors: Vec::new(),
+                    symbols: Vec::new(),
+                    neighbors: Vec::new(),
+                    imports: Vec::new(),
+                    similar,
+                })
+            }
+            other => Err(GatewayError::bad_request(format!(
+                "unknown inspect action `{other}` (expected symbol|neighbors|outline|similar)"
+            ))),
+        }
+    }
+
     // ── request pruning (ReFold k=3 / DeLoop) ───────────────────────────────
 
     /// Fold oversized history blocks out of `messages`, persist them as memory
@@ -954,9 +1093,178 @@ impl Gateway {
             .and_then(|r| r.as_str())
             .unwrap_or("")
             .to_string();
+        let last_is_tool_step = !messages.is_empty()
+            && (last_role == "tool"
+                || is_synthetic_tool_user_message(messages, messages.len() - 1));
+        let last_is_real_user = !messages.is_empty()
+            && last_role == "user"
+            && !is_synthetic_tool_user_message(messages, messages.len() - 1);
         let active_cfg = self.config();
         let mut cfg = active_cfg.refold_for_project(project);
         cfg.max_ctx_tokens = self.upstream_max_ctx().await.unwrap_or(0);
+
+        // Two-Phase Anti-Collapse Ephemeral CoT Pruning:
+        //   1. Synthetic tool-result `user` wrappers (e.g. `Attached image(s) from tool result:`)
+        //      never advance `last_real_user_idx`, preserving active CoT and the user prefix.
+        //   2. Always preserve up to the 2 newest non-empty CoT turns across the conversation tail:
+        //      active-loop sub-steps (`mi > last_real_user_idx`) stay up to 12,000 chars (2,400 if
+        //      larger); pre-query historical anchors (`mi < last_real_user_idx`) when fewer than 2
+        //      active CoT steps exist stay collapsed <= 1,600 chars so Qwen4 never sees 100%
+        //      `<think></think>` empty tags (which induces P(</think> | <think>) -> 1.0 collapse).
+        //   3. All older CoT blocks strip completely to 0 tokens without polluting `memory_blocks`.
+        const MAX_ACTIVE_STEP_THINK_CHARS: usize = 12_000;
+        const MAX_ANCHOR_THINK_CHARS: usize = 1_600;
+        let last_real_user_idx = (0..messages.len()).rev().find(|&i| {
+            messages[i].get("role").and_then(|r| r.as_str()) == Some("user")
+                && !is_synthetic_tool_user_message(messages, i)
+        });
+        let all_cot_indices: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.get("role").and_then(|r| r.as_str()) == Some("assistant")
+                    && (["reasoning_content", "reasoning"].iter().any(|f| {
+                        m.get(*f)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty())
+                    }) || m
+                        .get("content")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|s| self.adapter.extract(s).style != ReasoningStyle::None))
+            })
+            .map(|(mi, _)| mi)
+            .collect();
+        let pre_est_tokens = estimate_messages_prompt_chars(messages) / 3;
+        let watermark_tokens = if cfg.max_ctx_tokens > 0 && cfg.activate_pct > 0.0 {
+            ((cfg.max_ctx_tokens as f32) * cfg.activate_pct).round() as usize
+        } else {
+            0
+        };
+        let no_committed_folds = session.is_none_or(|s| s.folded_mem_ids.is_empty());
+        let preserve_prefix = active_cfg.preserve_prefix_below_watermark
+            && !active_cfg.strip_reasoning
+            && cfg.max_ctx_tokens > 0
+            && cfg.activate_pct > 0.0
+            && pre_est_tokens < watermark_tokens
+            && no_committed_folds;
+
+        let tail_cot_keep: HashSet<usize> = if active_cfg.strip_reasoning {
+            HashSet::new()
+        } else if preserve_prefix {
+            all_cot_indices.iter().copied().collect()
+        } else {
+            all_cot_indices.iter().rev().take(2).copied().collect()
+        };
+
+        let mut pre_pruned_reasoning_chars = 0usize;
+        for (mi, msg) in messages.iter_mut().enumerate() {
+            if msg.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+                continue;
+            }
+            let keep_tail_cot = tail_cot_keep.contains(&mi);
+            let is_active_step = last_real_user_idx.is_none_or(|lu| mi > lu);
+            let Some(map) = msg.as_object_mut() else {
+                continue;
+            };
+
+            if !keep_tail_cot {
+                for field in ["reasoning_content", "reasoning"] {
+                    if let Some(removed) = map.remove(field) {
+                        if let Some(s) = removed.as_str() {
+                            pre_pruned_reasoning_chars += s.len();
+                        }
+                    }
+                }
+                let has_tools = map
+                    .get("tool_calls")
+                    .and_then(|c| c.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                if let Some(raw_content) = map
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                {
+                    let ex = self.adapter.extract(&raw_content);
+                    if ex.style != ReasoningStyle::None {
+                        let new_body = if !ex.body.trim().is_empty() || has_tools {
+                            ex.body
+                        } else {
+                            sfoltire_core::adapters::collapse_reasoning(
+                                ex.reasoning.as_deref().unwrap_or(""),
+                                240,
+                            )
+                        };
+                        pre_pruned_reasoning_chars +=
+                            raw_content.len().saturating_sub(new_body.len());
+                        map.insert("content".to_string(), Value::String(new_body));
+                    }
+                }
+            } else {
+                if preserve_prefix {
+                    continue;
+                }
+                let (threshold, collapse_target) = if is_active_step {
+                    (MAX_ACTIVE_STEP_THINK_CHARS, 2_400)
+                } else {
+                    (MAX_ANCHOR_THINK_CHARS, MAX_ANCHOR_THINK_CHARS)
+                };
+                for field in ["reasoning_content", "reasoning"] {
+                    if let Some(text) = map.get(field).and_then(|v| v.as_str()).map(str::to_string)
+                    {
+                        if text.len() > threshold {
+                            let collapsed =
+                                sfoltire_core::adapters::collapse_reasoning(&text, collapse_target);
+                            pre_pruned_reasoning_chars +=
+                                text.len().saturating_sub(collapsed.len());
+                            map.insert(field.to_string(), Value::String(collapsed));
+                        }
+                    }
+                }
+                if let Some(raw_content) = map
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                {
+                    let ex = self.adapter.extract(&raw_content);
+                    if ex.style == ReasoningStyle::InlineTags {
+                        if let Some(ref r) = ex.reasoning {
+                            if r.len() > threshold {
+                                let collapsed =
+                                    sfoltire_core::adapters::collapse_reasoning(r, collapse_target);
+                                let next_content = if ex.body.trim().is_empty() {
+                                    format!("<think>{collapsed}</think>")
+                                } else {
+                                    format!("<think>{collapsed}</think>\n{}", ex.body)
+                                };
+                                pre_pruned_reasoning_chars +=
+                                    raw_content.len().saturating_sub(next_content.len());
+                                map.insert("content".to_string(), Value::String(next_content));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Monotonic Historical Visual Folding (Phase 6.5):
+        //   Keep the newest `keep_recent_visuals` image/keyframe parts raw (and never fold
+        //   images inside `last_real_user_idx`), while monotonically folding older historical
+        //   `data:image/` attachments into compact `[folded:image mime WxH (~N vision tok) sha256=... -> mem:...]`
+        //   stubs persisted as metadata-only rows (`source_kind="folded"`, path=`media/<mime>`).
+        let (
+            pre_pruned_visual_chars,
+            visual_folded_records,
+            visual_new_blocks,
+            visual_newly_committed,
+        ) = fold_historical_visual_parts(
+            messages,
+            project,
+            session,
+            active_cfg.keep_recent_visuals,
+            &cfg,
+            last_real_user_idx,
+        );
+
         // Multimodal-aware char estimate so 1.5 MB base64 screenshots/video do not
         // masquerade as ~400K text tokens and falsely trigger the 45% ReFold watermark.
         let total_messages_chars = estimate_messages_prompt_chars(messages);
@@ -1059,24 +1367,6 @@ impl Gateway {
                         }
                     }
                 }
-                // Reasoning replayed by the client (DeepSeek `reasoning_content`,
-                // some clients `reasoning`). It is folded like any other large
-                // block, but on its own field: the visible answer never changes.
-                for field in ["reasoning_content", "reasoning"] {
-                    if let Some(text) = message.get(field).and_then(|t| t.as_str()) {
-                        if !text.is_empty() {
-                            slots.push(Slot::Field(mi, field));
-                            inputs.push(RefoldInput {
-                                kind: BlockKind::Think,
-                                content: text.to_string(),
-                                path: None,
-                                symbol: None,
-                                line_start: None,
-                                line_end: None,
-                            });
-                        }
-                    }
-                }
             }
 
             let kind = match role {
@@ -1174,9 +1464,13 @@ impl Gateway {
         };
         let input_occ_keys = compute_occurrence_keys(&inputs, &cfg);
         let decisions = plan_refold_session(&inputs, &cfg, &session_opts);
-        let mut outcome = PruneOutcome::default();
-        let mut new_blocks: Vec<NewMemoryBlock> = Vec::new();
-        let mut newly_committed: Vec<String> = Vec::new();
+        let mut outcome = PruneOutcome {
+            saved_chars: pre_pruned_reasoning_chars + pre_pruned_visual_chars,
+            folded: visual_folded_records,
+            ..Default::default()
+        };
+        let mut new_blocks: Vec<NewMemoryBlock> = visual_new_blocks;
+        let mut newly_committed: Vec<String> = visual_newly_committed;
         let mut recall_hints: Vec<String> = Vec::new();
         let mut auto_recall_targets: Vec<(String, Option<String>)> = Vec::new();
 
@@ -1204,11 +1498,7 @@ impl Gateway {
                         }
                     }
                 }
-                Slot::Field(mi, field) => {
-                    if let Some(message) = messages.get_mut(mi) {
-                        message[field] = Value::String(replacement.clone());
-                    }
-                }
+
                 Slot::ToolArg {
                     msg_idx,
                     call_idx,
@@ -1257,15 +1547,20 @@ impl Gateway {
                     newly_committed.push(commit_key);
                 }
                 if decision.query_matched && recall_hints.len() < 3 {
+                    let tool_suffix = if has_recall_tool {
+                        " (call recall_memory if full detail is needed)"
+                    } else {
+                        ""
+                    };
                     let hint = if block.path.is_empty() {
                         format!(
-                            "[recall_hint: relevant {} block -> {} (call recall_memory if full detail is needed)]",
+                            "[recall_hint: relevant {} block -> {}{tool_suffix}]",
                             block.kind.as_str(),
                             block.mem_id
                         )
                     } else {
                         format!(
-                            "[recall_hint: relevant {} ({}) -> {} (call recall_memory if full detail is needed)]",
+                            "[recall_hint: relevant {} ({}) -> {}{tool_suffix}]",
                             block.kind.as_str(),
                             block.path,
                             block.mem_id
@@ -1314,8 +1609,13 @@ impl Gateway {
                         newly_committed.push(commit_key);
                     }
                     if decision.query_matched && recall_hints.len() < 3 {
+                        let tool_suffix = if has_recall_tool {
+                            " (call recall_memory if full detail is needed)"
+                        } else {
+                            ""
+                        };
                         let hint = format!(
-                            "[recall_hint: relevant folded {} block -> {} (call recall_memory if full detail is needed)]",
+                            "[recall_hint: relevant folded {} block -> {}{tool_suffix}]",
                             inputs[input_idx].kind.as_str(),
                             id
                         );
@@ -1397,7 +1697,7 @@ impl Gateway {
                         "[truth_ledger ({}): {}.{} = {}]",
                         fact.truth_status, fact.subject, fact.predicate, val
                     );
-                    if has_macro && last_role == "tool" {
+                    if has_macro && last_is_tool_step {
                         step_tail_notes.push(note);
                     } else {
                         user_tail_notes.push(note);
@@ -1409,15 +1709,17 @@ impl Gateway {
         // 2. Harrier Cross-Lingual Semantic Recall over this session's folded blocks
         //    (when lexical query-guard didn't already surface a recall_hint on a user turn).
         if active_cfg.contract_guard
-            && last_role == "user"
+            && last_is_real_user
             && recall_hints.is_empty()
             && !raw_session_mem_ids.is_empty()
             && !query_text.is_empty()
         {
             if let Some(client) = self.embed_client() {
-                if let Ok(Ok(vec)) =
-                    tokio::time::timeout(Duration::from_millis(450), client.embed_query(query_text))
-                        .await
+                if let Ok(Ok(vec)) = tokio::time::timeout(
+                    Duration::from_millis(450),
+                    client.embed_query_general(query_text),
+                )
+                .await
                 {
                     let (qvec, _) = crate::embed::to_storage_halfvec(&vec);
                     if let Ok(matches) = store::semantic_match_session_blocks(
@@ -1430,13 +1732,18 @@ impl Gateway {
                     .await
                     {
                         for (mem_id, path, sim) in matches {
+                            let tool_suffix = if has_recall_tool {
+                                "; call recall_memory if full detail is needed"
+                            } else {
+                                ""
+                            };
                             let hint = if path.is_empty() {
                                 format!(
-                                    "[semantic_recall_hint: relevant folded block -> {mem_id} (sim={sim:.2}; call recall_memory if full detail is needed)]"
+                                    "[semantic_recall_hint: relevant folded block -> {mem_id} (sim={sim:.2}{tool_suffix})]"
                                 )
                             } else {
                                 format!(
-                                    "[semantic_recall_hint: relevant folded ({path}) -> {mem_id} (sim={sim:.2}; call recall_memory if full detail is needed)]"
+                                    "[semantic_recall_hint: relevant folded ({path}) -> {mem_id} (sim={sim:.2}{tool_suffix})]"
                                 )
                             };
                             if !recall_hints.contains(&hint) {
@@ -1457,12 +1764,41 @@ impl Gateway {
 
         user_tail_notes.extend(recall_hints);
 
+        if active_cfg.syntax_alerts && last_is_real_user {
+            if let Ok(alert_files) = store::project_syntax_alerts(&self.pool, project, 3).await {
+                for (path, errs) in alert_files {
+                    if let Some(arr) = errs.as_array() {
+                        if let Some(first) = arr.first() {
+                            let line = first.get("line").and_then(|v| v.as_u64()).unwrap_or(1);
+                            let col = first.get("col").and_then(|v| v.as_u64()).unwrap_or(1);
+                            let msg = first
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("syntax error");
+                            let extra = if arr.len() > 1 {
+                                format!(" (+{} more)", arr.len() - 1)
+                            } else {
+                                String::new()
+                            };
+                            user_tail_notes.push(format!(
+                                "[syntax_alert: {path}:{line}:{col} — {msg}{extra}]"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         if !auto_recall_targets.is_empty()
             && !query_text.is_empty()
             && active_cfg.tail_recall_chars > 0
         {
-            let per_block =
-                (active_cfg.tail_recall_chars / auto_recall_targets.len().max(1)).max(200);
+            let effective_budget = if !has_recall_tool {
+                active_cfg.tail_recall_chars.max(6_000)
+            } else {
+                active_cfg.tail_recall_chars
+            };
+            let per_block = (effective_budget / auto_recall_targets.len().max(1)).max(400);
             for (mem_id, inline_raw) in auto_recall_targets {
                 let raw_opt = match inline_raw {
                     Some(raw) => Some(raw),
@@ -1484,7 +1820,7 @@ impl Gateway {
         // 3. Deterministic Pre-Flight Syntax & Identifier-Drift Guards (sub-millisecond,
         //    zero false positives, appended only to the trailing tool message so prior
         //    prefix KV cache remains 100% untouched).
-        if active_cfg.contract_guard && last_role == "tool" {
+        if active_cfg.contract_guard && last_is_tool_step {
             let edits = latest_edit_payloads(messages);
             if !edits.is_empty() {
                 for (path_opt, payload) in &edits {
@@ -1663,11 +1999,80 @@ impl Gateway {
     }
 }
 
+/// Detect synthetic `role == "user"` wrappers injected by agent harnesses to carry
+/// multimodal tool outputs (e.g. `Attached image(s) from tool result:`, `<tool_response>`).
+pub fn is_synthetic_tool_user_message(messages: &[Value], idx: usize) -> bool {
+    let Some(msg) = messages.get(idx) else {
+        return false;
+    };
+    if msg.get("role").and_then(|r| r.as_str()) != Some("user") {
+        return false;
+    }
+    let mut text_buf = String::new();
+    let mut has_media = false;
+    match msg.get("content") {
+        Some(Value::String(s)) => text_buf.push_str(s),
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(
+                    ptype,
+                    "image_url" | "image" | "video_url" | "video" | "input_audio" | "audio"
+                ) || part.get("image_url").is_some()
+                    || part.get("video_url").is_some()
+                {
+                    has_media = true;
+                }
+                if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                    if !text_buf.is_empty() {
+                        text_buf.push('\n');
+                    }
+                    text_buf.push_str(t);
+                }
+            }
+        }
+        _ => {}
+    }
+    let trimmed = text_buf.trim();
+    if trimmed.starts_with("Attached image(s) from tool result")
+        || trimmed.starts_with("Attached file(s) from tool result")
+        || trimmed.starts_with("[tool_result")
+        || (trimmed.starts_with("<tool_response>") && trimmed.ends_with("</tool_response>"))
+    {
+        return true;
+    }
+    if trimmed.is_empty() && has_media && idx > 0 {
+        let prev = &messages[idx - 1];
+        let prev_role = prev.get("role").and_then(|r| r.as_str());
+        if prev_role == Some("tool") {
+            return true;
+        }
+        if prev_role == Some("assistant")
+            && prev
+                .get("tool_calls")
+                .and_then(|c| c.as_array())
+                .is_some_and(|a| !a.is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn append_recall_tail_hints(messages: &mut [Value], hints: &[String]) {
     if hints.is_empty() {
         return;
     }
     let suffix = format!("\n\n{}", hints.join("\n"));
+    let target_real = (0..messages.len()).rev().find(|&i| {
+        messages[i].get("role").and_then(|r| r.as_str()) == Some("user")
+            && !is_synthetic_tool_user_message(messages, i)
+    });
+    if let Some(idx) = target_real {
+        if append_suffix_to_message(&mut messages[idx], &suffix) {
+            return;
+        }
+    }
     for msg in messages.iter_mut().rev() {
         if msg.get("role").and_then(|r| r.as_str()) != Some("user") {
             continue;
@@ -1696,6 +2101,7 @@ fn append_suffix_to_message(msg: &mut Value, suffix: &str) -> bool {
             || s.contains("[auto_recall ")
             || s.contains("[syntax_guard (")
             || s.contains("[contract_guard:")
+            || s.contains("[syntax_alert:")
     };
     match msg.get_mut("content") {
         Some(Value::String(s)) => {
@@ -1751,11 +2157,7 @@ fn estimate_json_chars(value: &Value) -> usize {
         Value::String(s) => {
             let head = &s.as_bytes()[..s.len().min(96)];
             if head.starts_with(b"data:") && head.windows(8).any(|w| w == b";base64,") {
-                if head.starts_with(b"data:video/") {
-                    16_000
-                } else {
-                    4_800
-                }
+                crate::media::estimate_data_url_vision_tokens(s).saturating_mul(3)
             } else {
                 s.len() + 2
             }
@@ -1849,6 +2251,238 @@ pub fn match_workspace_project(
         }
     }
     None
+}
+
+struct VisualSlot {
+    mi: usize,
+    pi: usize,
+    mime: String,
+    width: u32,
+    height: u32,
+    vision_tokens: usize,
+    sha256_bytes: Vec<u8>,
+    sha256_hex: String,
+    mem_id: String,
+    commit_key: String,
+    caption: String,
+}
+
+fn neighbor_visual_caption(parts: &[Value], pi: usize) -> String {
+    if pi > 0 {
+        if let Some(t) = parts[pi - 1].get("text").and_then(Value::as_str) {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("[folded:") {
+                return sfoltire_core::truncate_chars(trimmed, 200).to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn fold_historical_visual_parts(
+    messages: &mut [Value],
+    project: &str,
+    session: Option<&Session>,
+    keep_recent_visuals: usize,
+    cfg: &RefoldConfig,
+    last_real_user_idx: Option<usize>,
+) -> (usize, Vec<FoldedRecord>, Vec<NewMemoryBlock>, Vec<String>) {
+    if keep_recent_visuals == 0 {
+        return (0, Vec::new(), Vec::new(), Vec::new());
+    }
+    use sha2::{Digest, Sha256};
+
+    let committed_mem_ids: HashSet<String> = session
+        .map(|s| s.folded_mem_ids.iter().cloned().collect())
+        .unwrap_or_default();
+
+    let mut slots: Vec<VisualSlot> = Vec::new();
+    let mut occ_counts: HashMap<String, usize> = HashMap::new();
+    for (mi, msg) in messages.iter().enumerate() {
+        if msg.get("role").and_then(|r| r.as_str()) == Some("system") {
+            continue;
+        }
+        let Some(parts) = msg.get("content").and_then(|c| c.as_array()) else {
+            continue;
+        };
+        for (pi, part) in parts.iter().enumerate() {
+            if part.get("type").and_then(Value::as_str) != Some("image_url") {
+                continue;
+            }
+            let Some(url) = part.pointer("/image_url/url").and_then(Value::as_str) else {
+                continue;
+            };
+            if !url.starts_with("data:image/") {
+                continue;
+            }
+            let info = crate::media::inspect_data_url_image(url);
+            let (width, height, mime) = match info {
+                Some(i) => (i.width, i.height, i.mime.to_string()),
+                None => (0, 0, "image/*".to_string()),
+            };
+            let vision_tokens = if width > 0 && height > 0 {
+                crate::media::estimate_qwen_vision_tokens(width, height)
+            } else {
+                crate::media::estimate_data_url_vision_tokens(url)
+            };
+            let digest = Sha256::digest(url.as_bytes());
+            let sha256_bytes = digest.to_vec();
+            let sha256_hex = hex::encode(&sha256_bytes);
+            let mem_id = sfoltire_core::FoldedBlock::mem_id_for_salted(
+                &format!("media:{sha256_hex}"),
+                project,
+            );
+            let occ = *occ_counts.get(&mem_id).unwrap_or(&0);
+            occ_counts.insert(mem_id.clone(), occ + 1);
+            let commit_key = sfoltire_core::refold::committed_occurrence_key(&mem_id, occ);
+            slots.push(VisualSlot {
+                mi,
+                pi,
+                mime,
+                width,
+                height,
+                vision_tokens,
+                sha256_bytes,
+                sha256_hex,
+                mem_id,
+                commit_key,
+                caption: neighbor_visual_caption(parts, pi),
+            });
+        }
+    }
+
+    if slots.is_empty() {
+        return (0, Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let eligible_indices: Vec<usize> = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| last_real_user_idx.is_none_or(|lu| s.mi != lu))
+        .map(|(i, _)| i)
+        .collect();
+    let protected_tail: HashSet<usize> = eligible_indices
+        .iter()
+        .rev()
+        .take(keep_recent_visuals)
+        .copied()
+        .collect();
+
+    let total_visual_tokens: usize = slots.iter().map(|s| s.vision_tokens).sum();
+    let visual_ceiling = if cfg.max_ctx_tokens > 0 {
+        (cfg.max_ctx_tokens / 6).max(3_600)
+    } else {
+        6_000
+    };
+    let est_prompt_tokens = estimate_messages_prompt_chars(messages) / 3;
+    let watermark_hit = cfg.max_ctx_tokens > 0
+        && cfg.activate_pct > 0.0
+        && (est_prompt_tokens as f32) >= (cfg.max_ctx_tokens as f32) * cfg.activate_pct;
+    let fold_epoch_open = eligible_indices.len() > keep_recent_visuals
+        && (total_visual_tokens > visual_ceiling
+            || eligible_indices.len() >= keep_recent_visuals + cfg.stride.max(2)
+            || watermark_hit);
+
+    let mut saved_total = 0usize;
+    let mut records = Vec::new();
+    let mut new_blocks = Vec::new();
+    let mut newly_committed = Vec::new();
+
+    for (idx, slot) in slots.iter().enumerate() {
+        if last_real_user_idx == Some(slot.mi) {
+            continue;
+        }
+        let already_committed = committed_mem_ids.contains(&slot.commit_key);
+        if !already_committed && (!fold_epoch_open || protected_tail.contains(&idx)) {
+            continue;
+        }
+        let dims_label = if slot.width > 0 && slot.height > 0 {
+            format!("{}x{}", slot.width, slot.height)
+        } else {
+            "unknown".to_string()
+        };
+        let stub = format!(
+            "[folded:image {} {} (~{} vision tok) sha256={} -> {}]",
+            slot.mime,
+            dims_label,
+            slot.vision_tokens,
+            &slot.sha256_hex[..12],
+            slot.mem_id
+        );
+        if let Some(parts) = messages
+            .get_mut(slot.mi)
+            .and_then(|m| m.get_mut("content"))
+            .and_then(|c| c.as_array_mut())
+        {
+            if let Some(part) = parts.get_mut(slot.pi) {
+                *part = serde_json::json!({
+                    "type": "text",
+                    "text": stub,
+                });
+            }
+        }
+        let orig_equiv_chars = slot.vision_tokens.saturating_mul(3);
+        let saved = orig_equiv_chars.saturating_sub(stub.len());
+        saved_total += saved;
+
+        let reason = if already_committed {
+            "FoldedMonotonic"
+        } else {
+            "FoldedHistory"
+        };
+        records.push(FoldedRecord {
+            mem_id: slot.mem_id.clone(),
+            kind: "media".to_string(),
+            path: format!("media/{}", slot.mime),
+            symbol: dims_label.clone(),
+            line_start: 0,
+            line_end: 0,
+            reason: reason.to_string(),
+            original_chars: orig_equiv_chars,
+            saved_chars: saved,
+        });
+
+        if !already_committed && !newly_committed.contains(&slot.commit_key) {
+            newly_committed.push(slot.commit_key.clone());
+            let meta_raw = if slot.caption.is_empty() {
+                format!(
+                    "media attachment {} ({}, ~{} vision tokens, sha256={})",
+                    slot.mime, dims_label, slot.vision_tokens, slot.sha256_hex
+                )
+            } else {
+                format!(
+                    "media attachment {} ({}, ~{} vision tokens, sha256={})\ncontext: {}",
+                    slot.mime, dims_label, slot.vision_tokens, slot.sha256_hex, slot.caption
+                )
+            };
+            new_blocks.push(NewMemoryBlock {
+                mem_id: slot.mem_id.clone(),
+                project: project.to_string(),
+                source_kind: "folded".to_string(),
+                path: format!("media/{}", slot.mime),
+                symbol: dims_label,
+                line_start: 0,
+                line_end: 0,
+                raw_content: meta_raw,
+                folded_summary: format!(
+                    "{} {} (~{} vision tok)",
+                    slot.mime,
+                    if slot.width > 0 {
+                        format!("{}x{}", slot.width, slot.height)
+                    } else {
+                        "image".to_string()
+                    },
+                    slot.vision_tokens
+                ),
+                content_sha256: slot.sha256_bytes.clone(),
+                embedding: None,
+                priority: 0.25,
+                session_id: session.map(|s| s.id),
+            });
+        }
+    }
+
+    (saved_total, records, new_blocks, newly_committed)
 }
 
 fn raw_mem_ids_from_committed(committed: &HashSet<String>, extra: &[String]) -> Vec<String> {
@@ -1989,41 +2623,132 @@ fn compute_occurrence_keys(
     out
 }
 
-fn extract_relevant_snippet(raw: &str, query: &str, max_chars: usize) -> String {
-    let tokens: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.chars().count() >= 3)
-        .collect();
+fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF)
+}
+
+fn extract_query_terms_utf8(query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in query.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+        let low = part.trim().to_lowercase();
+        if low.is_empty() {
+            continue;
+        }
+        let has_cjk = low.chars().any(is_cjk_char);
+        if has_cjk {
+            let chars: Vec<char> = low.chars().filter(|c| is_cjk_char(*c)).collect();
+            if chars.len() >= 2 {
+                for win in chars.windows(2) {
+                    let bg: String = win.iter().collect();
+                    if seen.insert(bg.clone()) {
+                        out.push(bg);
+                    }
+                }
+            } else if seen.insert(low.clone()) {
+                out.push(low);
+            }
+        } else if low.chars().count() >= 3 && seen.insert(low.clone()) {
+            out.push(low);
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_relevant_snippet(raw: &str, query: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_chars {
+        return trimmed.to_string();
+    }
+    let tokens = extract_query_terms_utf8(query);
     let lines: Vec<&str> = raw.lines().collect();
     if lines.is_empty() {
         return String::new();
     }
-    let mut scored: Vec<(usize, usize)> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        let low = line.to_ascii_lowercase();
-        let hits = tokens.iter().filter(|t| low.contains(t.as_str())).count();
-        if hits > 0 {
-            scored.push((hits, idx));
-        }
-    }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let lowered: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+    let df: Vec<usize> = tokens
+        .iter()
+        .map(|tok| lowered.iter().filter(|l| l.contains(tok.as_str())).count())
+        .collect();
 
-    let mut chosen: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-    for &(_, idx) in scored.iter().take(6) {
-        if idx > 0 {
-            chosen.insert(idx - 1);
+    let mut scored: Vec<(f64, usize)> = Vec::new();
+    for (idx, low) in lowered.iter().enumerate() {
+        let mut score = 0.0f64;
+        for (ti, tok) in tokens.iter().enumerate() {
+            if low.contains(tok.as_str()) {
+                score += 10.0 / (1.0 + (df[ti] as f64) * 0.25);
+            }
         }
-        chosen.insert(idx);
-        if idx + 1 < lines.len() {
-            chosen.insert(idx + 1);
+        if sfoltire_core::is_error_signal_line(low.trim_start()) {
+            score += 6.0;
+        } else {
+            let lt = low.trim_start();
+            if lt.starts_with("pub fn ")
+                || lt.starts_with("fn ")
+                || lt.starts_with("def ")
+                || lt.starts_with("class ")
+                || lt.starts_with("struct ")
+            {
+                score += 1.2;
+            }
+        }
+        if score > 0.0 {
+            scored.push((score, idx));
         }
     }
-    let mut out = String::new();
-    if chosen.is_empty() {
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    if scored.is_empty() {
         return sfoltire_core::truncate_chars(raw.trim(), max_chars).to_string();
     }
-    for idx in chosen {
+
+    // Reserve budget for the highest-scoring centers FIRST so noisy early lines
+    // never crowd out a deep FATAL/match line when `max_chars` is tight.
+    let mut selected_lines: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut used_chars = 0usize;
+
+    if !lines[0].trim().is_empty() && lines[0].len() <= 120 {
+        let h_len = format!("L1: {}", lines[0].trim_end()).len();
+        if h_len + 1 < max_chars / 3 {
+            selected_lines.insert(0);
+            used_chars += h_len + 1;
+        }
+    }
+
+    for &(_, idx) in scored.iter().take(5) {
+        if used_chars >= max_chars {
+            break;
+        }
+        // Add the exact hit line first, then its immediate +/-1 context lines.
+        let offsets = [0isize, -1, 1, -2, 2];
+        for off in offsets {
+            let k_isize = idx as isize + off;
+            if k_isize < 0 || k_isize >= lines.len() as isize {
+                continue;
+            }
+            let k = k_isize as usize;
+            if selected_lines.contains(&k) {
+                continue;
+            }
+            let line = lines[k].trim_end();
+            if line.trim().is_empty() {
+                continue;
+            }
+            let flen = format!("L{}: {}", k + 1, line).len() + 1;
+            if !selected_lines.is_empty() && used_chars + flen > max_chars {
+                continue;
+            }
+            selected_lines.insert(k);
+            used_chars += flen;
+        }
+    }
+
+    let mut out = String::new();
+    for idx in selected_lines {
         let line = lines[idx].trim_end();
         if line.trim().is_empty() {
             continue;
@@ -2276,11 +3001,35 @@ pub fn extract_assistant_message(
         return (String::new(), None);
     };
 
-    let original_text = message
+    let mut original_text = message
         .get("content")
         .and_then(|c| c.as_str())
         .unwrap_or_default()
         .to_string();
+    if original_text.trim().is_empty() {
+        if let Some(arr) = message.get("tool_calls").and_then(|v| v.as_array()) {
+            let pairs: Vec<(String, String)> = arr
+                .iter()
+                .map(|tc| {
+                    let name = tc
+                        .pointer("/function/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let args = match tc.pointer("/function/arguments") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) if !other.is_null() => other.to_string(),
+                        _ => String::new(),
+                    };
+                    (name, args)
+                })
+                .collect();
+            let preview = crate::proxy::sse::format_tool_calls_preview(&pairs);
+            if !preview.is_empty() {
+                original_text = preview;
+            }
+        }
+    }
 
     if strip {
         let extracted = adapter.extract_json(message);
@@ -2374,6 +3123,42 @@ mod tests {
     use super::estimate_messages_prompt_chars;
 
     #[test]
+    fn extract_relevant_snippet_surfaces_deep_fatal_lines_and_cjk_crosslingual() {
+        let mut lines = vec!["=== WAL AUDIT LOG ===".to_string()];
+        for i in 1..=200 {
+            if i == 142 {
+                lines.push(
+                    "2026-12-13T04:14:50Z FATAL err_code=WAL_ENOSPC_77 msg=\"No space left\""
+                        .to_string(),
+                );
+            } else {
+                lines.push(format!(
+                    "2026-12-13 DEBUG wal_seg=0000{i:03} status=COMMITTED"
+                ));
+            }
+        }
+        let raw = lines.join("\n");
+        let snip = super::extract_relevant_snippet(
+            &raw,
+            "disco lleno sin espacio al guardar el WAL clínico",
+            500,
+        );
+        assert!(
+            snip.contains("WAL_ENOSPC_77"),
+            "missing WAL_ENOSPC_77 in excerpt: {snip}"
+        );
+
+        let cjk_doc = "INFO ok line\n".repeat(40)
+            + "ERR: 磁盘空间不足 triggered\n"
+            + &"INFO ok line\n".repeat(40);
+        let cjk_snip = super::extract_relevant_snippet(&cjk_doc, "请检查磁盘空间不足错误", 400);
+        assert!(
+            cjk_snip.contains("磁盘空间不足"),
+            "missing CJK match: {cjk_snip}"
+        );
+    }
+
+    #[test]
     fn estimate_json_chars_never_panics_on_multibyte_boundary_96() {
         // Place '¿' (2 bytes) at bytes 95..97 and '•' (3 bytes) at bytes 95..98.
         let s_inverted_q = format!("{}¿qué pasó?", "a".repeat(95));
@@ -2396,6 +3181,23 @@ mod tests {
             }),
         ];
         let total = estimate_messages_prompt_chars(&msgs);
-        assert!(total > 20_800, "unexpected estimate: {total}");
+        // Unknown-header image (~920 tok * 3 = 2760c) + video (~3600 tok * 3 = 10800c) + headers
+        assert!(
+            (13_500..20_000).contains(&total),
+            "unexpected Qwen4 multimodal estimate: {total}"
+        );
+        // Valid 1920x1080 PNG header scales accurately to 2042 * 3 = 6126 chars.
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let png_uri = format!(
+            "data:image/png;base64,{}",
+            crate::media::encode_base64(&png)
+        );
+        assert_eq!(
+            super::estimate_json_chars(&serde_json::Value::String(png_uri)),
+            2_042 * 3
+        );
     }
 }

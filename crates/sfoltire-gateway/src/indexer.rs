@@ -101,6 +101,7 @@ const SKIP_DIRS: &[&str] = &[
 #[derive(Debug, Clone)]
 struct SymbolIndex {
     name: String,
+    kind: String,
     mem_id: String,
     start_line: usize,
     end_line: usize,
@@ -112,11 +113,14 @@ struct ParsedUnit {
     language: Language,
     symbols: Vec<SymbolIndex>,
     calls: Vec<treesitter::ParsedCall>,
+    inherits: Vec<treesitter::ParsedHeritage>,
     imports: Vec<treesitter::ParsedImport>,
     blocks: Vec<NewMemoryBlock>,
     content_sha256: Vec<u8>,
     mtime_ns: i64,
     size_bytes: i64,
+    line_count: i32,
+    syntax_errors: serde_json::Value,
 }
 
 /// Global resolver state: symbol name → (path, mem_id), and known file paths.
@@ -229,15 +233,15 @@ pub async fn index_project(
         if !req.force {
             if let Some(state) = states.get(&rel) {
                 if state.content_sha256 == hash_bytes {
-                    store::upsert_indexed_file(
-                        &gateway.pool,
-                        &req.project,
-                        &rel,
-                        &hash_bytes,
+                    let refreshed = store::IndexedFile {
+                        path: rel.clone(),
+                        content_sha256: hash_bytes.clone(),
                         mtime_ns,
-                        meta.len() as i64,
-                    )
-                    .await?;
+                        size_bytes: meta.len() as i64,
+                        line_count: state.line_count,
+                        syntax_errors: state.syntax_errors.clone(),
+                    };
+                    store::upsert_indexed_file(&gateway.pool, &req.project, &refreshed).await?;
                     report.unchanged += 1;
                     continue;
                 }
@@ -310,6 +314,9 @@ pub async fn index_project(
                 .or_default()
                 .push((unit.path.clone(), symbol.mem_id.clone()));
         }
+    }
+    for candidates in ctx.symbols.values_mut() {
+        candidates.sort();
     }
 
     // Two phases: every file's blocks must exist before any edge points at
@@ -453,6 +460,9 @@ pub async fn index_file(
             .or_default()
             .push((rel.clone(), symbol.mem_id.clone()));
     }
+    for candidates in ctx.symbols.values_mut() {
+        candidates.sort();
+    }
 
     let blocks = persist_unit_blocks(gateway, req, &unit).await?;
     report.edges = persist_unit_edges(gateway, req, &unit, &ctx).await?;
@@ -535,6 +545,11 @@ fn parse_unit(
         let main_id = FoldedBlock::symbol_mem_id(project, rel, &symbol.name, ordinal);
         let chunks = split_chunks(content, req.chunk_chars.max(400), req.chunk_overlap);
         let chunk_total = chunks.len();
+        let parent_sig = if chunk_total > 1 {
+            symbol_signature_line(content)
+        } else {
+            String::new()
+        };
 
         for (chunk_idx, range) in chunks.iter().enumerate() {
             let mem_id = if chunk_idx == 0 {
@@ -547,6 +562,11 @@ fn parse_unit(
             let line_end = symbol.start_line + line_at(content, range.end.saturating_sub(1)) - 1;
             let suffix = if chunk_total > 1 {
                 format!(" [chunk {}/{}]", chunk_idx + 1, chunk_total)
+            } else {
+                String::new()
+            };
+            let sig_tail = if chunk_idx > 0 && !parent_sig.is_empty() {
+                format!(" | {parent_sig}")
             } else {
                 String::new()
             };
@@ -564,8 +584,8 @@ fn parse_unit(
                 line_end: line_end as i32,
                 raw_content: body.to_string(),
                 folded_summary: format!(
-                    "{} {}{} — {}:{}-{}",
-                    symbol.kind, symbol.name, suffix, rel, line_start, line_end
+                    "{} {}{} — {}:{}-{}{}",
+                    symbol.kind, symbol.name, suffix, rel, line_start, line_end, sig_tail
                 ),
                 content_sha256: hex::decode(FoldedBlock::content_hash(body)).unwrap_or_default(),
                 embedding: None,
@@ -576,11 +596,16 @@ fn parse_unit(
 
         symbols.push(SymbolIndex {
             name: symbol.name.clone(),
+            kind: symbol.kind.clone(),
             mem_id: main_id,
             start_line: symbol.start_line,
             end_line: symbol.end_line,
         });
     }
+
+    let line_count = parsed.line_count.max(total_lines).min(i32::MAX as usize) as i32;
+    let syntax_errors =
+        serde_json::to_value(&parsed.syntax_errors).unwrap_or_else(|_| serde_json::json!([]));
 
     ParsedUnit {
         path: rel.to_string(),
@@ -588,11 +613,14 @@ fn parse_unit(
         language,
         symbols,
         calls: parsed.calls,
+        inherits: parsed.inherits,
         imports: parsed.imports,
         blocks,
         content_sha256: hex::decode(FoldedBlock::content_hash(source)).unwrap_or_default(),
         mtime_ns,
         size_bytes,
+        line_count,
+        syntax_errors,
     }
 }
 
@@ -648,6 +676,29 @@ fn line_at(s: &str, byte: usize) -> usize {
         .count()
 }
 
+/// Extract a compact single-line declaration header for continuation chunks.
+fn symbol_signature_line(content: &str) -> String {
+    let mut raw = String::new();
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('#') {
+            continue;
+        }
+        if !raw.is_empty() {
+            raw.push(' ');
+        }
+        raw.push_str(t);
+        if t.contains('{') || raw.len() >= 140 {
+            break;
+        }
+    }
+    let clean = raw.split('{').next().unwrap_or(&raw).trim();
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    sfoltire_core::truncate_chars(&collapsed, 140)
+        .trim()
+        .to_string()
+}
+
 // ── persistence + edges ────────────────────────────────────────────────────
 
 async fn persist_unit_blocks(
@@ -683,15 +734,15 @@ async fn persist_unit_edges(
     // `indexed_files` is committed only after the edges: a crash between the
     // two phases must leave the file looking unindexed so the next run reparses
     // it instead of skipping it with a dangling graph.
-    store::upsert_indexed_file(
-        &mut *tx,
-        &req.project,
-        &unit.path,
-        &unit.content_sha256,
-        unit.mtime_ns,
-        unit.size_bytes,
-    )
-    .await?;
+    let state = store::IndexedFile {
+        path: unit.path.clone(),
+        content_sha256: unit.content_sha256.clone(),
+        mtime_ns: unit.mtime_ns,
+        size_bytes: unit.size_bytes,
+        line_count: unit.line_count,
+        syntax_errors: unit.syntax_errors.clone(),
+    };
+    store::upsert_indexed_file(&mut *tx, &req.project, &state).await?;
     tx.commit().await?;
 
     Ok(edges.len())
@@ -724,12 +775,16 @@ fn build_edges(req: &IndexRequest, unit: &ParsedUnit, ctx: &EdgeContext) -> Vec<
         push(&symbol.mem_id, &unit.mem_id, "define", 1.0);
     }
 
+    let mut imported_paths: Vec<String> = Vec::new();
     for import in &unit.imports {
         if let Some(target) =
             treesitter::resolve_module(&unit.path, &import.module, &ctx.paths, unit.language)
         {
             let target_id = FoldedBlock::file_mem_id(&req.project, &target);
             push(&unit.mem_id, &target_id, "import", 1.5);
+            if !imported_paths.contains(&target) {
+                imported_paths.push(target);
+            }
         }
     }
 
@@ -743,18 +798,65 @@ fn build_edges(req: &IndexRequest, unit: &ParsedUnit, ctx: &EdgeContext) -> Vec<
         let Some(caller) = caller else {
             continue;
         };
-        let target = ctx.symbols.get(&call.callee).and_then(|candidates| {
-            candidates
-                .iter()
-                .find(|(path, _)| *path == unit.path)
-                .or_else(|| candidates.first())
-        });
-        if let Some((_, target_id)) = target {
+        if let Some(target_id) = resolve_symbol_target(unit, &call.callee, &imported_paths, ctx) {
             push(&caller.mem_id, target_id, "call", 2.0);
         }
     }
 
+    for h in &unit.inherits {
+        let Some(parent_id) = resolve_symbol_target(unit, &h.parent, &imported_paths, ctx) else {
+            continue;
+        };
+        let impl_or_local_id = unit
+            .symbols
+            .iter()
+            .find(|s| s.name == h.child && s.start_line <= h.line && h.line <= s.end_line)
+            .or_else(|| unit.symbols.iter().find(|s| s.name == h.child))
+            .or_else(|| {
+                unit.symbols
+                    .iter()
+                    .filter(|s| s.start_line <= h.line && h.line <= s.end_line)
+                    .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+            })
+            .map(|s| s.mem_id.as_str())
+            .unwrap_or(unit.mem_id.as_str());
+        push(impl_or_local_id, parent_id, "inherit", 1.8);
+        if let Some(canonical_type) = unit
+            .symbols
+            .iter()
+            .find(|s| s.name == h.child && s.kind != "impl")
+        {
+            push(&canonical_type.mem_id, parent_id, "inherit", 1.8);
+        }
+    }
+
     edges
+}
+
+/// Deterministic symbol resolver:
+/// 1. Same file (`unit.path`)
+/// 2. Any module imported by `unit`
+/// 3. Globally unique symbol (`candidates.len() == 1`); never picks arbitrarily when ambiguous.
+fn resolve_symbol_target<'a>(
+    unit: &ParsedUnit,
+    symbol_name: &str,
+    imported_paths: &[String],
+    ctx: &'a EdgeContext,
+) -> Option<&'a str> {
+    let candidates = ctx.symbols.get(symbol_name)?;
+    if let Some((_, id)) = candidates.iter().find(|(path, _)| path == &unit.path) {
+        return Some(id.as_str());
+    }
+    if let Some((_, id)) = candidates
+        .iter()
+        .find(|(path, _)| imported_paths.iter().any(|imp| imp == path))
+    {
+        return Some(id.as_str());
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0].1.as_str());
+    }
+    None
 }
 
 // ── embeddings ─────────────────────────────────────────────────────────────
@@ -909,11 +1011,14 @@ fn parse_doc_unit(
         language: Language::Rust,
         symbols: Vec::new(),
         calls: Vec::new(),
+        inherits: Vec::new(),
         imports: Vec::new(),
         blocks,
         content_sha256,
         mtime_ns,
         size_bytes,
+        line_count: source.lines().count().min(i32::MAX as usize) as i32,
+        syntax_errors: serde_json::json!([]),
     }
 }
 

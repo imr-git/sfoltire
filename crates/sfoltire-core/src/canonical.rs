@@ -97,6 +97,9 @@ pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
+        if c == '\0' {
+            continue;
+        }
         if c != '\x1b' {
             out.push(c);
             continue;
@@ -336,13 +339,116 @@ pub fn line_frequencies(input: &str) -> HashMap<String, usize> {
 /// reasoning is enabled the model sometimes leaks Hanzi from its training data
 /// into the prose, and a rewrite of the reasoning would destroy the answer.
 /// Pure code, so it is cheap and safe to call on every response.
+/// Remove NUL (`\0`) bytes which PostgreSQL `TEXT` and `JSONB` columns reject.
+pub fn strip_nul(input: &str) -> String {
+    if !input.contains('\0') {
+        return input.to_string();
+    }
+    input.replace('\0', "")
+}
+
+/// Recursively remove NUL (`\0`) bytes from JSON strings and object keys.
+pub fn sanitize_json_nuls(value: &Value) -> Value {
+    if !json_contains_nul(value) {
+        return value.clone();
+    }
+    match value {
+        Value::String(s) => Value::String(strip_nul(s)),
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_json_nuls).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(strip_nul(k), sanitize_json_nuls(v));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn json_contains_nul(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(arr) => arr.iter().any(json_contains_nul),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains('\0') || json_contains_nul(v)),
+        _ => false,
+    }
+}
+
+/// Remove CJK Hanzi ideographs from prose outside markdown fenced (```` ``` ````)
+/// and inline (`` ` ``) code spans so legitimate string literals in code survive.
 pub fn strip_hanzi(input: &str) -> String {
-    input
-        .chars()
-        .filter(|ch| !is_hanzi(*ch))
-        .collect::<String>()
-        .trim()
-        .to_string()
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let bytes = input.as_bytes();
+    let mut in_fence = false;
+    let mut fence_len = 0usize;
+    let mut in_inline = false;
+    let mut inline_len = 0usize;
+    let mut dropped_hanzi = false;
+
+    while i < bytes.len() {
+        let rest = &input[i..];
+        if !in_inline && rest.starts_with("```") {
+            let run = rest.bytes().take_while(|&b| b == b'`').count();
+            if !in_fence {
+                in_fence = true;
+                fence_len = run;
+                out.push_str(&rest[..run]);
+                i += run;
+                continue;
+            } else if run >= fence_len {
+                in_fence = false;
+                fence_len = 0;
+                out.push_str(&rest[..run]);
+                i += run;
+                continue;
+            }
+        }
+        if !in_fence && bytes[i] == b'`' {
+            let run = rest.bytes().take_while(|&b| b == b'`').count();
+            if !in_inline {
+                in_inline = true;
+                inline_len = run;
+                out.push_str(&rest[..run]);
+                i += run;
+                continue;
+            } else if run == inline_len {
+                in_inline = false;
+                inline_len = 0;
+                out.push_str(&rest[..run]);
+                i += run;
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().expect("valid utf-8");
+        i += ch.len_utf8();
+        if in_fence || in_inline {
+            out.push(ch);
+            continue;
+        }
+        if is_hanzi(ch) {
+            dropped_hanzi = true;
+            continue;
+        }
+        if dropped_hanzi {
+            if ch == ' ' && out.ends_with(' ') {
+                continue;
+            }
+            if ch == '\n' {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+            }
+            dropped_hanzi = false;
+        }
+        out.push(ch);
+    }
+
+    out.trim().to_string()
 }
 
 pub fn is_hanzi(ch: char) -> bool {
@@ -886,6 +992,27 @@ mod tests {
         assert_eq!(strip_hanzi("λ → 函数"), "λ →");
         assert_eq!(strip_hanzi("  no hanzi  "), "no hanzi");
         assert!(!strip_hanzi("測試").contains('測'));
+        assert_eq!(
+            strip_hanzi("Prosa 测试 aquí `const k = \"编号\";` sigue"),
+            "Prosa aquí `const k = \"编号\";` sigue"
+        );
+        let fenced = "Texto 中文\n```rust\nlet s = \"测试\";\n```\nFin 测试";
+        assert_eq!(
+            strip_hanzi(fenced),
+            "Texto\n```rust\nlet s = \"测试\";\n```\nFin"
+        );
+    }
+
+    #[test]
+    fn strips_nul_bytes_in_strings_and_json() {
+        assert_eq!(strip_nul("abc\0def\0"), "abcdef");
+        assert_eq!(canonicalize_terminal("ok\0line\n"), "okline\n");
+        let dirty = serde_json::json!({"k\0ey": ["a\0b", 42, {"nested": "x\0y"}]});
+        let clean = sanitize_json_nuls(&dirty);
+        assert_eq!(
+            clean,
+            serde_json::json!({"key": ["ab", 42, {"nested": "xy"}]})
+        );
     }
 
     #[test]

@@ -195,6 +195,13 @@ pub async fn update_session_token_telemetry(
 // ── messages ────────────────────────────────────────────────────────────────
 
 pub async fn insert_message(pool: &PgPool, msg: &NewMessage) -> Result<i64, GatewayError> {
+    let clean_role = sfoltire_core::strip_nul(&msg.role);
+    let clean_content = sfoltire_core::strip_nul(&msg.raw_content);
+    let clean_reasoning = msg.reasoning.as_deref().map(sfoltire_core::strip_nul);
+    let clean_folded = msg
+        .folded_blocks
+        .as_ref()
+        .map(sfoltire_core::sanitize_json_nuls);
     let id = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO messages
@@ -205,14 +212,14 @@ pub async fn insert_message(pool: &PgPool, msg: &NewMessage) -> Result<i64, Gate
         "#,
     )
     .bind(msg.session_id)
-    .bind(&msg.role)
-    .bind(&msg.raw_content)
-    .bind(&msg.reasoning)
+    .bind(&clean_role)
+    .bind(&clean_content)
+    .bind(&clean_reasoning)
     .bind(msg.prompt_tokens)
     .bind(msg.cached_tokens)
     .bind(msg.ttft_ms)
     .bind(msg.tok_s)
-    .bind(&msg.folded_blocks)
+    .bind(&clean_folded)
     .bind(msg.pruned)
     .fetch_one(pool)
     .await?;
@@ -408,15 +415,15 @@ where
     let mut session_ids: Vec<Option<Uuid>> = Vec::with_capacity(blocks.len());
 
     for b in blocks {
-        mem_ids.push(b.mem_id.clone());
-        projects.push(b.project.clone());
-        kinds.push(b.source_kind.clone());
-        paths.push(b.path.clone());
-        symbols.push(b.symbol.clone());
+        mem_ids.push(sfoltire_core::strip_nul(&b.mem_id));
+        projects.push(sfoltire_core::strip_nul(&b.project));
+        kinds.push(sfoltire_core::strip_nul(&b.source_kind));
+        paths.push(sfoltire_core::strip_nul(&b.path));
+        symbols.push(sfoltire_core::strip_nul(&b.symbol));
         line_starts.push(b.line_start);
         line_ends.push(b.line_end);
-        raw.push(b.raw_content.clone());
-        summaries.push(b.folded_summary.clone());
+        raw.push(sfoltire_core::strip_nul(&b.raw_content));
+        summaries.push(sfoltire_core::strip_nul(&b.folded_summary));
         hashes.push(b.content_sha256.clone());
         embeddings.push(b.embedding.clone());
         priorities.push(b.priority);
@@ -557,11 +564,13 @@ pub struct IndexedFile {
     pub content_sha256: Vec<u8>,
     pub mtime_ns: i64,
     pub size_bytes: i64,
+    pub line_count: i32,
+    pub syntax_errors: serde_json::Value,
 }
 
 pub async fn indexed_files(pool: &PgPool, project: &str) -> Result<Vec<IndexedFile>, GatewayError> {
-    let rows = sqlx::query_as::<_, (String, Vec<u8>, i64, i64)>(
-        "SELECT path, content_sha256, mtime_ns, size_bytes \
+    let rows = sqlx::query_as::<_, (String, Vec<u8>, i64, i64, i32, serde_json::Value)>(
+        "SELECT path, content_sha256, mtime_ns, size_bytes, line_count, syntax_errors \
          FROM indexed_files WHERE project = $1",
     )
     .bind(project)
@@ -569,22 +578,23 @@ pub async fn indexed_files(pool: &PgPool, project: &str) -> Result<Vec<IndexedFi
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(path, content_sha256, mtime_ns, size_bytes)| IndexedFile {
-            path,
-            content_sha256,
-            mtime_ns,
-            size_bytes,
-        })
+        .map(
+            |(path, content_sha256, mtime_ns, size_bytes, line_count, syntax_errors)| IndexedFile {
+                path,
+                content_sha256,
+                mtime_ns,
+                size_bytes,
+                line_count,
+                syntax_errors,
+            },
+        )
         .collect())
 }
 
 pub async fn upsert_indexed_file<'e, E>(
     executor: E,
     project: &str,
-    path: &str,
-    content_sha256: &[u8],
-    mtime_ns: i64,
-    size_bytes: i64,
+    file: &IndexedFile,
 ) -> Result<(), GatewayError>
 where
     E: Executor<'e, Database = Postgres>,
@@ -592,23 +602,50 @@ where
     sqlx::query(
         r#"
         INSERT INTO indexed_files
-            (project, path, content_sha256, mtime_ns, size_bytes, indexed_at)
-        VALUES ($1, $2, $3, $4, $5, now())
+            (project, path, content_sha256, mtime_ns, size_bytes, line_count, syntax_errors, indexed_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, now())
         ON CONFLICT (project, path) DO UPDATE SET
             content_sha256 = EXCLUDED.content_sha256,
             mtime_ns       = EXCLUDED.mtime_ns,
             size_bytes     = EXCLUDED.size_bytes,
+            line_count     = EXCLUDED.line_count,
+            syntax_errors  = EXCLUDED.syntax_errors,
             indexed_at     = now()
         "#,
     )
     .bind(project)
-    .bind(path)
-    .bind(content_sha256)
-    .bind(mtime_ns)
-    .bind(size_bytes)
+    .bind(&file.path)
+    .bind(&file.content_sha256)
+    .bind(file.mtime_ns)
+    .bind(file.size_bytes)
+    .bind(file.line_count)
+    .bind(&file.syntax_errors)
     .execute(executor)
     .await?;
     Ok(())
+}
+
+/// Recent files in `project` that have non-empty passive `tree-sitter` syntax errors.
+pub async fn project_syntax_alerts(
+    pool: &PgPool,
+    project: &str,
+    limit: i64,
+) -> Result<Vec<(String, serde_json::Value)>, GatewayError> {
+    let rows = sqlx::query_as::<_, (String, serde_json::Value)>(
+        r#"
+        SELECT path, syntax_errors
+        FROM indexed_files
+        WHERE project = $1
+          AND jsonb_array_length(syntax_errors) > 0
+        ORDER BY indexed_at DESC, path ASC
+        LIMIT $2
+        "#,
+    )
+    .bind(project)
+    .bind(limit.clamp(1, 20))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }
 
 pub async fn delete_indexed_file<'e, E>(
@@ -887,6 +924,55 @@ pub async fn count_edges(pool: &PgPool, project: &str) -> Result<i64, GatewayErr
 
 // ── gateway_settings ────────────────────────────────────────────────────────
 
+/// Compare `signature` against the stored `embed_space_signature` setting.
+/// If a different embedding model vector space was previously indexed, invalidate
+/// incompatible stored vectors (`SET embedding = NULL, embedding_dim = NULL`)
+/// so background backfill re-embeds cleanly in the new vector space.
+pub async fn sync_embed_space_signature(
+    pool: &PgPool,
+    signature: &str,
+) -> Result<u64, GatewayError> {
+    let sig = signature.trim();
+    if sig.is_empty() || sig.eq_ignore_ascii_case("auto") {
+        return Ok(0);
+    }
+    let prev: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT value_json FROM gateway_settings WHERE key = 'embed_space_signature'",
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    let mut invalidated = 0u64;
+    if let Some(prev_val) = prev {
+        if let Some(prev_str) = prev_val.as_str() {
+            if !prev_str.trim().is_empty()
+                && !prev_str.eq_ignore_ascii_case("auto")
+                && prev_str != sig
+            {
+                let res = sqlx::query(
+                    "UPDATE memory_blocks SET embedding = NULL, embedding_dim = NULL WHERE embedding IS NOT NULL",
+                )
+                .execute(pool)
+                .await?;
+                invalidated = res.rows_affected();
+                tracing::warn!(
+                    previous = %prev_str,
+                    current = %sig,
+                    invalidated,
+                    "embedding vector space changed; invalidated prior embeddings for re-indexing"
+                );
+            }
+        }
+    }
+    save_gateway_setting(
+        pool,
+        "embed_space_signature",
+        &serde_json::Value::String(sig.to_string()),
+    )
+    .await?;
+    Ok(invalidated)
+}
+
 pub async fn load_gateway_settings(
     pool: &PgPool,
 ) -> Result<std::collections::HashMap<String, serde_json::Value>, GatewayError> {
@@ -942,6 +1028,34 @@ pub async fn project_roots(pool: &PgPool) -> Result<Vec<(String, String)>, Gatew
 
 /// Fetch `raw_content` for a bounded slice of `mem_id`s (used by the
 /// deterministic identifier-drift guard on recently folded session blocks).
+/// Fetch `raw_content` for a bounded slice of `mem_id`s (used by the
+/// deterministic identifier-drift guard on recently folded session blocks).
+/// Fetch recent `file`/`read` block payloads in a project so schema/field-drift
+/// guards stay armed even before a new session crosses the ReFold watermark.
+pub async fn recent_project_schema_refs(
+    pool: &PgPool,
+    project: &str,
+    limit: i64,
+) -> Result<Vec<String>, GatewayError> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT raw_content
+        FROM memory_blocks
+        WHERE project = $1 AND source_kind IN ('file', 'read')
+        ORDER BY created_at DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(project)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 pub async fn raw_contents_for_mem_ids(
     pool: &PgPool,
     mem_ids: &[String],

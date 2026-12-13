@@ -75,6 +75,9 @@ enum Command {
         /// Delete existing memory for the project first.
         #[arg(long)]
         prune: bool,
+        /// Re-parse and re-index all files even when mtime and size are unchanged.
+        #[arg(long)]
+        force: bool,
     },
     /// Follow a project root and reindex changed files incrementally.
     Watch {
@@ -131,6 +134,15 @@ enum Command {
         /// Emit the report as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Scan PostgreSQL (`messages`, `memory_blocks`, `truth_facts`) for leaked paths, IPs, credentials or tokens.
+    Hygiene {
+        /// Emit the audit report as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Exit non-zero (code 2) if any pattern hits are found in persisted rows.
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -208,6 +220,9 @@ async fn run(cli: Cli) -> Result<(), GatewayError> {
                 store::migrate(&pool).await?;
             }
             let gateway = Gateway::connect(cfg.clone()).await?;
+            if let Err(e) = gateway.reconcile_embed_space().await {
+                tracing::warn!(error = %e, "initial embed space reconciliation skipped");
+            }
 
             let mut specs: Vec<String> = watch_root
                 .iter()
@@ -240,6 +255,12 @@ async fn run(cli: Cli) -> Result<(), GatewayError> {
                     }
                 });
             }
+            if !gateway.config().bind.ip().is_loopback() && gateway.config().api_token.is_none() {
+                tracing::warn!(
+                    bind = %gateway.config().bind,
+                    "binding to non-loopback interface without SFOLTIRE_API_TOKEN / SFOLTIRE_API_KEY configured"
+                );
+            }
             let app = proxy::router(gateway.clone());
             let listener = tokio::net::TcpListener::bind(cfg.bind)
                 .await
@@ -263,6 +284,7 @@ async fn run(cli: Cli) -> Result<(), GatewayError> {
             project,
             no_embed,
             prune,
+            force,
         } => {
             let gateway = Gateway::connect(cfg.clone()).await?;
             store::migrate(&gateway.pool).await?;
@@ -270,6 +292,7 @@ async fn run(cli: Cli) -> Result<(), GatewayError> {
             let mut req = indexer::IndexRequest::new(root.clone(), project.clone());
             req.embed = !no_embed;
             req.prune = prune;
+            req.force = force;
             let report = indexer::index_project(&gateway, &req).await?;
             println!(
                 "indexed {project}: {} files, {} symbols, {} blocks, {} edges, {} embedded, {} skipped, {:.1} MiB in {:.2}s",
@@ -434,6 +457,28 @@ async fn run(cli: Cli) -> Result<(), GatewayError> {
                     );
                 }
                 println!("(all values in milliseconds)");
+            }
+        }
+
+        Command::Hygiene { json, strict } => {
+            let gateway = Gateway::connect(cfg.clone()).await?;
+            let report = sfoltire_gateway::db::introspect::privacy_audit(&gateway.pool).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "privacy_audit: clean={} total_hits={}",
+                    report.clean, report.total_hits
+                );
+                for row in &report.tables {
+                    println!(
+                        "  {:<14} home_paths={} lan_ips={} db_creds={} api_tokens={}",
+                        row.table, row.home_paths, row.lan_ips, row.db_credentials, row.api_tokens
+                    );
+                }
+            }
+            if strict && !report.clean {
+                std::process::exit(2);
             }
         }
     }
