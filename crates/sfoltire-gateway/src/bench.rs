@@ -101,8 +101,9 @@ pub async fn run(gateway: &Gateway, opts: &BenchOptions) -> Result<BenchReport, 
             raw_content: body.clone(),
             folded_summary: format!("{kind} block {i}"),
             content_sha256: hex::decode(FoldedBlock::content_hash(&body)).unwrap_or_default(),
-            embedding: Some(random_halfvec(&mut rng, gateway.cfg.embed_dim)),
+            embedding: Some(random_halfvec(&mut rng, gateway.config().embed_dim)),
             priority: 0.5,
+            session_id: None,
         });
     }
     for chunk in blocks.chunks(400) {
@@ -145,7 +146,7 @@ pub async fn run(gateway: &Gateway, opts: &BenchOptions) -> Result<BenchReport, 
     }
 
     let query_text = "embedding index refresh handler";
-    let query_vec = random_halfvec(&mut rng, gateway.cfg.embed_dim);
+    let query_vec = random_halfvec(&mut rng, gateway.config().embed_dim);
 
     let mut leg_latency = BTreeMap::new();
     leg_latency.insert(
@@ -183,14 +184,15 @@ pub async fn run(gateway: &Gateway, opts: &BenchOptions) -> Result<BenchReport, 
                 project: project.clone(),
                 query: query_text.to_string(),
                 top_k,
-                candidate_limit: gateway.cfg.candidate_limit.max(top_k * 10),
+                candidate_limit: gateway.config().candidate_limit.max(top_k * 10),
                 source_kinds: None,
                 path_prefix: None,
-                weights: gateway.cfg.weights,
-                rrf_k: gateway.cfg.rrf_k,
-                hnsw_ef_search: gateway.cfg.hnsw_ef_search,
-                trgm_threshold: gateway.cfg.trgm_threshold,
+                weights: gateway.config().weights,
+                rrf_k: gateway.config().rrf_k,
+                hnsw_ef_search: gateway.config().hnsw_ef_search,
+                trgm_threshold: gateway.config().trgm_threshold,
                 include_ppr: true,
+                exclude_session_folds: false,
             };
             hybrid_search(pool, &params, Some(&query_vec))
                 .await
@@ -217,7 +219,7 @@ pub async fn run(gateway: &Gateway, opts: &BenchOptions) -> Result<BenchReport, 
         edges: edge_count,
         iterations,
         top_k,
-        embedding_dim: gateway.cfg.embed_dim,
+        embedding_dim: gateway.config().embed_dim,
         leg_latency,
     })
 }
@@ -273,8 +275,14 @@ async fn fts_query(
         r#"
         SELECT mem_id FROM memory_blocks
         WHERE project = $1
-          AND fts @@ plainto_tsquery('english', $2)
-        ORDER BY ts_rank_cd(fts, plainto_tsquery('english', $2)) DESC
+          AND (
+                fts @@ plainto_tsquery('english', $2)
+             OR fts_simple @@ plainto_tsquery('simple', $2)
+          )
+        ORDER BY GREATEST(
+            COALESCE(ts_rank_cd(fts, plainto_tsquery('english', $2)), 0.0),
+            COALESCE(ts_rank_cd(fts_simple, plainto_tsquery('simple', $2)), 0.0)
+        ) DESC
         LIMIT $3
         "#,
     )
@@ -379,12 +387,10 @@ impl XorShift {
 }
 
 fn random_halfvec(rng: &mut XorShift, dim: usize) -> HalfVector {
-    let mut values: Vec<f32> = (0..dim).map(|_| rng.f32_unit() * 2.0 - 1.0).collect();
-    let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
-    for v in &mut values {
-        *v /= norm;
-    }
-    HalfVector::from_f32_slice(&values)
+    let values: Vec<f32> = (0..dim.max(1))
+        .map(|_| rng.f32_unit() * 2.0 - 1.0)
+        .collect();
+    crate::embed::to_storage_halfvec(&values).0
 }
 
 const WORDS: &[&str] = &[

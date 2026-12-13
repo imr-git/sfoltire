@@ -82,6 +82,7 @@ pub async fn rescue_blank_length(gw: &Gateway, body: &Value, data: &mut Value) -
     };
 
     install_recovered(data, &text, extra_tokens);
+    gw.activity.record_rescue();
     tracing::info!(
         model = %model,
         recovered_chars = text.len(),
@@ -112,14 +113,15 @@ async fn completion_prefill(
     prefix: &str,
     plan: &str,
 ) -> Option<(String, i64)> {
+    let cfg = gw.config();
     let prompt = format!("{prefix}{plan}\n\n");
     let response = gw
         .http
-        .post(format!("{}/completions", gw.cfg.upstream_url))
+        .post(format!("{}/completions", cfg.upstream_url))
         .json(&json!({
             "model": model,
             "prompt": prompt,
-            "max_tokens": gw.cfg.length_rescue_max_tokens,
+            "max_tokens": cfg.length_rescue_max_tokens,
             "temperature": 0.4,
             "top_p": 0.9,
             "top_k": 20,
@@ -167,17 +169,18 @@ async fn chat_fallback(
              repeating the plan or the reasoning."
         )
     }));
+    let cfg = gw.config();
     let mut body = json!({
         "model": model,
         "messages": next_messages,
-        "max_tokens": gw.cfg.length_rescue_max_tokens,
+        "max_tokens": cfg.length_rescue_max_tokens,
         "temperature": 0.4,
         "top_p": 0.9,
     });
-    crate::proxy::thinking::apply_thinking_off(&gw.cfg, &mut body);
+    crate::proxy::thinking::apply_thinking_off(&cfg, &mut body);
     let response = gw
         .http
-        .post(gw.cfg.chat_completions_url())
+        .post(cfg.chat_completions_url())
         .json(&body)
         .send()
         .await
@@ -203,6 +206,21 @@ async fn chat_fallback(
     Some((text, extra))
 }
 
+/// Compress partial reasoning for streaming `length_rescue`, falling back to
+/// the trailing tail of `partial` if upstream summarization fails so the client
+/// still receives a continuation answer.
+pub async fn compress_reasoning_for_stream(gw: &Gateway, model: &str, partial: &str) -> String {
+    match plan_from_reasoning(gw, model, partial).await {
+        Ok(plan) if !plan.trim().is_empty() => plan,
+        _ => {
+            let total = partial.chars().count();
+            let skip = total.saturating_sub(2_400);
+            let tail: String = partial.chars().skip(skip).collect();
+            format!("Partial reasoning before token limit (conclude directly from this):\n{tail}")
+        }
+    }
+}
+
 async fn plan_from_reasoning(
     gw: &Gateway,
     model: &str,
@@ -221,10 +239,11 @@ async fn plan_from_reasoning(
         "max_tokens": 160,
         "temperature": 0.2,
     });
-    crate::proxy::thinking::apply_thinking_off(&gw.cfg, &mut body);
+    let cfg = gw.config();
+    crate::proxy::thinking::apply_thinking_off(&cfg, &mut body);
     let response = gw
         .http
-        .post(gw.cfg.chat_completions_url())
+        .post(cfg.chat_completions_url())
         .json(&body)
         .send()
         .await?;
@@ -257,9 +276,10 @@ async fn prompt_prefix(gw: &Gateway, messages: &Value) -> Result<String, Gateway
 }
 
 async fn tabby_prefix(gw: &Gateway, messages: &Value) -> Result<String, GatewayError> {
+    let cfg = gw.config();
     let encoded = gw
         .http
-        .post(format!("{}/token/encode", gw.cfg.upstream_url))
+        .post(format!("{}/token/encode", cfg.upstream_url))
         .json(&json!({
             "text": messages,
             "add_bos_token": true,
@@ -284,7 +304,7 @@ async fn tabby_prefix(gw: &Gateway, messages: &Value) -> Result<String, GatewayE
         })?;
     let decoded = gw
         .http
-        .post(format!("{}/token/decode", gw.cfg.upstream_url))
+        .post(format!("{}/token/decode", cfg.upstream_url))
         .json(&json!({ "tokens": tokens, "decode_special_tokens": true }))
         .send()
         .await?;
@@ -305,7 +325,7 @@ async fn tabby_prefix(gw: &Gateway, messages: &Value) -> Result<String, GatewayE
 }
 
 async fn llama_prefix(gw: &Gateway, messages: &Value) -> Result<String, GatewayError> {
-    let root = gw.cfg.upstream_root();
+    let root = gw.config().upstream_root();
     // `/tokenize` takes a plain string, not a message array: apply the model's
     // chat template first, then round-trip that exact prompt through the
     // tokenizer so the prefill matches the server's byte-level handling.

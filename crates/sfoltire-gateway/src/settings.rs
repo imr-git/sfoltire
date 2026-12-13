@@ -1,0 +1,247 @@
+//! Persistent runtime configuration (`gateway_settings` table) editable at
+//! runtime from the Web UI `⚙ Settings` modal (including LAN/Windows URLs,
+//! UI language, timestamp format, and ReFold/Rescue thresholds).
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::config::{normalize_v1_base_url, Config};
+use crate::db::store;
+use crate::error::GatewayError;
+use crate::Gateway;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SettingsPatch {
+    #[serde(default)]
+    pub upstream_url: Option<String>,
+    /// `0` clears the explicit override and reverts to live auto-detection.
+    #[serde(default)]
+    pub upstream_max_ctx: Option<usize>,
+    #[serde(default)]
+    pub embed_url: Option<String>,
+    #[serde(default)]
+    pub embed_model: Option<String>,
+    #[serde(default)]
+    pub embed_dim: Option<usize>,
+    #[serde(default)]
+    pub embed_enabled: Option<bool>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub ui_lang: Option<String>,
+    #[serde(default)]
+    pub date_format: Option<String>,
+    #[serde(default)]
+    pub refold_stride: Option<usize>,
+    #[serde(default)]
+    pub pending_max_chars: Option<usize>,
+    #[serde(default)]
+    pub refold_activate_pct: Option<f32>,
+    #[serde(default)]
+    pub refold_low_pct: Option<f32>,
+    #[serde(default)]
+    pub admission_crush_chars: Option<usize>,
+    #[serde(default)]
+    pub query_guard: Option<bool>,
+    #[serde(default)]
+    pub query_guard_graph: Option<bool>,
+    #[serde(default)]
+    pub coordinated_epoch: Option<bool>,
+    #[serde(default)]
+    pub tail_truth: Option<bool>,
+    #[serde(default)]
+    pub tail_recall_chars: Option<usize>,
+    #[serde(default)]
+    pub length_rescue: Option<bool>,
+    #[serde(default)]
+    pub length_rescue_max_tokens: Option<u32>,
+    #[serde(default)]
+    pub loop_break: Option<bool>,
+    #[serde(default)]
+    pub clean_alias: Option<bool>,
+    #[serde(default)]
+    pub contract_guard: Option<bool>,
+}
+
+impl SettingsPatch {
+    pub fn apply_to(&self, cfg: &mut Config) {
+        if let Some(u) = &self.upstream_url {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() {
+                cfg.upstream_url = normalize_v1_base_url(trimmed);
+            }
+        }
+        if let Some(max_ctx) = self.upstream_max_ctx {
+            cfg.upstream_max_ctx = (max_ctx > 0).then_some(max_ctx);
+        }
+        if let Some(u) = &self.embed_url {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() {
+                cfg.embed_url = normalize_v1_base_url(trimmed);
+            }
+        }
+        if let Some(m) = &self.embed_model {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() {
+                cfg.embed_model = trimmed.to_string();
+            }
+        }
+        if let Some(dim) = self.embed_dim {
+            cfg.embed_dim = dim.clamp(1, 4096);
+        }
+        if let Some(en) = self.embed_enabled {
+            cfg.embed_enabled = en;
+        }
+        if let Some(p) = &self.project {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                cfg.project = trimmed.to_string();
+            }
+        }
+        if let Some(lang) = &self.ui_lang {
+            let l = lang.trim().to_ascii_lowercase();
+            if matches!(l.as_str(), "es" | "en" | "zh" | "auto") {
+                cfg.ui_lang = l;
+            }
+        }
+        if let Some(fmt) = &self.date_format {
+            let f = fmt.trim().to_ascii_lowercase();
+            if matches!(f.as_str(), "24h" | "iso" | "us") {
+                cfg.date_format = f;
+            }
+        }
+        if let Some(stride) = self.refold_stride {
+            cfg.refold.stride = stride.clamp(1, 32);
+        }
+        if let Some(cap) = self.pending_max_chars {
+            cfg.refold.pending_max_chars = cap;
+        }
+        if let Some(act) = self.refold_activate_pct {
+            if act.is_finite() {
+                cfg.refold.activate_pct = act.clamp(0.0, 1.0);
+            }
+        }
+        if let Some(low) = self.refold_low_pct {
+            if low.is_finite() {
+                cfg.refold.target_low_pct = low.clamp(0.0, 1.0);
+            }
+        }
+        if let Some(crush) = self.admission_crush_chars {
+            cfg.refold.admission_crush_chars = crush;
+        }
+        if let Some(qg) = self.query_guard {
+            cfg.refold.query_guard = qg;
+        }
+        if let Some(qgg) = self.query_guard_graph {
+            cfg.refold.query_guard_graph = qgg;
+        }
+        if let Some(ce) = self.coordinated_epoch {
+            cfg.refold.coordinated_epoch = ce;
+        }
+        if let Some(tt) = self.tail_truth {
+            cfg.tail_truth = tt;
+        }
+        if let Some(trc) = self.tail_recall_chars {
+            cfg.tail_recall_chars = trc.min(32_000);
+        }
+        if let Some(lr) = self.length_rescue {
+            cfg.length_rescue = lr;
+        }
+        if let Some(lrm) = self.length_rescue_max_tokens {
+            cfg.length_rescue_max_tokens = lrm.clamp(64, 16_384);
+        }
+        if let Some(lb) = self.loop_break {
+            cfg.loop_break = lb;
+        }
+        if let Some(ca) = self.clean_alias {
+            cfg.clean_alias = ca;
+        }
+        if let Some(cg) = self.contract_guard {
+            cfg.contract_guard = cg;
+        }
+    }
+}
+
+pub fn apply_overrides(cfg: &mut Config, saved: &HashMap<String, Value>) {
+    if let Some(runtime_val) = saved.get("runtime") {
+        if let Ok(patch) = serde_json::from_value::<SettingsPatch>(runtime_val.clone()) {
+            patch.apply_to(cfg);
+        }
+    }
+}
+
+pub fn mask_database_url(url: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(url) {
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("***"));
+        }
+        return parsed.to_string();
+    }
+    if let (Some(scheme_end), Some(at_pos)) = (url.find("://"), url.rfind('@')) {
+        let user_part = &url[scheme_end + 3..at_pos];
+        if let Some((user, _)) = user_part.split_once(':') {
+            return format!("{}{}:***{}", &url[..scheme_end + 3], user, &url[at_pos..]);
+        }
+    }
+    url.to_string()
+}
+
+pub fn view_from_config(cfg: &Config, detected_max_ctx: Option<usize>) -> Value {
+    json!({
+        "bind": cfg.bind.to_string(),
+        "database_url_masked": mask_database_url(&cfg.database_url),
+        "api_token_configured": cfg.api_token.is_some(),
+        "upstream_url": cfg.upstream_url,
+        "upstream_max_ctx": cfg.upstream_max_ctx.unwrap_or(0),
+        "detected_max_ctx": detected_max_ctx,
+        "embed_url": cfg.embed_url,
+        "embed_model": cfg.embed_model,
+        "embed_dim": cfg.embed_dim,
+        "storage_embed_dim": crate::embed::PG_EMBED_DIM,
+        "embed_enabled": cfg.embed_enabled,
+        "project": cfg.project,
+        "ui_lang": cfg.ui_lang,
+        "date_format": cfg.date_format,
+        "refold_stride": cfg.refold.stride,
+        "pending_max_chars": cfg.refold.pending_max_chars,
+        "refold_activate_pct": cfg.refold.activate_pct,
+        "refold_low_pct": cfg.refold.target_low_pct,
+        "admission_crush_chars": cfg.refold.admission_crush_chars,
+        "query_guard": cfg.refold.query_guard,
+        "query_guard_graph": cfg.refold.query_guard_graph,
+        "coordinated_epoch": cfg.refold.coordinated_epoch,
+        "tail_truth": cfg.tail_truth,
+        "tail_recall_chars": cfg.tail_recall_chars,
+        "length_rescue": cfg.length_rescue,
+        "length_rescue_max_tokens": cfg.length_rescue_max_tokens,
+        "loop_break": cfg.loop_break,
+        "clean_alias": cfg.clean_alias,
+        "contract_guard": cfg.contract_guard,
+        "max_body_mb": cfg.max_body_mb,
+    })
+}
+
+pub async fn persist_and_apply(gw: &Gateway, patch: SettingsPatch) -> Result<Config, GatewayError> {
+    let mut merged = store::load_gateway_settings(&gw.pool)
+        .await
+        .ok()
+        .and_then(|mut m| m.remove("runtime"))
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    if let Ok(Value::Object(patch_obj)) = serde_json::to_value(&patch) {
+        for (k, v) in patch_obj {
+            if !v.is_null() {
+                merged.insert(k, v);
+            }
+        }
+    }
+    store::save_gateway_setting(&gw.pool, "runtime", &Value::Object(merged)).await?;
+
+    let mut next_cfg = (*gw.config()).clone();
+    patch.apply_to(&mut next_cfg);
+    gw.apply_config(next_cfg.clone())?;
+    Ok(next_cfg)
+}

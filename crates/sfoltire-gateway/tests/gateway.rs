@@ -27,10 +27,14 @@ fn gateway(pool: PgPool) -> Gateway {
         project: "test".to_string(),
         embed_enabled: false,
         candidate_limit: 100,
-        // Milestone batching is covered by sfoltire-core unit tests; these tests
-        // assert the fold outcome right after the request, so fold every time.
+        upstream_max_ctx: Some(0),
+        // Milestone batching, high-watermark gating, and admission crushing are
+        // tested explicitly in dedicated tests; baseline unit/integration tests
+        // assert exact k=3 fold outcomes immediately, so disable gating here.
         refold: sfoltire_core::RefoldConfig {
             stride: 1,
+            activate_pct: 0.0,
+            admission_crush_chars: 0,
             ..Default::default()
         },
         ..Config::default()
@@ -40,9 +44,10 @@ fn gateway(pool: PgPool) -> Gateway {
 
 /// Deterministic unit vector: SHA-256 expanded to `dim` bytes, centred on 0.
 fn vector_for(text: &str) -> HalfVector {
-    let mut values = Vec::with_capacity(512);
+    let dim = sfoltire_gateway::embed::PG_EMBED_DIM;
+    let mut values = Vec::with_capacity(dim);
     let mut counter = 0u32;
-    while values.len() < 512 {
+    while values.len() < dim {
         let mut hasher = Sha256::new();
         hasher.update(text.as_bytes());
         hasher.update(counter.to_le_bytes());
@@ -51,12 +56,8 @@ fn vector_for(text: &str) -> HalfVector {
         }
         counter += 1;
     }
-    values.truncate(512);
-    let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
-    for v in &mut values {
-        *v /= norm;
-    }
-    HalfVector::from_f32_slice(&values)
+    values.truncate(dim);
+    sfoltire_gateway::embed::to_storage_halfvec(&values).0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -81,6 +82,7 @@ fn block(
         content_sha256: hex::decode(FoldedBlock::content_hash(content)).unwrap_or_default(),
         embedding,
         priority: 1.0,
+        session_id: None,
     }
 }
 
@@ -228,6 +230,7 @@ async fn truth_ledger_supersedes_falsifies_and_stales(pool: PgPool) {
             depends_on_paths: vec!["src/a.rs".to_string()],
             evidence_type: "test".to_string(),
             evidence_ref: "recheck".to_string(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -245,6 +248,7 @@ async fn truth_ledger_supersedes_falsifies_and_stales(pool: PgPool) {
             depends_on_paths: vec!["src/a.rs".to_string()],
             evidence_type: "test".to_string(),
             evidence_ref: "commit:abc".to_string(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -308,6 +312,7 @@ async fn truth_ledger_supersedes_falsifies_and_stales(pool: PgPool) {
             depends_on_paths: Vec::new(),
             evidence_type: "test".to_string(),
             evidence_ref: String::new(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -321,6 +326,7 @@ async fn truth_ledger_supersedes_falsifies_and_stales(pool: PgPool) {
             depends_on_paths: Vec::new(),
             evidence_type: "test".to_string(),
             evidence_ref: "investigation".to_string(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -509,6 +515,7 @@ async fn hybrid_search_via_gateway_hydrates_excerpts(pool: PgPool) {
             source_kinds: None,
             path_prefix: None,
             include_ppr: true,
+            exclude_session_folds: false,
         })
         .await
         .unwrap();
@@ -776,6 +783,7 @@ async fn indexer_builds_blocks_edges_and_searchable_symbols(pool: PgPool) {
             source_kinds: None,
             path_prefix: None,
             include_ppr: true,
+            exclude_session_folds: false,
         })
         .await
         .unwrap();
@@ -1446,6 +1454,7 @@ async fn read_endpoints_expose_projects_sessions_blocks_and_ledger(pool: PgPool)
         depends_on_paths: vec!["src/lib.rs".to_string()],
         evidence_type: "test".to_string(),
         evidence_ref: "unit".to_string(),
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1895,4 +1904,1482 @@ async fn delete_block_endpoint_removes_block_and_reports_not_found(pool: PgPool)
         .await
         .unwrap()
         .is_none());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn upstream_max_ctx_probes_tabby_and_llamacpp_and_gates_folding(pool: PgPool) {
+    // 1. TabbyAPI `/v1/model` (`parameters.max_seq_len`)
+    let tabby = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "qwen-tabby",
+            "parameters": { "max_seq_len": 131072 }
+        })))
+        .mount(&tabby)
+        .await;
+
+    let cfg_tabby = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", tabby.uri()),
+        refold: sfoltire_core::RefoldConfig {
+            stride: 1,
+            activate_pct: 0.45,
+            admission_crush_chars: 0,
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let gw_tabby = Gateway::for_tests(cfg_tabby, pool.clone());
+    assert_eq!(gw_tabby.upstream_max_ctx().await, Some(131072));
+
+    // A small ~15KB prompt fits well under 45% of 131K tokens (~59K tokens):
+    // mid-history `read` blocks must NOT fold prematurely.
+    let big_read = |tag: &str| -> String {
+        (0..150)
+            .map(|i| format!("{tag}: fn line_{i}() {{}}\n"))
+            .collect()
+    };
+    let mut calls = Vec::new();
+    for i in 0..4 {
+        calls.push(serde_json::json!({
+            "id": format!("call_{i}"),
+            "type": "function",
+            "function": { "name": "read", "arguments": format!("{{\"path\":\"src/f{i}.rs\"}}") }
+        }));
+    }
+    let mut messages = vec![
+        serde_json::json!({ "role": "user", "content": "inspect files" }),
+        serde_json::json!({ "role": "assistant", "content": "", "tool_calls": calls }),
+    ];
+    for i in 0..4 {
+        messages.push(serde_json::json!({
+            "role": "tool",
+            "content": big_read(&format!("R{i}")),
+            "tool_call_id": format!("call_{i}")
+        }));
+    }
+    let mut body = serde_json::json!({ "messages": messages });
+    let outcome = gw_tabby
+        .prune_chat_request_guarded(&mut body, "test", Some("summarize"))
+        .await
+        .unwrap();
+    assert!(
+        outcome.folded.is_empty(),
+        "small prompt under 45% watermark must not fold read blocks: {:?}",
+        outcome.folded
+    );
+
+    // 2. llama.cpp `/props` (`default_generation_settings.n_ctx`)
+    let llama = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/props"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "default_generation_settings": { "n_ctx": 65536 }
+        })))
+        .mount(&llama)
+        .await;
+    let cfg_llama = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", llama.uri()),
+        ..Config::default()
+    };
+    let gw_llama = Gateway::for_tests(cfg_llama, pool);
+    assert_eq!(gw_llama.upstream_max_ctx().await, Some(65536));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn monotonic_session_folding_never_unfolds_committed_blocks(pool: PgPool) {
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        upstream_max_ctx: Some(0),
+        refold: sfoltire_core::RefoldConfig {
+            stride: 1,
+            activate_pct: 0.0,
+            admission_crush_chars: 0,
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let session = gw.ensure_session("test", "qwen4").await.unwrap();
+
+    let make_read = |tag: &str| -> String {
+        (0..150)
+            .map(|i| format!("{tag}: pub fn target_worker_{i}() {{ /* {tag} */ }}\n"))
+            .collect()
+    };
+    let mut calls = Vec::new();
+    for i in 0..4 {
+        calls.push(serde_json::json!({
+            "id": format!("c{i}"),
+            "type": "function",
+            "function": { "name": "read", "arguments": format!("{{\"path\":\"src/mod{i}.rs\"}}") }
+        }));
+    }
+    let build_body = |query: &str| {
+        let mut msgs = vec![
+            serde_json::json!({ "role": "user", "content": "start" }),
+            serde_json::json!({ "role": "assistant", "content": "", "tool_calls": calls }),
+        ];
+        for i in 0..4 {
+            msgs.push(serde_json::json!({
+                "role": "tool",
+                "content": make_read(&format!("alpha{i}")),
+                "tool_call_id": format!("c{i}")
+            }));
+        }
+        msgs.push(serde_json::json!({ "role": "user", "content": query }));
+        serde_json::json!({ "messages": msgs })
+    };
+
+    // Turn 1: oldest block (alpha0) is folded and committed to session.folded_mem_ids.
+    let mut body1 = build_body("continue");
+    let out1 = gw
+        .prune_chat_request_session(&mut body1, "test", Some("continue"), Some(&session))
+        .await
+        .unwrap();
+    assert_eq!(out1.folded.len(), 1);
+    let committed_id = out1.folded[0].mem_id.clone();
+
+    let updated_session = gw.session(session.id).await.unwrap().unwrap();
+    assert!(updated_session.folded_mem_ids.contains(&committed_id));
+
+    // Turn 2: user asks directly about `alpha0` / `target_worker_10` / `src/mod0.rs`.
+    // Strict monotonic folding MUST keep alpha0 folded and append a recall hint to
+    // the latest user message rather than shifting the prefix!
+    let mut body2 = build_body("what does src/mod0.rs target_worker_10 do?");
+    let out2 = gw
+        .prune_chat_request_session(
+            &mut body2,
+            "test",
+            Some("what does src/mod0.rs target_worker_10 do?"),
+            Some(&updated_session),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out2.folded.len(), 1);
+    assert_eq!(out2.folded[0].mem_id, committed_id);
+    assert!(body2["messages"][2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("[folded:read"));
+    let last_user = body2["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        last_user.contains("[recall_hint:") && last_user.contains(&committed_id),
+        "expected recall hint tail note, got: {last_user}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn search_penalizes_superseded_blocks_and_surfaces_active_facts(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let old_block = block(
+        "test",
+        "prose",
+        "docs/config_v1.md",
+        "limits",
+        "Configuration limits: retry_budget = 3 and queue_timeout = 30 seconds.",
+        None,
+    );
+    let new_block = block(
+        "test",
+        "prose",
+        "docs/config_v2.md",
+        "limits",
+        "Configuration limits updated: retry_budget = 8 and queue_timeout = 90 seconds.",
+        None,
+    );
+    store::upsert_memory_blocks(&pool, &[old_block.clone(), new_block.clone()])
+        .await
+        .unwrap();
+
+    // Verify v1 first, then supersede it with v2.
+    gw.report_fact(NewFact {
+        project: "test".to_string(),
+        subject: "queue_timeout".to_string(),
+        predicate: "seconds".to_string(),
+        value_json: serde_json::json!(30),
+        truth_status: "VERIFIED_TRUE".to_string(),
+        depends_on_paths: vec!["docs/config_v1.md".to_string()],
+        evidence_type: "doc".to_string(),
+        evidence_ref: old_block.mem_id.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    gw.report_fact(NewFact {
+        project: "test".to_string(),
+        subject: "queue_timeout".to_string(),
+        predicate: "seconds".to_string(),
+        value_json: serde_json::json!(90),
+        truth_status: "VERIFIED_TRUE".to_string(),
+        depends_on_paths: vec!["docs/config_v2.md".to_string()],
+        evidence_type: "doc".to_string(),
+        evidence_ref: new_block.mem_id.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let base = spawn_router(gw).await;
+    let http = reqwest::Client::new();
+    let resp: serde_json::Value = http
+        .post(format!("{base}/v1/search"))
+        .json(&serde_json::json!({
+            "project": "test",
+            "query": "queue_timeout configuration limits seconds",
+            "top_k": 5
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let hits = resp["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["path"], "docs/config_v2.md");
+    assert_eq!(hits[0]["truth_status"], "VERIFIED_TRUE");
+    assert_eq!(hits[1]["path"], "docs/config_v1.md");
+    assert_eq!(hits[1]["truth_status"], "SUPERSEDED");
+    assert!(hits[1]["excerpt"]
+        .as_str()
+        .unwrap()
+        .contains("[SUPERSEDED / STALE]"));
+
+    let facts = resp["truth_facts"].as_array().unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0]["value_json"], 90);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn multi_kb_project_management_and_db_reset(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let base = spawn_router(gw).await;
+    let http = reqwest::Client::new();
+
+    // Create a docs KB by posting raw Markdown chunks (no folder needed).
+    let created = http
+        .post(format!("{base}/v1/projects"))
+        .json(&serde_json::json!({
+            "project": "kb-ops",
+            "title": "Operations Runbook",
+            "description": "Cluster failover and SLA limits",
+            "source_kind": "docs",
+            "embed": false,
+            "documents": [
+                {
+                    "title": "failover.md",
+                    "content": "Primary cluster failover drains connections in 45 seconds."
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let body: serde_json::Value = created.json().await.unwrap();
+    assert_eq!(body["ingested_blocks"], 1);
+
+    let list: serde_json::Value = http
+        .get(format!("{base}/v1/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = list["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["project"] == "kb-ops")
+        .unwrap();
+    assert_eq!(entry["title"], "Operations Runbook");
+    assert_eq!(entry["source_kind"], "docs");
+    assert_eq!(entry["blocks"], 1);
+
+    // Search works inside the ingested KB.
+    let search_res: serde_json::Value = http
+        .post(format!("{base}/v1/search"))
+        .json(&serde_json::json!({
+            "project": "kb-ops",
+            "query": "failover drains connections",
+            "top_k": 5
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_res["hits"][0]["path"], "failover.md");
+
+    // Delete KB cascades only that KB.
+    let del = http
+        .delete(format!("{base}/v1/projects/kb-ops"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 200);
+    assert_eq!(
+        store::count_memory_blocks(&pool, "kb-ops").await.unwrap(),
+        0
+    );
+
+    // DB reset rejects wrong confirm and succeeds with RESET_ALL.
+    let bad_reset = http
+        .post(format!("{base}/v1/db/reset"))
+        .json(&serde_json::json!({ "confirm": "nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_reset.status(), 400);
+
+    let ok_reset = http
+        .post(format!("{base}/v1/db/reset"))
+        .json(&serde_json::json!({ "confirm": "RESET_ALL" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_reset.status(), 200);
+    let projects_after: serde_json::Value = http
+        .get(format!("{base}/v1/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(projects_after["projects"].as_array().unwrap().is_empty());
+}
+
+// ── Phase 2: Multi-agent Blackboard, STALE chain, Tail Injection & FTS ──────
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn multi_agent_blackboard_handles_parallel_writes_and_stale_chaining(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let project = "bb-race";
+
+    // 1. 12 concurrent agents write CLAIMED / VERIFIED_TRUE on the same brand-new
+    //    (project, subject, predicate): advisory lock must prevent 23505 crashes.
+    let mut handles = Vec::new();
+    for i in 0..12 {
+        let gw_clone = gw.clone();
+        handles.push(tokio::spawn(async move {
+            let status = if i % 3 == 0 {
+                "CLAIMED"
+            } else {
+                "VERIFIED_TRUE"
+            };
+            let agent = format!("agent-{}", i % 4);
+            let model = if i % 2 == 0 {
+                "qwen4-local"
+            } else {
+                "cloud-auditor"
+            };
+            gw_clone
+                .report_fact(NewFact {
+                    project: project.to_string(),
+                    subject: "db_cluster".to_string(),
+                    predicate: "port".to_string(),
+                    value_json: serde_json::json!(5433 + (i % 2)),
+                    truth_status: status.to_string(),
+                    depends_on_paths: vec!["config/db.toml".to_string()],
+                    evidence_type: "pytest".to_string(),
+                    evidence_ref: format!("run-{i}"),
+                    author_agent: agent,
+                    author_model: model.to_string(),
+                    session_id: None,
+                    confidence: 0.95,
+                })
+                .await
+        }));
+    }
+    for h in handles {
+        let res = h.await.unwrap();
+        assert!(res.is_ok(), "concurrent report_fact failed: {res:?}");
+    }
+
+    // Exactly one live VERIFIED_TRUE remains active.
+    let live_verified: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM truth_facts WHERE project = $1 AND subject = 'db_cluster' \
+         AND truth_status = 'VERIFIED_TRUE' AND invalidated_at IS NULL",
+    )
+    .bind(project)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(live_verified, 1);
+
+    // 2. Editing `config/db.toml` marks the active fact STALE; truth_query reports
+    //    `current: None` AND surfaces `stale_fact`, and a subsequent VERIFIED_TRUE
+    //    links `supersedes_id` to that STALE row and closes its `invalidated_at`.
+    let before_stale = gw
+        .truth(Some(project.to_string()), "db_cluster", Some("port"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    truth::propagate_stale(&pool, project, &["config/db.toml".to_string()])
+        .await
+        .unwrap();
+
+    let during_stale = gw
+        .truth(Some(project.to_string()), "db_cluster", Some("port"))
+        .await
+        .unwrap();
+    assert!(during_stale.current.is_none());
+    assert_eq!(
+        during_stale.stale_fact.as_ref().map(|f| f.id),
+        Some(before_stale.id)
+    );
+
+    let reverified = gw
+        .report_fact(NewFact {
+            project: project.to_string(),
+            subject: "db_cluster".to_string(),
+            predicate: "port".to_string(),
+            value_json: serde_json::json!(5433),
+            truth_status: "VERIFIED_TRUE".to_string(),
+            depends_on_paths: vec!["config/db.toml".to_string()],
+            evidence_type: "cargo-test".to_string(),
+            evidence_ref: "suite-green".to_string(),
+            author_agent: "hermes:revisor".to_string(),
+            author_model: "qwen4-local".to_string(),
+            session_id: None,
+            confidence: 1.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reverified.supersedes_id, Some(before_stale.id));
+
+    let base = spawn_router(gw).await;
+    let http = reqwest::Client::new();
+    let bb: serde_json::Value = http
+        .get(format!("{base}/v1/blackboard?project={project}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bb["verified_true"], 1);
+    assert!(bb["distinct_agents"].as_i64().unwrap() >= 2);
+    assert!(bb["cross_agent_resolutions"].as_i64().unwrap() >= 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn tail_truth_pins_and_toolless_auto_recall_preserve_prefix_immutability(pool: PgPool) {
+    let cfg = Config {
+        project: "tail-test".to_string(),
+        embed_enabled: false,
+        tail_truth: true,
+        tail_recall_chars: 900,
+        upstream_max_ctx: Some(100_000),
+        refold: sfoltire_core::RefoldConfig {
+            keep_recent: 1,
+            stride: 1,
+            activate_pct: 0.45,
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    // Live pin + verified correction on the Blackboard.
+    gw.report_fact(NewFact {
+        project: "tail-test".to_string(),
+        subject: "watchdog.gpu".to_string(),
+        predicate: "live_vram_mb".to_string(),
+        value_json: serde_json::json!(22740),
+        truth_status: "VERIFIED_TRUE".to_string(),
+        author_agent: "watchdog".to_string(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    gw.report_fact(NewFact {
+        project: "tail-test".to_string(),
+        subject: "postgres_cluster".to_string(),
+        predicate: "active_port".to_string(),
+        value_json: serde_json::json!(5433),
+        truth_status: "VERIFIED_TRUE".to_string(),
+        author_agent: "opencode".to_string(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let session = store::create_session(&pool, "tail-test", "qwen4")
+        .await
+        .unwrap();
+    let sentinel_body = format!(
+        "class CycleSentinel:\n    def __init__(self):\n        self.tag = \"zz-4417\"  # contract invariant\n{}",
+        "def helper_pad():\n    return 1\n".repeat(180)
+    );
+    let canonical = sfoltire_core::canonical::canonicalize_terminal(&sentinel_body);
+    let mem_id = sfoltire_core::FoldedBlock::mem_id_for_salted(&canonical, "tail-test");
+
+    // Pre-commit the block into memory_blocks + session.folded_mem_ids (simulating Turn 11 fold).
+    let folded_block = sfoltire_core::FoldedBlock {
+        mem_id: mem_id.clone(),
+        kind: sfoltire_core::BlockKind::Read,
+        path: "pkg/sentinel.py".to_string(),
+        symbol: "CycleSentinel".to_string(),
+        line_start: 1,
+        line_end: 365,
+        summary: "CycleSentinel".to_string(),
+        kept_symbols: vec!["│ class CycleSentinel:".to_string()],
+        content_sha256: sfoltire_core::FoldedBlock::content_hash(&canonical),
+        raw_content: canonical,
+    };
+    store::upsert_memory_blocks(
+        &pool,
+        &[NewMemoryBlock::from_folded(&folded_block, "tail-test")],
+    )
+    .await
+    .unwrap();
+    store::append_session_folded_ids(&pool, session.id, std::slice::from_ref(&mem_id))
+        .await
+        .unwrap();
+    let session = store::get_session(&pool, session.id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Tool-less HTTP request asking about CycleSentinel tag AND postgres_cluster port.
+    let mut body = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            {"role": "system", "content": "system prompt"},
+            {"role": "user", "content": "read sentinel"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"pkg/sentinel.py\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": sentinel_body},
+            {"role": "user", "content": "What is CycleSentinel tag invariant and postgres_cluster active_port?"}
+        ]
+    });
+
+    gw.prune_chat_request_session(
+        &mut body,
+        "tail-test",
+        Some("What is CycleSentinel tag invariant and postgres_cluster active_port?"),
+        Some(&session),
+    )
+    .await
+    .unwrap();
+
+    // Prefix messages[0..4] stayed folded monotonically without injected tail notes.
+    let sys_txt = body["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(sys_txt, "system prompt");
+    let first_user = body["messages"][1]["content"].as_str().unwrap();
+    assert_eq!(first_user, "read sentinel");
+    let folded_tool = body["messages"][3]["content"].as_str().unwrap();
+    assert!(folded_tool.starts_with("[folded:read"));
+
+    // Final user turn received live pin + verified truth + recall_hint + auto_recall snippet!
+    let final_user = body["messages"][4]["content"].as_str().unwrap();
+    assert!(
+        final_user.contains("watchdog.gpu.live_vram_mb = 22740"),
+        "{final_user}"
+    );
+    assert!(
+        final_user.contains("postgres_cluster.active_port = 5433"),
+        "{final_user}"
+    );
+    assert!(final_user.contains("[recall_hint:"), "{final_user}");
+    assert!(final_user.contains("[auto_recall "), "{final_user}");
+    assert!(final_user.contains("zz-4417"), "{final_user}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn dual_fts_matches_spanish_numbers_and_code_identifiers(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let content =
+        "Configuración maestra del clúster shard-7b en puerto 5433 con invariante zz-4417";
+    let sha = Sha256::digest(content.as_bytes()).to_vec();
+    store::upsert_memory_blocks(
+        &pool,
+        &[NewMemoryBlock {
+            mem_id: "mem:es0001".to_string(),
+            project: "test".to_string(),
+            source_kind: "read".to_string(),
+            path: "docs/arquitectura_es.md".to_string(),
+            symbol: "configuracion_cluster".to_string(),
+            line_start: 1,
+            line_end: 5,
+            raw_content: content.to_string(),
+            folded_summary: content.to_string(),
+            content_sha256: sha,
+            embedding: None,
+            priority: 1.0,
+            session_id: None,
+        }],
+    )
+    .await
+    .unwrap();
+
+    for q in ["clúster 5433", "zz-4417", "arquitectura_es.md"] {
+        let hits = gw
+            .search(SearchRequest {
+                query: q.to_string(),
+                project: Some("test".to_string()),
+                top_k: Some(5),
+                source_kinds: None,
+                path_prefix: None,
+                include_ppr: false,
+                exclude_session_folds: false,
+            })
+            .await
+            .unwrap();
+        assert!(!hits.is_empty(), "dual FTS missed query {q:?}");
+        assert_eq!(hits[0].mem_id, "mem:es0001");
+    }
+}
+
+#[test]
+fn allowlist_splitter_preserves_windows_drive_letters() {
+    let parsed = sfoltire_gateway::config::split_allowlist_paths(
+        r"C:\Users\demo\repo;D:/work/kb,/srv/linux/repo:/opt/data",
+    );
+    let strings: Vec<String> = parsed
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        strings,
+        vec![
+            r"C:\Users\demo\repo",
+            "D:/work/kb",
+            "/srv/linux/repo",
+            "/opt/data"
+        ]
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn doc_graph_edges_and_session_fold_depollution_work(pool: PgPool) {
+    let gw = gateway(pool.clone());
+
+    // 1. Non-code chat KB: rebuild_document_edges creates intra-doc, sequential, and cross-ref edges.
+    let chat_blocks = vec![
+        NewMemoryBlock {
+            mem_id: "mem:1111111111111111".to_string(),
+            project: "chat-kb".to_string(),
+            source_kind: "prose".to_string(),
+            path: "chat/turno_001.md".to_string(),
+            symbol: "Turno 001#1".to_string(),
+            line_start: 1,
+            line_end: 20,
+            raw_content:
+                "Experimento E3 inicial sobre arXiv:2507.01701; ver resultados en turno 002."
+                    .to_string(),
+            folded_summary: "turno_001 chunk 1".to_string(),
+            content_sha256: vec![1; 32],
+            embedding: None,
+            priority: 0.9,
+            session_id: None,
+        },
+        NewMemoryBlock {
+            mem_id: "mem:2222222222222222".to_string(),
+            project: "chat-kb".to_string(),
+            source_kind: "prose".to_string(),
+            path: "chat/turno_001.md".to_string(),
+            symbol: "Turno 001#2".to_string(),
+            line_start: 18,
+            line_end: 40,
+            raw_content: "Tabla detallada de rechazos por formato en la validación sintética."
+                .to_string(),
+            folded_summary: "turno_001 chunk 2".to_string(),
+            content_sha256: vec![2; 32],
+            embedding: None,
+            priority: 0.9,
+            session_id: None,
+        },
+        NewMemoryBlock {
+            mem_id: "mem:3333333333333333".to_string(),
+            project: "chat-kb".to_string(),
+            source_kind: "prose".to_string(),
+            path: "chat/turno_002.md".to_string(),
+            symbol: "Turno 002#1".to_string(),
+            line_start: 1,
+            line_end: 25,
+            raw_content: "Conclusión final arXiv:2507.01701 citando mem:1111111111111111."
+                .to_string(),
+            folded_summary: "turno_002 chunk 1".to_string(),
+            content_sha256: vec![3; 32],
+            embedding: None,
+            priority: 0.9,
+            session_id: None,
+        },
+    ];
+    store::upsert_memory_blocks(&pool, &chat_blocks)
+        .await
+        .unwrap();
+    let edge_count = sfoltire_gateway::indexer::rebuild_document_edges(&pool, "chat-kb")
+        .await
+        .unwrap();
+    assert!(
+        edge_count >= 5,
+        "expected narrative + cross-ref edges, got {edge_count}"
+    );
+
+    let hits = gw
+        .search(SearchRequest {
+            query: "Experimento E3 inicial".to_string(),
+            project: Some("chat-kb".to_string()),
+            top_k: Some(5),
+            source_kinds: None,
+            path_prefix: None,
+            include_ppr: true,
+            exclude_session_folds: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        hits.len() >= 2,
+        "PPR should surface connected chunks even without lexical overlap: {hits:?}"
+    );
+    assert!(hits.iter().any(|h| h.signals.ppr.unwrap_or(0.0) > 0.0));
+
+    // 2. Code KB de-pollution: canonical indexed symbol beats `think` scratchpad fold.
+    let canonical_id =
+        sfoltire_core::FoldedBlock::symbol_mem_id("code-kb", "src/rescue.rs", "hc_pending", 0);
+    store::upsert_indexed_file(&pool, "code-kb", "src/rescue.rs", &[9; 32], 1, 100)
+        .await
+        .unwrap();
+    store::upsert_memory_blocks(
+        &pool,
+        &[
+            NewMemoryBlock {
+                mem_id: canonical_id.clone(),
+                project: "code-kb".to_string(),
+                source_kind: "read".to_string(),
+                path: "src/rescue.rs".to_string(),
+                symbol: "hc_pending".to_string(),
+                line_start: 10,
+                line_end: 30,
+                raw_content: "pub fn hc_pending() -> usize { 42 }".to_string(),
+                folded_summary: "function hc_pending — src/rescue.rs:10-30".to_string(),
+                content_sha256: vec![4; 32],
+                embedding: None,
+                priority: 0.9,
+                session_id: None,
+            },
+            NewMemoryBlock {
+                mem_id: "mem:think99999999999".to_string(),
+                project: "code-kb".to_string(),
+                source_kind: "think".to_string(),
+                path: String::new(),
+                symbol: String::new(),
+                line_start: 0,
+                line_end: 0,
+                raw_content: "hc_pending hc_pending hc_pending I am thinking about hc_pending"
+                    .to_string(),
+                folded_summary: "agent think".to_string(),
+                content_sha256: vec![5; 32],
+                embedding: None,
+                priority: 0.9,
+                session_id: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let ranked = gw
+        .search(SearchRequest {
+            query: "hc_pending".to_string(),
+            project: Some("code-kb".to_string()),
+            top_k: Some(5),
+            source_kinds: None,
+            path_prefix: None,
+            include_ppr: false,
+            exclude_session_folds: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        ranked[0].mem_id, canonical_id,
+        "canonical code symbol must rank above ephemeral think fold: {ranked:?}"
+    );
+
+    let filtered = gw
+        .search(SearchRequest {
+            query: "hc_pending".to_string(),
+            project: Some("code-kb".to_string()),
+            top_k: Some(5),
+            source_kinds: None,
+            path_prefix: None,
+            include_ppr: false,
+            exclude_session_folds: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].mem_id, canonical_id);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn runtime_settings_persist_and_sessions_deduplicate_saved_pct(pool: PgPool) {
+    let gw = gateway(pool.clone());
+
+    let updated = sfoltire_gateway::settings::persist_and_apply(
+        &gw,
+        sfoltire_gateway::settings::SettingsPatch {
+            upstream_url: Some("http://10.10.0.50:8080".to_string()),
+            embed_url: Some("http://10.10.0.50:8082".to_string()),
+            ui_lang: Some("zh".to_string()),
+            date_format: Some("iso".to_string()),
+            refold_activate_pct: Some(0.55),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.upstream_url, "http://10.10.0.50:8080/v1");
+    assert_eq!(updated.embed_url, "http://10.10.0.50:8082/v1");
+    assert_eq!(gw.config().ui_lang, "zh");
+    assert_eq!(gw.config().date_format, "iso");
+
+    // Verify deduplicated session folding metrics across 3 turns repeating the same mem_id.
+    let sess = gw
+        .ensure_session_with_id(uuid::Uuid::new_v4(), "dedup-proj", "qwen4")
+        .await
+        .unwrap();
+    let fold_json = serde_json::json!([{
+        "mem_id": "mem:aaaa111122223333",
+        "kind": "bash",
+        "path": "",
+        "symbol": "",
+        "line_start": 1,
+        "line_end": 100,
+        "reason": "FoldedAdmission",
+        "original_chars": 10_000,
+        "saved_chars": 9_500
+    }]);
+    for turn in 1..=3 {
+        store::insert_message(
+            &pool,
+            &NewMessage {
+                session_id: sess.id,
+                role: "user".to_string(),
+                raw_content: format!("turn {turn}"),
+                folded_blocks: Some(fold_json.clone()),
+                pruned: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        store::insert_message(
+            &pool,
+            &NewMessage {
+                session_id: sess.id,
+                role: "assistant".to_string(),
+                raw_content: format!("answer {turn}"),
+                prompt_tokens: Some(1_000),
+                cached_tokens: Some(800),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let summaries = sfoltire_gateway::db::introspect::list_sessions(&pool, Some("dedup-proj"), 10)
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 1);
+    let s = &summaries[0];
+    assert_eq!(s.folded_count, 1, "must deduplicate repeated mem_id");
+    assert_eq!(
+        s.saved_chars, 9_500,
+        "unique saved_chars must not inflate 3x"
+    );
+    assert_eq!(s.cumulative_saved_chars, 28_500);
+    assert!((s.block_saved_pct - 95.0).abs() < 0.1);
+    assert!(s.saved_pct > 70.0 && s.saved_pct < 90.0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn multimodal_image_payload_bypasses_2mb_limit_and_realistic_char_budget(pool: PgPool) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-mm",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "pagoda image ok" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 1200, "completion_tokens": 12, "prompt_tokens_details": { "cached_tokens": 0 } }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let mut cfg = Config {
+        project: "mm-test".to_string(),
+        upstream_url: format!("{}/v1", upstream.uri()),
+        embed_enabled: false,
+        upstream_max_ctx: Some(131_072),
+        ..Config::default()
+    };
+    cfg.refold.activate_pct = 0.45;
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    // ~2.6 MiB base64 PNG exceeds Axum's default 2 MiB limit unless DefaultBodyLimit is raised.
+    let big_b64 = format!("data:image/png;base64,{}", "A".repeat(2_700_000));
+    let msgs = vec![serde_json::json!({
+        "role": "user",
+        "content": [
+            { "type": "text", "text": "Inspect this render screenshot" },
+            { "type": "image_url", "image_url": { "url": big_b64 } }
+        ]
+    })];
+    let est_chars = sfoltire_gateway::service::estimate_messages_prompt_chars(&msgs);
+    assert!(
+        est_chars < 10_000,
+        "multimodal base64 must count ~4,800 image chars, got {est_chars}"
+    );
+
+    let base = spawn_router(gw).await;
+    let http = reqwest::Client::new();
+    let res = http
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "qwen4",
+            "stream": false,
+            "messages": msgs
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "2.6 MiB image request must not 413");
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "pagoda image ok");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn folds_oversized_tool_call_arguments_preserving_json_dict(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let mut messages = vec![serde_json::json!({ "role": "user", "content": "build scene" })];
+    for idx in 1..=5 {
+        let code = (0..120)
+            .map(|l| format!("const layer_{idx}_{l} = {l} * 2;"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let args = serde_json::to_string(&serde_json::json!({
+            "path": format!("/workspace/demo/layer_{idx}.js"),
+            "content": code,
+        }))
+        .unwrap();
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": format!("call_{idx}"),
+                "type": "function",
+                "function": { "name": "write", "arguments": args }
+            }]
+        }));
+        messages.push(serde_json::json!({
+            "role": "tool",
+            "tool_call_id": format!("call_{idx}"),
+            "content": format!("wrote layer_{idx}.js")
+        }));
+    }
+
+    let mut body = serde_json::json!({ "model": "qwen4", "messages": messages });
+    let outcome = gw
+        .prune_chat_request_session(&mut body, "tc-fold", Some("finish scene"), None)
+        .await
+        .unwrap();
+    assert!(
+        outcome.folded.len() >= 2,
+        "older write tool_calls must be folded (got {})",
+        outcome.folded.len()
+    );
+
+    // First write call's `arguments` must still be valid JSON object with path intact and content stubbed!
+    let arg_str = body["messages"][1]["tool_calls"][0]["function"]["arguments"]
+        .as_str()
+        .expect("arguments remains a JSON string");
+    let parsed: serde_json::Value = serde_json::from_str(arg_str).expect("valid JSON dict");
+    assert_eq!(parsed["path"], "/workspace/demo/layer_1.js");
+    let stub = parsed["content"].as_str().unwrap();
+    assert!(stub.starts_with("[folded:read "), "got: {stub}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn tool_continuation_and_contracts_dedup_user_and_guard_syntax(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let sess = gw.ensure_session("dedup-loop", "qwen4").await.unwrap();
+
+    // Turn 1: initial user request + fold A + assistant text before tool call.
+    let fold_a = sfoltire_gateway::service::PruneOutcome {
+        folded: vec![sfoltire_gateway::service::FoldedRecord {
+            mem_id: "mem:1111222233334444".to_string(),
+            kind: "read".to_string(),
+            path: "src/app.py".to_string(),
+            symbol: String::new(),
+            line_start: 1,
+            line_end: 50,
+            reason: "Folded".to_string(),
+            original_chars: 4000,
+            saved_chars: 3800,
+        }],
+        saved_chars: 3800,
+        kept_large_blocks: 0,
+    };
+    gw.record_user_turn_step(sess.id, "build widget", &fold_a, false)
+        .await
+        .unwrap();
+    gw.record_assistant_turn(
+        sess.id,
+        "checking file now",
+        None,
+        &sfoltire_gateway::service::UsageReport::default(),
+    )
+    .await
+    .unwrap();
+
+    // Next HTTP call inside the same tool loop (last msg role = tool), with fold B.
+    let fold_b = sfoltire_gateway::service::PruneOutcome {
+        folded: vec![sfoltire_gateway::service::FoldedRecord {
+            mem_id: "mem:5555666677778888".to_string(),
+            kind: "bash".to_string(),
+            path: String::new(),
+            symbol: String::new(),
+            line_start: 1,
+            line_end: 80,
+            reason: "FoldedByPressure".to_string(),
+            original_chars: 8000,
+            saved_chars: 7700,
+        }],
+        saved_chars: 7700,
+        kept_large_blocks: 0,
+    };
+    gw.record_user_turn_step(sess.id, "build widget", &fold_b, true)
+        .await
+        .unwrap();
+
+    let rows = store::messages_for_session(&pool, sess.id, 50)
+        .await
+        .unwrap();
+    let user_rows: Vec<_> = rows.iter().filter(|m| m.role == "user").collect();
+    assert_eq!(
+        user_rows.len(),
+        1,
+        "tool continuation must not duplicate user row"
+    );
+    let merged_folds = user_rows[0]
+        .folded_blocks
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .unwrap();
+    assert_eq!(merged_folds.len(), 2, "must merge both unique mem_ids");
+
+    // Verify deterministic syntax + identifier-drift guards fire on trailing tool loop step.
+    let ref_block = block(
+        "dedup-loop",
+        "read",
+        "schema.py",
+        "",
+        "schema = {'date_1': '2026-12-12', 'total_placed': 10}",
+        None,
+    );
+    store::upsert_memory_blocks(&pool, std::slice::from_ref(&ref_block))
+        .await
+        .unwrap();
+    store::append_session_folded_ids(&pool, sess.id, std::slice::from_ref(&ref_block.mem_id))
+        .await
+        .unwrap();
+    let refreshed_sess = gw.session(sess.id).await.unwrap().unwrap();
+
+    let mut body = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            { "role": "user", "content": "update worker" },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_w",
+                    "type": "function",
+                    "function": {
+                        "name": "write",
+                        "arguments": "{\"path\":\"worker.py\",\"content\":\"def run():\\n    return [date_01\\n\"}"
+                    }
+                }]
+            },
+            { "role": "tool", "tool_call_id": "call_w", "content": "wrote worker.py" }
+        ]
+    });
+    gw.prune_chat_request_session(
+        &mut body,
+        "dedup-loop",
+        Some("update worker"),
+        Some(&refreshed_sess),
+    )
+    .await
+    .unwrap();
+    let tail_tool = body["messages"][2]["content"].as_str().unwrap();
+    assert!(
+        tail_tool.contains("[syntax_guard (worker.py): unclosed '['"),
+        "expected syntax_guard in {tail_tool}"
+    );
+    assert!(
+        tail_tool.contains("'date_01' vs established 'date_1'"),
+        "expected identifier-drift guard in {tail_tool}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn streaming_length_rescue_recovers_blank_reasoning_sse(pool: PgPool) {
+    struct StreamRescueMock;
+    impl Respond for StreamRescueMock {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+            let is_plan_compress = msgs.len() == 1
+                && msgs[0]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Compress this partial reasoning");
+            let is_continuation = msgs
+                .last()
+                .and_then(|m| m["content"].as_str())
+                .is_some_and(|s| s.contains("Continue from the analysis above"));
+
+            if is_plan_compress {
+                return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "Plan: emit final answer 42." }, "finish_reason": "stop" }]
+                }));
+            }
+            if is_continuation {
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Final rescued answer: 42\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":8,\"total_tokens\":108}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                return ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse);
+            }
+            // Initial stream exhausts max_tokens inside reasoning_content with blank visible content.
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Analyzing step 1... \"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"almost done with 42\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":64,\"total_tokens\":144}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse)
+        }
+    }
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(StreamRescueMock)
+        .mount(&upstream)
+        .await;
+
+    let cfg = Config {
+        project: "rescue-stream".to_string(),
+        upstream_url: format!("{}/v1", upstream.uri()),
+        embed_enabled: false,
+        length_rescue: true,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let base = spawn_router(gw).await;
+    let http = reqwest::Client::new();
+
+    let resp = http
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "qwen4",
+            "stream": true,
+            "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "solve x" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("Analyzing step 1..."),
+        "reasoning stream should be preserved: {body}"
+    );
+    assert!(
+        body.contains("Final rescued answer: 42"),
+        "stream length_rescue should emit continuation answer: {body}"
+    );
+    assert!(
+        !body.contains("\"finish_reason\":\"length\""),
+        "held blank finish_reason=length must not reach the client: {body}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn upsert_project_activation_and_workspace_routing(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let outcome = gw
+        .upsert_project_kb(
+            sfoltire_gateway::service::UpsertProjectInput {
+                project: "demo2-kb".to_string(),
+                title: Some("Demo 2 Snowglobe".to_string()),
+                description: Some("Isolated shader scene".to_string()),
+                source_kind: Some("mixed".to_string()),
+                root_path: Some("/workspace/assets/demo2".to_string()),
+                index_root: false,
+                documents: vec![sfoltire_gateway::service::UpsertDocumentInput {
+                    title: "Shader Spec".to_string(),
+                    content: "Fresnel glass dome spec with bloom pass.".to_string(),
+                    path: Some("spec.md".to_string()),
+                }],
+                embed: false,
+                async_embed: Some(false),
+                activate: true,
+            },
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.activated);
+    assert_eq!(outcome.ingested_blocks, 1);
+    assert_eq!(gw.active_default_project().await, "demo2-kb");
+
+    let roots = store::project_roots(&pool).await.unwrap();
+    let msgs = vec![serde_json::json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "c1",
+            "type": "function",
+            "function": {
+                "name": "write",
+                "arguments": "{\"path\":\"/workspace/assets/demo2/index.html\",\"content\":\"ok\"}"
+            }
+        }]
+    })];
+    let matched = sfoltire_gateway::service::match_workspace_project(&msgs, &roots, "sfoltire");
+    assert_eq!(matched.as_deref(), Some("demo2-kb"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn session_isolation_and_global_cross_kb_search(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let sess = gw.ensure_session("kb-alpha", "qwen4").await.unwrap();
+
+    let corpus_alpha = block(
+        "kb-alpha",
+        "prose",
+        "alpha/notes.md",
+        "lantern_spec",
+        "voxel_pagoda_lantern shader notes in alpha KB",
+        Some(vector_for("voxel_pagoda_lantern alpha")),
+    );
+    let corpus_beta = block(
+        "kb-beta",
+        "read",
+        "beta/scene.rs",
+        "pagoda_render",
+        "voxel_pagoda_lantern mesh builder in beta KB",
+        Some(vector_for("voxel_pagoda_lantern beta")),
+    );
+    let mut session_fold = block(
+        "kb-alpha",
+        "think",
+        "",
+        "turn3",
+        "voxel_pagoda_lantern temporary reasoning scratchpad from turn 3",
+        Some(vector_for("voxel_pagoda_lantern think")),
+    );
+    session_fold.session_id = Some(sess.id);
+
+    let alpha_id = corpus_alpha.mem_id.clone();
+    let beta_id = corpus_beta.mem_id.clone();
+    let fold_id = session_fold.mem_id.clone();
+
+    store::upsert_memory_blocks(&pool, &[corpus_alpha, corpus_beta, session_fold])
+        .await
+        .unwrap();
+
+    let clean_hits = gw
+        .search(SearchRequest {
+            query: "voxel_pagoda_lantern".to_string(),
+            project: Some("kb-alpha".to_string()),
+            top_k: Some(10),
+            source_kinds: None,
+            path_prefix: None,
+            include_ppr: false,
+            exclude_session_folds: true,
+        })
+        .await
+        .unwrap();
+    let clean_ids: HashSet<String> = clean_hits.iter().map(|h| h.mem_id.clone()).collect();
+    assert!(clean_ids.contains(&alpha_id));
+    assert!(
+        !clean_ids.contains(&fold_id),
+        "session-stamped fold must be excluded when exclude_session_folds=true: {clean_ids:?}"
+    );
+
+    let all_alpha_hits = gw
+        .search(SearchRequest {
+            query: "voxel_pagoda_lantern".to_string(),
+            project: Some("kb-alpha".to_string()),
+            top_k: Some(10),
+            source_kinds: None,
+            path_prefix: None,
+            include_ppr: false,
+            exclude_session_folds: false,
+        })
+        .await
+        .unwrap();
+    let all_alpha_ids: HashSet<String> = all_alpha_hits.iter().map(|h| h.mem_id.clone()).collect();
+    assert!(
+        all_alpha_ids.contains(&fold_id),
+        "session-stamped fold should appear when exclude_session_folds=false"
+    );
+
+    let global_hits = gw
+        .search(SearchRequest {
+            query: "voxel_pagoda_lantern".to_string(),
+            project: Some("*".to_string()),
+            top_k: Some(10),
+            source_kinds: None,
+            path_prefix: None,
+            include_ppr: false,
+            exclude_session_folds: true,
+        })
+        .await
+        .unwrap();
+    let global_ids: HashSet<String> = global_hits.iter().map(|h| h.mem_id.clone()).collect();
+    assert!(
+        global_ids.contains(&alpha_id) && global_ids.contains(&beta_id),
+        "global project='*' search must merge results across KBs: {global_ids:?}"
+    );
+    assert!(!global_ids.contains(&fold_id));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn graph_endpoint_non_prose_and_delete_truth(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let b1 = block(
+        "bench-graph-kb",
+        "read",
+        "pkg/mod_a.py",
+        "read pkg/mod_a.py",
+        "def run(): return 'calls mod_b.py helper'\n",
+        None,
+    );
+    let b2 = block(
+        "bench-graph-kb",
+        "read",
+        "pkg/mod_b.py",
+        "read pkg/mod_b.py",
+        "def helper(): return 42\n",
+        None,
+    );
+    store::upsert_memory_blocks(&pool, &[b1, b2]).await.unwrap();
+
+    let base = spawn_router(gw).await;
+    let http = reqwest::Client::new();
+
+    let build_resp = http
+        .post(format!("{base}/v1/projects/bench-graph-kb/graph"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(build_resp.status(), 200);
+    let build_json: serde_json::Value = build_resp.json().await.unwrap();
+    let doc_edges = build_json["doc_edges"].as_i64().unwrap_or(0);
+    assert!(
+        doc_edges > 0,
+        "non-prose read/bash blocks should still build sequential/ref graph edges: {build_json}"
+    );
+
+    let overview_resp = http
+        .get(format!("{base}/v1/projects/bench-graph-kb/graph"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overview_resp.status(), 200);
+    let overview: serde_json::Value = overview_resp.json().await.unwrap();
+    assert!(overview["total_edges"].as_i64().unwrap_or(0) > 0);
+    assert!(!overview["top_nodes"].as_array().unwrap().is_empty());
+    assert!(!overview["sample_edges"].as_array().unwrap().is_empty());
+
+    let fact_resp = http
+        .post(format!("{base}/v1/truth"))
+        .json(&serde_json::json!({
+            "project": "bench-graph-kb",
+            "subject": "graph_smoke",
+            "predicate": "pin",
+            "value": "verified",
+            "truth_status": "VERIFIED_TRUE"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fact_resp.status(), 201);
+    let fact_json: serde_json::Value = fact_resp.json().await.unwrap();
+    let fact_id = fact_json["id"].as_i64().unwrap();
+
+    let del_resp = http
+        .delete(format!("{base}/v1/truth/{fact_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 200);
+    let del_json: serde_json::Value = del_resp.json().await.unwrap();
+    assert_eq!(del_json["deleted"].as_bool(), Some(true));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn upsert_project_kb_handles_multibyte_chunk_boundaries(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    // Fill ~1,599 bytes before inserting multi-byte UTF-8 characters (`¿`, `•`, `ó`, `漢字`)
+    // so `range.end - 1` lands inside a multi-byte character at the 1,600-byte chunk split.
+    let mut doc = "a".repeat(1598);
+    doc.push_str("¿•ó漢字\n");
+    doc.push_str(&"¿•ó漢字 ".repeat(120));
+
+    let outcome = gw
+        .upsert_project_kb(
+            sfoltire_gateway::service::UpsertProjectInput {
+                project: "utf8-chunk-kb".to_string(),
+                title: Some("UTF-8 Chunk Boundary".to_string()),
+                description: None,
+                source_kind: Some("docs".to_string()),
+                root_path: None,
+                index_root: false,
+                documents: vec![sfoltire_gateway::service::UpsertDocumentInput {
+                    title: "multibyte.md".to_string(),
+                    content: doc,
+                    path: Some("multibyte.md".to_string()),
+                }],
+                embed: false,
+                async_embed: Some(false),
+                activate: false,
+            },
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.ingested_blocks >= 2);
 }

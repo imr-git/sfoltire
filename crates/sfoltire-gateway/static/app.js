@@ -1,19 +1,269 @@
 "use strict";
 
-// Everything the server returns is untrusted text. This file builds DOM nodes
-// and assigns `textContent`; it never injects markup through an HTML string
-// sink.
+// All server payloads are treated as untrusted text. DOM trees are constructed
+// exclusively via createElement + textContent; markup string sinks are never used.
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const nf = new Intl.NumberFormat();
 
+const I18N = {
+  es: {
+    tagline: "gateway de contexto · RAG híbrido 4 patas · pizarra multi-agente",
+    project_label: "KB",
+    btn_settings: "Configuración",
+    btn_selfcheck: "Auto-Check",
+    btn_report: "Informe",
+    auto_label: "Auto",
+    tab_sessions: "Sesiones",
+    tab_search: "Búsqueda 4-Patas",
+    tab_truth: "Pizarra y Pins",
+    tab_kbs: "Knowledge Bases",
+    tab_compare: "Comparador",
+    tab_graph: "Grafo",
+    tab_system: "Sistema",
+    sessions_title: "Sesiones",
+    btn_clear_sessions: "Limpiar",
+    btn_clear_view: "Limpiar",
+    btn_refresh: "Actualizar",
+    messages_title: "Mensajes",
+    role_all: "Todos",
+    only_pruned: "Solo plegados",
+    recent_blocks_title: "Bloques recientes",
+    btn_reindex: "Re-indexar Proyecto",
+    search_query_label: "Consulta (código, símbolo o lenguaje natural)",
+    global_search_label: "Global multi-KB (*)",
+    exclude_folds_label: "Ocultar artefactos de sesión (think/tool)",
+    btn_search: "Buscar",
+    truth_title: "Pizarra Epistémica Multi-Agente y Pins Vivos",
+    btn_filter: "Filtrar",
+    report_fact_title: "Registrar Hecho / Inyectar Pin Vivo en Prompt",
+    btn_preset_pin: "+ Pin Vivo (cola prompt)",
+    pin_hint:
+      "Tip: Usá predicate \"pin\" o \"live_*\" con VERIFIED_TRUE para inyectar correcciones o datos vivos al final del prompt (0% invalidación de KV cache).",
+    btn_save_fact: "Guardar Hecho / Pin",
+    kbs_title: "Knowledge Bases (RAG Híbrido de 4 Patas)",
+    btn_reset_db: "Resetear DB",
+    kb_new_title: "+ Nueva / Importar KB",
+    kb_index_now: "Indexar carpeta root_path ahora",
+    kb_activate_now: "Activar Proxy/MCP por defecto",
+    btn_create_kb: "Crear / Importar KB",
+    compare_title: "Comparador Lado a Lado de KBs y Bloques Pruned",
+    btn_compare: "Comparar",
+    graph_title: "Inspector del Grafo de Conocimiento (4.ª Pata PPR)",
+    btn_build_doc_graph: "Construir Grafo Docs/Sesión",
+    btn_rebuild_ast: "Re-indexar AST + Grafo",
+    graph_hubs_title: "Nodos Más Conectados (Hubs)",
+    graph_edges_title: "Muestra de Aristas (origen → destino)",
+    system_title: "Actividad en Vivo, CPU Embedder y Servicios",
+    btn_reembed_all: "Actualizar / Embeddear Todo (1024d)",
+    embed_queues_title: "Colas de Embedding y Cobertura 1024d por KB",
+    jobs_title: "Streams LLM en Vuelo y Trabajos en Background",
+    idle: "En reposo",
+    working: "Trabajando",
+    select_session: "Seleccioná una sesión.",
+    no_sessions: "No hay sesiones en este proyecto.",
+    no_blocks: "No hay bloques en este proyecto.",
+    no_facts: "No hay hechos para este filtro.",
+    settings_modal_title: "Configuración (LAN / Windows / UI / ReFold)",
+    kpi_verified: "VERIFICADOS",
+    kpi_verified_sub: "Verdades activas ({{pins}} pins en cola)",
+    kpi_claimed: "HIPÓTESIS (CLAIMED)",
+    kpi_claimed_sub: "Pendientes de verificación determinista",
+    kpi_stale: "OBSOLETOS / REEMPLAZADOS",
+    kpi_stale_sub: "Invalidados al editar archivo o reemplazar",
+    kpi_falsified: "REFUTADOS (FALSIFIED)",
+    kpi_falsified_sub: "Tumbas de hechos refutados",
+    kpi_agents: "AGENTES / MODELOS",
+    kpi_agents_sub: "{{cross}} verificaciones cruzadas",
+    st_VERIFIED_TRUE: "VERIFICADO",
+    st_CLAIMED: "HIPÓTESIS",
+    st_STALE: "OBSOLETO",
+    st_SUPERSEDED: "REEMPLAZADO",
+    st_FALSIFIED: "REFUTADO",
+    ctx_open: "Ver / Abrir",
+    ctx_copy: "Copiar",
+    ctx_cut: "Cortar",
+    ctx_paste: "Pegar",
+    ctx_select_all: "Seleccionar todo",
+    ctx_clear_field: "Eliminar / Limpiar campo",
+    ctx_delete: "Eliminar",
+  },
+  en: {
+    tagline: "context gateway · 4-leg hybrid RAG · multi-agent blackboard",
+    project_label: "KB",
+    btn_settings: "Settings",
+    btn_selfcheck: "Self-Check",
+    btn_report: "Report",
+    auto_label: "Auto",
+    tab_sessions: "Sessions",
+    tab_search: "4-Leg Search",
+    tab_truth: "Blackboard & Pins",
+    tab_kbs: "Knowledge Bases",
+    tab_compare: "Comparator",
+    tab_graph: "Graph",
+    tab_system: "System & CPU",
+    sessions_title: "Sessions",
+    btn_clear_sessions: "Clear",
+    btn_clear_view: "Clear",
+    btn_refresh: "Refresh",
+    messages_title: "Messages",
+    role_all: "All",
+    only_pruned: "Only pruned",
+    recent_blocks_title: "Recent blocks",
+    btn_reindex: "Re-index Project",
+    search_query_label: "Query (code, symbol, or natural language)",
+    global_search_label: "Global cross-KB (*)",
+    exclude_folds_label: "Hide session scratchpads (think/tool)",
+    btn_search: "Search",
+    truth_title: "Multi-Agent Epistemic Blackboard & Live Pins",
+    btn_filter: "Filter",
+    report_fact_title: "Report Fact / Inject Live Prompt Pin",
+    btn_preset_pin: "+ Live Prompt Pin",
+    pin_hint:
+      "Tip: Use predicate \"pin\" or \"live_*\" with VERIFIED_TRUE to inject live corrections or watchdog data at the prompt tail (0% KV-cache invalidation).",
+    btn_save_fact: "Save Fact / Pin",
+    kbs_title: "Knowledge Bases (4-Leg Hybrid RAG)",
+    btn_reset_db: "Reset Entire DB",
+    kb_new_title: "+ New / Import KB",
+    kb_index_now: "Index folder root_path now",
+    kb_activate_now: "Activate Proxy/MCP default",
+    btn_create_kb: "Create / Import KB",
+    compare_title: "Side-by-Side KB & Session Pruned Comparator",
+    btn_compare: "Compare",
+    graph_title: "4th-Leg PPR Knowledge Graph Inspector",
+    btn_build_doc_graph: "Build Doc/Session Graph",
+    btn_rebuild_ast: "Re-index AST + Graph",
+    graph_hubs_title: "Top Connected Nodes (Hubs)",
+    graph_edges_title: "Sample Edges (src → dst)",
+    system_title: "Live System Activity, CPU Embedder & Services",
+    btn_reembed_all: "Upgrade / Embed All (1024d)",
+    embed_queues_title: "Embedding Queues & 1024d Coverage by KB",
+    jobs_title: "In-Flight LLM Streams & Background Jobs",
+    idle: "Idle",
+    working: "Working",
+    select_session: "Select a session.",
+    no_sessions: "No sessions for this project.",
+    no_blocks: "No blocks for this project.",
+    no_facts: "No facts for this filter.",
+    settings_modal_title: "Settings (LAN / Windows / UI / ReFold)",
+    kpi_verified: "VERIFIED_TRUE",
+    kpi_verified_sub: "Active live truths ({{pins}} tail pins)",
+    kpi_claimed: "CLAIMED",
+    kpi_claimed_sub: "Hypotheses pending verification",
+    kpi_stale: "STALE / SUPERSEDED",
+    kpi_stale_sub: "Auto-invalidated on file edit / update",
+    kpi_falsified: "FALSIFIED",
+    kpi_falsified_sub: "Refuted tombstones",
+    kpi_agents: "AGENTS / MODELS",
+    kpi_agents_sub: "{{cross}} cross-agent verifications",
+    st_VERIFIED_TRUE: "VERIFIED_TRUE",
+    st_CLAIMED: "CLAIMED",
+    st_STALE: "STALE",
+    st_SUPERSEDED: "SUPERSEDED",
+    st_FALSIFIED: "FALSIFIED",
+    ctx_open: "View / Open",
+    ctx_copy: "Copy",
+    ctx_cut: "Cut",
+    ctx_paste: "Paste",
+    ctx_select_all: "Select all",
+    ctx_clear_field: "Clear field",
+    ctx_delete: "Delete",
+  },
+  zh: {
+    tagline: "上下文网关 · 四路混合 RAG · 多智能体黑板",
+    project_label: "知识库",
+    btn_settings: "设置",
+    btn_selfcheck: "实时自检",
+    btn_report: "导出报告",
+    auto_label: "自动",
+    tab_sessions: "会话与 ReFold",
+    tab_search: "四路混合检索",
+    tab_truth: "真值黑板与注入",
+    tab_kbs: "知识库管理",
+    tab_compare: "并排对比",
+    tab_graph: "知识图谱",
+    tab_system: "系统监控",
+    sessions_title: "会话列表",
+    btn_clear_sessions: "清理",
+    btn_clear_view: "清空",
+    btn_refresh: "刷新",
+    messages_title: "消息记录",
+    role_all: "全部",
+    only_pruned: "仅显示折叠项",
+    recent_blocks_title: "最近内存块",
+    btn_reindex: "重新索引项目",
+    search_query_label: "检索词（代码、符号或自然语言）",
+    global_search_label: "全局跨库检索 (*)",
+    exclude_folds_label: "隐藏会话临时思考块 (think/tool)",
+    btn_search: "检索",
+    truth_title: "多智能体黑板与尾部实时注入 (Pins)",
+    btn_filter: "筛选",
+    report_fact_title: "登记事实 / 注入实时提示词钉子",
+    btn_preset_pin: "+ 实时尾部注入 (Pin)",
+    pin_hint:
+      "提示：使用谓词 \"pin\" 或 \"live_*\" 搭配 VERIFIED_TRUE，可在每次请求尾部注入实时修正数据（0% 前缀 KV 缓存失效）。",
+    btn_save_fact: "保存事实 / Pin",
+    kbs_title: "知识库管理 (四路混合 RAG)",
+    btn_reset_db: "清空数据库",
+    kb_new_title: "+ 新建 / 导入知识库",
+    kb_index_now: "立即索引文件夹路径",
+    kb_activate_now: "设为代理与 MCP 默认库",
+    btn_create_kb: "创建 / 导入知识库",
+    compare_title: "知识库与会话折叠块并排对比",
+    btn_compare: "开始对比",
+    graph_title: "第四路 PPR 知识图谱浏览器",
+    btn_build_doc_graph: "构建文档/会话图谱",
+    btn_rebuild_ast: "重建 AST 与图谱",
+    graph_hubs_title: "高连接度核心节点 (Hubs)",
+    graph_edges_title: "图谱边抽样 (源 → 目标)",
+    system_title: "实时活动、CPU 向量服务与子系统监控",
+    btn_reembed_all: "升级 / 补全全部向量 (1024d)",
+    embed_queues_title: "各知识库向量队列与 1024d 覆盖率",
+    jobs_title: "运行中的推理流与后台任务",
+    idle: "空闲",
+    working: "运行中",
+    select_session: "请选择一个会话。",
+    no_sessions: "当前知识库暂无会话。",
+    no_blocks: "当前知识库暂无内存块。",
+    no_facts: "暂无符合筛选条件的事实。",
+    settings_modal_title: "系统设置 (局域网 / Windows / 界面 / ReFold)",
+    kpi_verified: "已验证真值",
+    kpi_verified_sub: "当前有效事实 (含 {{pins}} 个尾部注入)",
+    kpi_claimed: "待验证假设 (CLAIMED)",
+    kpi_claimed_sub: "等待脚本或测试验证",
+    kpi_stale: "过期 / 已替代",
+    kpi_stale_sub: "文件修改或更新时自动失效",
+    kpi_falsified: "已证伪 (FALSIFIED)",
+    kpi_falsified_sub: "已被推翻的记录",
+    kpi_agents: "智能体 / 模型数",
+    kpi_agents_sub: "{{cross}} 次跨智能体协同验证",
+    st_VERIFIED_TRUE: "已验证",
+    st_CLAIMED: "待验证",
+    st_STALE: "已过期",
+    st_SUPERSEDED: "已替代",
+    st_FALSIFIED: "已证伪",
+    ctx_open: "查看详情",
+    ctx_copy: "复制",
+    ctx_cut: "剪切",
+    ctx_paste: "粘贴",
+    ctx_select_all: "全选",
+    ctx_clear_field: "清空输入框",
+    ctx_delete: "删除",
+  },
+};
+
 const state = {
   project: localStorage.getItem("sfoltire.project") || "",
   token: localStorage.getItem("sfoltire.token") || "",
   theme: localStorage.getItem("sfoltire.theme") || "dark",
+  lang: localStorage.getItem("sfoltire.lang") || "es",
+  dateFormat: localStorage.getItem("sfoltire.dateFormat") || "24h",
+  langSyncedOnce: Boolean(localStorage.getItem("sfoltire.lang")),
   auto: localStorage.getItem("sfoltire.auto") !== "0",
   health: null,
+  activity: null,
+  blackboard: null,
   projects: [],
   sessions: [],
   messages: [],
@@ -31,17 +281,39 @@ const state = {
   sigs: {},
   projectsAt: 0,
   projectSig: "",
+  cmpSessionsA: [],
+  cmpSessionsB: [],
   failures: 0,
 };
 
-// Polling is self-scheduled: the next tick starts only after the previous one
-// finishes, and the delay backs off while the gateway is unreachable. Nothing
-// runs while the tab is hidden.
+function t(key) {
+  const dict = I18N[state.lang] || I18N.es;
+  return dict[key] || I18N.en[key] || key;
+}
+
+function applyI18n() {
+  document.documentElement.lang = state.lang || "es";
+  const langSelect = $("#lang-select");
+  if (langSelect && langSelect.value !== state.lang) {
+    langSelect.value = state.lang;
+  }
+  $$("[data-i18n]").forEach((el) => {
+    const key = el.getAttribute("data-i18n");
+    if (key) el.textContent = t(key);
+  });
+  state.sigs = {};
+  if (state.health) {
+    renderPills();
+    renderActivityPill();
+  }
+}
+
 const REFRESH_MS = {
   base: 15000,
+  busy: 2500,
   max: 120000,
   searchStale: 90000,
-  projects: 60000,
+  projects: 30000,
 };
 
 let refreshTimer = null;
@@ -76,14 +348,15 @@ function progressEnd() {
 function touchLive() {
   state.lastUpdate = Date.now();
   const node = $("#live-status");
+  if (!node) return;
   node.classList.remove("updating");
-  node.lastChild.textContent = "updated " + new Date(state.lastUpdate).toLocaleTimeString();
-  node.title = "Last successful refresh: " + new Date(state.lastUpdate).toLocaleString();
+  node.lastChild.textContent = new Date(state.lastUpdate).toLocaleTimeString();
+  node.title = "Last refresh: " + fmtTime(new Date(state.lastUpdate).toISOString());
 }
 
 function markUpdating() {
   const node = $("#live-status");
-  if (!state.background) node.classList.add("updating");
+  if (node && !state.background) node.classList.add("updating");
 }
 
 async function background(fn) {
@@ -122,15 +395,252 @@ function cell(text, cls) {
   return h("td", { class: cls || "" }, text === null || text === undefined ? "—" : String(text));
 }
 
+function parseSortValue(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s === "—") return { kind: "empty", num: -Infinity, str: "" };
+  const dateMatch = s.match(/^(\d{2})\/(\d{2})\/(\d{4}) (\d{2}):(\d{2}):(\d{2})$/);
+  if (dateMatch) {
+    const dt = new Date(`${dateMatch[3]}-${dateMatch[2]}-${dateMatch[1]}T${dateMatch[4]}:${dateMatch[5]}:${dateMatch[6]}`).getTime();
+    if (!Number.isNaN(dt)) return { kind: "num", num: dt, str: s };
+  }
+  const isoMatch = s.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})$/);
+  if (isoMatch) {
+    const dt = new Date(`${isoMatch[1]}T${isoMatch[2]}`).getTime();
+    if (!Number.isNaN(dt)) return { kind: "num", num: dt, str: s };
+  }
+  const tokMatch = s.match(/^~?(\d+(?:[.,]\d+)?)\s*([KM])(?:\s|\(|$)/i);
+  if (tokMatch) {
+    let v = Number(tokMatch[1].replace(",", "."));
+    if (tokMatch[2].toUpperCase() === "K") v *= 1000;
+    if (tokMatch[2].toUpperCase() === "M") v *= 1000000;
+    if (Number.isFinite(v)) return { kind: "num", num: v, str: s };
+  }
+  const cleanNum = s.replace(/\s*(ms|%|d|tok\/s|tok)$/i, "").replace(/\./g, "").replace(",", ".");
+  if (/^-?\d+(?:\.\d+)?$/.test(cleanNum)) {
+    const v = Number(cleanNum);
+    if (Number.isFinite(v)) return { kind: "num", num: v, str: s };
+  }
+  return { kind: "str", num: 0, str: s.toLowerCase() };
+}
+
 function table(headers, rows, emptyText) {
-  const thead = h("thead", {}, h("tr", {}, ...headers.map((label) => h("th", {}, label))));
   const tbody = h("tbody");
   if (!rows.length) {
-    tbody.append(h("tr", {}, h("td", { class: "empty", colspan: String(headers.length) }, emptyText || "No rows.")));
+    tbody.append(
+      h("tr", {}, h("td", { class: "empty", colspan: String(headers.length) }, emptyText || "No rows."))
+    );
   } else {
     for (const row of rows) tbody.append(row);
   }
+
+  let sortCol = -1;
+  let sortDir = 1;
+  const ths = headers.map((label, colIdx) => {
+    const isAction = !label;
+    const th = h("th", { class: isAction ? "" : "sortable", title: isAction ? "" : "Click to sort" }, label);
+    if (!isAction && rows.length > 1) {
+      th.addEventListener("click", () => {
+        if (sortCol === colIdx) sortDir = -sortDir;
+        else {
+          sortCol = colIdx;
+          sortDir = 1;
+        }
+        ths.forEach((other, i) => {
+          other.classList.remove("sort-asc", "sort-desc");
+          if (i === colIdx) other.classList.add(sortDir === 1 ? "sort-asc" : "sort-desc");
+        });
+        const sorted = Array.from(tbody.querySelectorAll("tr")).sort((ra, rb) => {
+          const ca = parseSortValue(ra.children[colIdx]?.textContent);
+          const cb = parseSortValue(rb.children[colIdx]?.textContent);
+          if (ca.kind === "empty" && cb.kind !== "empty") return 1;
+          if (cb.kind === "empty" && ca.kind !== "empty") return -1;
+          if (ca.kind === "num" && cb.kind === "num") {
+            return (ca.num - cb.num) * sortDir;
+          }
+          return ca.str.localeCompare(cb.str) * sortDir;
+        });
+        tbody.replaceChildren(...sorted);
+      });
+    }
+    return th;
+  });
+
+  const thead = h("thead", {}, h("tr", {}, ...ths));
   return h("table", {}, thead, tbody);
+}
+
+function statusLabel(canonical) {
+  return t("st_" + canonical) || canonical;
+}
+
+function wireMiddleClickPan() {
+  let active = null;
+  document.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 1) return;
+    const box = ev.target.closest(".table-wrap, .scrollbox, pre.content");
+    if (!box) return;
+    ev.preventDefault();
+    active = {
+      box,
+      x: ev.clientX,
+      y: ev.clientY,
+      sl: box.scrollLeft,
+      st: box.scrollTop,
+    };
+    box.classList.add("is-panning");
+  });
+  window.addEventListener("mousemove", (ev) => {
+    if (!active) return;
+    active.box.scrollLeft = active.sl - (ev.clientX - active.x);
+    active.box.scrollTop = active.st - (ev.clientY - active.y);
+  });
+  window.addEventListener("mouseup", () => {
+    if (!active) return;
+    active.box.classList.remove("is-panning");
+    active = null;
+  });
+}
+
+function closeContextMenu() {
+  const menu = $("#ctx-menu");
+  if (!menu) return;
+  menu.hidden = true;
+  menu.replaceChildren();
+}
+
+function showContextMenu(x, y, items) {
+  const menu = $("#ctx-menu");
+  if (!menu || !items.length) return;
+  const nodes = items.map((item) => {
+    if (item === "sep") return h("div", { class: "ctx-menu-sep" });
+    return h(
+      "button",
+      {
+        type: "button",
+        class: "ctx-menu-btn" + (item.danger ? " danger" : ""),
+        onclick: () => {
+          closeContextMenu();
+          Promise.resolve(item.action()).catch(report);
+        },
+      },
+      item.label
+    );
+  });
+  menu.replaceChildren(...nodes);
+  menu.hidden = false;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const left = Math.min(x, Math.max(8, vw - 210));
+  const top = Math.min(y, Math.max(8, vh - nodes.length * 32 - 16));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+function wireContextMenu() {
+  document.addEventListener("click", (ev) => {
+    if (!ev.target.closest("#ctx-menu")) closeContextMenu();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeContextMenu();
+  });
+  document.addEventListener("contextmenu", (ev) => {
+    const field = ev.target.closest("input, textarea");
+    if (field && !field.readOnly && !field.disabled && field.type !== "checkbox" && field.type !== "radio") {
+      ev.preventDefault();
+      const start = field.selectionStart ?? 0;
+      const end = field.selectionEnd ?? 0;
+      const hasSel = end > start;
+      const selected = hasSel ? field.value.slice(start, end) : field.value;
+      showContextMenu(ev.clientX, ev.clientY, [
+        { label: t("ctx_copy"), action: () => copyText(selected || "", "Copied.") },
+        {
+          label: t("ctx_cut"),
+          action: async () => {
+            if (!selected) return;
+            await copyText(selected, "Cut.");
+            if (hasSel) {
+              field.setRangeText("", start, end, "end");
+            } else {
+              field.value = "";
+            }
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+          },
+        },
+        {
+          label: t("ctx_paste"),
+          action: async () => {
+            if (!navigator.clipboard?.readText) {
+              toast("Clipboard read requires browser permission or Ctrl+V.", true);
+              return;
+            }
+            const clip = await navigator.clipboard.readText();
+            if (typeof field.setRangeText === "function") {
+              field.setRangeText(clip, start, end, "end");
+            } else {
+              field.value += clip;
+            }
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+          },
+        },
+        {
+          label: t("ctx_select_all"),
+          action: () => {
+            field.focus();
+            field.select();
+          },
+        },
+        "sep",
+        {
+          label: t("ctx_clear_field"),
+          danger: true,
+          action: () => {
+            field.value = "";
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+            field.dispatchEvent(new Event("change", { bubbles: true }));
+            field.focus();
+          },
+        },
+      ]);
+      return;
+    }
+
+    const row = ev.target.closest("tr[data-ctx-kind]");
+    if (!row) return;
+    ev.preventDefault();
+    const kind = row.dataset.ctxKind;
+    const id = row.dataset.ctxId;
+    const label = row.dataset.ctxLabel || id;
+    if (kind === "session") {
+      showContextMenu(ev.clientX, ev.clientY, [
+        { label: t("ctx_open"), action: () => { state.selectedSession = id; return loadMessages(id); } },
+        { label: t("ctx_copy") + " session_id", action: () => copyText(id, "Copied session_id.") },
+        "sep",
+        { label: t("ctx_delete"), danger: true, action: () => deleteSession(id) },
+      ]);
+    } else if (kind === "block") {
+      showContextMenu(ev.clientX, ev.clientY, [
+        { label: t("ctx_open"), action: () => openMemory(id) },
+        { label: t("ctx_copy") + " mem_id", action: () => copyText(id, "Copied mem_id.") },
+        "sep",
+        { label: t("ctx_delete"), danger: true, action: () => deleteBlock(id, false) },
+      ]);
+    } else if (kind === "fact") {
+      showContextMenu(ev.clientX, ev.clientY, [
+        { label: t("ctx_copy") + " subject", action: () => copyText(label, "Copied subject.") },
+        "sep",
+        { label: t("ctx_delete") + ` #${id}`, danger: true, action: () => deleteTruthFact(Number(id)) },
+      ]);
+    } else if (kind === "kb") {
+      showContextMenu(ev.clientX, ev.clientY, [
+        { label: t("ctx_open"), action: () => { selectProject(id); activateTab("sessions"); } },
+        { label: "Proxy/MCP ★", action: () => activateProxyProject(id) },
+        { label: t("tab_graph"), action: () => openGraphFor(id) },
+        { label: t("ctx_copy") + " slug", action: () => copyText(id, "Copied slug.") },
+        "sep",
+        { label: t("ctx_delete") + ` "${id}"`, danger: true, action: () => deleteKb(id) },
+      ]);
+    }
+  });
 }
 
 function badge(text, cls, title) {
@@ -156,6 +666,18 @@ function num(value) {
   return nf.format(Number(value));
 }
 
+function compactTok(tokens) {
+  const n = Number(tokens || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1000000) return (n / 1000000).toFixed(2) + "M";
+  if (n >= 10000) return (n / 1000).toFixed(1) + "K";
+  return nf.format(Math.round(n));
+}
+
+function savedTokensFromChars(chars) {
+  return Math.round(Number(chars || 0) / 3.5);
+}
+
 function mb(bytes) {
   if (bytes === null || bytes === undefined || Number(bytes) < 0) return "—";
   return (Number(bytes) / 1048576).toFixed(1) + " MB";
@@ -171,15 +693,42 @@ function pct(value) {
   return Number(value).toFixed(1) + "%";
 }
 
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
 function fmtTime(iso) {
   if (!iso) return "—";
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? String(iso) : date.toLocaleString();
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const Y = d.getFullYear();
+  const M = pad2(d.getMonth() + 1);
+  const D = pad2(d.getDate());
+  const H = pad2(d.getHours());
+  const m = pad2(d.getMinutes());
+  const s = pad2(d.getSeconds());
+  if (state.dateFormat === "iso") {
+    return `${Y}-${M}-${D} ${H}:${m}:${s}`;
+  }
+  if (state.dateFormat === "us") {
+    return d.toLocaleString("en-US");
+  }
+  return `${D}/${M}/${Y} ${H}:${m}:${s}`;
 }
 
 function short(text, limit) {
   const value = text === null || text === undefined ? "" : String(text);
   return value.length > limit ? value.slice(0, limit) + "…" : value;
+}
+
+function shortEndpoint(urlStr, fallback) {
+  if (!urlStr) return fallback || "";
+  try {
+    const u = new URL(urlStr);
+    return u.host;
+  } catch {
+    return String(urlStr);
+  }
 }
 
 // ── HTTP ───────────────────────────────────────────────────────────────────
@@ -232,16 +781,58 @@ async function api(path, opts) {
   }
 }
 
-// ── status bar ─────────────────────────────────────────────────────────────
+// ── status bar & live activity pulse ───────────────────────────────────────
 
 function pill(label, detail, ok, title) {
   return h(
     "span",
-    { class: "pill " + (ok ? "ok" : "bad"), title: title || "" },
+    { class: "sb-cell " + (ok ? "ok" : "bad"), title: title || "" },
     h("span", { class: "dot" }),
     h("b", {}, label),
-    h("span", { class: "detail" }, detail)
+    h("span", {}, detail)
   );
+}
+
+function isGatewayBusy() {
+  const act = state.health?.activity_summary;
+  if (!act) return false;
+  return Boolean(
+    act.busy ||
+      Number(act.active_requests || 0) > 0 ||
+      Number(act.active_jobs || 0) > 0 ||
+      Number(act.inflight_embed_batches || 0) > 0 ||
+      Number(state.health?.embedding_pending_blocks || 0) > 0
+  );
+}
+
+function renderActivityPill() {
+  const btn = $("#activity-pill");
+  const txt = $("#activity-pill-text");
+  if (!btn || !txt || !state.health) return;
+  const act = state.health.activity_summary || {};
+  const emb = state.health.embedding || {};
+  const pending = Number(state.health.embedding_pending_blocks || 0);
+  const parts = [];
+  if (Number(act.active_requests || 0) > 0) parts.push(`LLM (${act.active_requests})`);
+  if (Number(act.active_jobs || 0) > 0) parts.push(`Jobs (${act.active_jobs})`);
+  if (Number(act.inflight_embed_batches || 0) > 0) parts.push("Embed CPU");
+  if (pending > 0) parts.push(`${num(pending)} pend`);
+
+  const writes60 = Number(act.db_writes_60s || 0);
+  const busy = isGatewayBusy();
+  btn.classList.toggle("busy", busy);
+  btn.classList.toggle("idle", !busy);
+  if (busy) {
+    const rss = emb.rss_mb ? ` · ${(Number(emb.rss_mb) / 1024).toFixed(2)} GB` : "";
+    txt.textContent = `${t("working")}: ${parts.join(" · ")}${rss}`;
+  } else {
+    const rss = emb.rss_mb ? ` · ${(Number(emb.rss_mb) / 1024).toFixed(2)} GB` : "";
+    const recent = writes60 > 0 ? ` · +${num(writes60)}/60s` : "";
+    txt.textContent = `${t("idle")}${rss}${recent}`;
+  }
+  btn.title = writes60 > 0
+    ? `Recent 60s writes: ${num(writes60)}${act.last_write_project ? " in " + act.last_write_project : ""}`
+    : "Live gateway & CPU embedder status (click to open System & CPU)";
 }
 
 function renderPills() {
@@ -251,32 +842,49 @@ function renderPills() {
   host.replaceChildren();
 
   const model = health.upstream_model || health.upstream?.model || "";
+  const maxCtx = health.upstream?.max_ctx;
+  const ctxLabel = maxCtx ? ` · ${Math.round(maxCtx / 1024)}K` : "";
+  const upHost = shortEndpoint(health.upstream?.url, ":8080");
   host.append(
     pill(
-      "TabbyAPI :8080",
-      model || "unreachable",
+      `LLM ${upHost}`,
+      model ? `${short(model, 22)}${ctxLabel}` : "offline",
       Boolean(model),
       model
-        ? `Upstream model "${model}" at ${health.upstream?.url || ":8080"}; completions are proxied through it`
-        : "Upstream model is unreachable; the gateway cannot forward completions"
+        ? `Upstream "${model}" at ${health.upstream?.url || ""}${maxCtx ? ` (max_ctx=${num(maxCtx)})` : ""}`
+        : `Upstream at ${health.upstream?.url || ""} is unreachable`
     )
   );
+
+  const emb = health.embedding || {};
+  const embHost = shortEndpoint(emb.url, ":8082");
+  const thrLabel = emb.threads ? `/${emb.threads}t` : "";
   host.append(
     pill(
-      "Harrier :8082",
-      `${health.embedding?.dim || "?"}d · ${num(health.embedding_pending_blocks)} pending`,
-      Boolean(health.embedding?.ok),
-      `CPU embedding service at ${health.embedding?.url || ":8082"} (${health.embedding?.dim || "?"} dims); ${num(health.embedding_pending_blocks)} blocks pending embedding`
+      `Embed ${embHost}`,
+      `${emb.dim || "?"}d${thrLabel} · ${num(health.embedding_pending_blocks)} pend`,
+      Boolean(emb.ok),
+      [
+        `Embedder at ${emb.url || ""} (${emb.device || "cpu"} / ${emb.runtime || "http"})`,
+        `Model: ${emb.model || "?"} (requested ${emb.dim || "?"}d -> PG halfvec(${emb.storage_dim || 1024}))`,
+        emb.rss_mb ? `RAM RSS: ${Number(emb.rss_mb).toFixed(1)} MB · Threads: ${emb.threads || "?"}` : "",
+        emb.cache_entries != null ? `Cache: ${num(emb.cache_entries)} entries, ${num(emb.cache_hits)} hits` : "",
+        `Global pending blocks across all KBs: ${num(health.embedding_pending_blocks)}`,
+      ]
+        .filter(Boolean)
+        .join("\n")
     )
   );
+
   host.append(
     pill(
-      "PostgreSQL",
-      `:5433 · ${mb(health.db_size_bytes)}`,
+      "PG",
+      `:${health.db?.url_port || 5433} · ${mb(health.db_size_bytes)}`,
       Boolean(health.db?.ok),
-      `PostgreSQL + pgvector: memory blocks, messages, code edges and the truth ledger (${mb(health.db_size_bytes)})`
+      `PostgreSQL 17 + pgvector halfvec(1024) (${health.db?.url_masked || ""})\nConnections: ${num(health.db?.connections)} · Writes (60s): ${num(health.db?.writes_60s)}`
     )
   );
+
   const roots = health.active_flags?.watch_roots || [];
   host.append(
     pill(
@@ -284,66 +892,34 @@ function renderPills() {
       `${roots.length} root${roots.length === 1 ? "" : "s"}`,
       roots.length > 0,
       roots.length
-        ? `Watching ${roots.length} project root(s) and incrementally re-indexing changed files, code_edges and embeddings:\n${roots
-            .map((r) => `${r.project} → ${r.root}`)
-            .join("\n")}`
-        : "No watch roots registered: incremental file watching is off (start with --watch DIR)"
+        ? roots.map((r) => `${r.project} → ${r.root}`).join("\n")
+        : "No watch roots registered (--watch DIR)"
     )
   );
-}
-
-function flag(label, on, detail) {
-  return h("span", { class: "flag " + (on ? "on" : "off"), title: detail || "" }, label);
 }
 
 function renderFlags() {
   const health = state.health;
-  const host = $("#flag-badges");
-  if (!health) return;
+  const host = $("#sb-flags-btn");
+  if (!health || !host) return;
   const flags = health.active_flags || {};
   if (unchanged("flags", flags)) return;
-  host.replaceChildren(
-    flag(
-      "Loop Break",
-      Boolean(flags.loop_break),
-      "Detect semantic reasoning loops via cosine similarity, distill progress and re-prefill with thinking off (SFOLTIRE_LOOP_BREAK)"
-    ),
-    flag(
-      `ReFold stride=${flags.refold_stride ?? "?"}`,
-      Number(flags.refold_stride) > 1,
-      "Batch foldable blocks into stride-sized milestones while keeping the newest 3 blocks per kind verbatim inline (SFOLTIRE_REFOLD_STRIDE)"
-    ),
-    flag(
-      `Pending cap ${num(flags.pending_max_chars)}`,
-      Number(flags.pending_max_chars) > 0,
-      "Adaptive pressure valve: fold pending blocks immediately when waiting blocks exceed this character cap (SFOLTIRE_REFOLD_PENDING_MAX_CHARS)"
-    ),
-    flag(
-      "Coordinated epoch",
-      Boolean(flags.coordinated_epoch),
-      "Whenever any kind triggers a fold, flush PendingMilestone blocks across other kinds in the same turn to consolidate KV-cache re-prefills (SFOLTIRE_REFOLD_COORDINATED_EPOCH)"
-    ),
-    flag(
-      "Query guard",
-      Boolean(flags.query_guard),
-      "Keep old blocks inline when they lexically overlap the latest user query so active context is not folded (SFOLTIRE_REFOLD_QUERY_GUARD)"
-    ),
-    flag(
-      "Query graph",
-      Boolean(flags.query_guard_graph),
-      "Extend the query guard one hop across code_edges so imported/called files stay inline too (SFOLTIRE_REFOLD_QUERY_GUARD_GRAPH)"
-    ),
-    flag(
-      "Length rescue",
-      Boolean(flags.length_rescue),
-      "Recover blank finish_reason=length replies by distilling partial reasoning and re-prefilling a concise final answer (SFOLTIRE_LENGTH_RESCUE)"
-    ),
-    flag(
-      "Clean alias",
-      Boolean(flags.clean_alias),
-      "Strip Hanzi leakage and hide reasoning when requests target a -clean model alias (SFOLTIRE_CLEAN_ALIAS)"
-    )
-  );
+  const wm = `${Math.round(Number(flags.refold_activate_pct ?? 0.45) * 100)}→${Math.round(Number(flags.refold_low_pct ?? 0.25) * 100)}%`;
+  const onOff = (v) => (v ? "ON" : "OFF");
+  host.textContent =
+    `ReFold ${wm} · Crush ${num(flags.admission_crush_chars ?? 4000)}c · ` +
+    `Rescue ${onOff(flags.length_rescue)} · Contract ${onOff(flags.contract_guard !== false)} · Loop ${onOff(flags.loop_break)}`;
+  host.title = [
+    `Watermark: ${wm} (stride=${flags.refold_stride ?? "?"}, pending_max=${num(flags.pending_max_chars)}c, coordinated_epoch=${Boolean(flags.coordinated_epoch)})`,
+    `Admission crush: ${num(flags.admission_crush_chars ?? 4000)}c`,
+    `Tail Truth & Live Pins: ${Boolean(flags.tail_truth)}`,
+    `Query + Graph guard: ${Boolean(flags.query_guard)} (graph=${Boolean(flags.query_guard_graph)})`,
+    `Length rescue (stream & non-stream): ${Boolean(flags.length_rescue)}`,
+    `Contract & Semantic guard: ${flags.contract_guard !== false}`,
+    `Loop Break: ${Boolean(flags.loop_break)}`,
+    `Max Body: ${flags.max_body_mb || 512} MiB`,
+    "(Click to configure in Settings)",
+  ].join("\n");
 }
 
 function projectNames() {
@@ -361,14 +937,25 @@ function currentProject() {
 
 function renderProjectSelect() {
   const select = $("#project-select");
+  const list = state.projects.slice();
   const names = projectNames();
-  if (!names.length && currentProject()) names.push(currentProject());
-  const signature = names.join("\u0000");
+  if (!names.length && currentProject()) {
+    list.push({ project: currentProject(), title: currentProject() });
+  }
+  const signature = list.map((p) => `${p.project}\u0001${p.title || ""}\u0001${p.blocks || 0}`).join("\u0000");
   if (state.projectSig !== signature) {
     select.replaceChildren(
-      ...names.map((name) => h("option", { value: name }, name || "(default)"))
+      ...list.map((p) => {
+        const label =
+          p.title && p.title !== p.project
+            ? `${p.project} — ${short(p.title, 38)} (${num(p.blocks)})`
+            : `${p.project || "(default)"} (${num(p.blocks || 0)})`;
+        return h("option", { value: p.project, title: p.description || "" }, label);
+      })
     );
     state.projectSig = signature;
+    syncCompareProjectOptions();
+    syncGraphProjectOptions();
   }
   select.value = currentProject();
 }
@@ -376,32 +963,58 @@ function renderProjectSelect() {
 async function loadProjects() {
   const data = await api("/v1/projects");
   state.projects = data.projects || [];
+  renderKnowledgeBases();
+  syncCompareProjectOptions();
+  syncGraphProjectOptions();
 }
 
 async function refreshStatus() {
   state.health = await api("/health");
-  // Project discovery is a heavier aggregate than health; refresh it at most
-  // once a minute (or immediately while the list is still empty).
-  if (
-    !state.projects.length ||
-    Date.now() - state.projectsAt > REFRESH_MS.projects
-  ) {
+  if (!state.langSyncedOnce && state.health?.ui_lang && I18N[state.health.ui_lang]) {
+    state.lang = state.health.ui_lang;
+    state.langSyncedOnce = true;
+    applyI18n();
+  }
+  if (state.health?.date_format && !localStorage.getItem("sfoltire.dateFormat")) {
+    state.dateFormat = state.health.date_format;
+  }
+  if (!state.projects.length || Date.now() - state.projectsAt > REFRESH_MS.projects) {
     await loadProjects();
     state.projectsAt = Date.now();
   }
   if (!state.project) state.project = currentProject();
   renderProjectSelect();
   renderPills();
+  renderActivityPill();
   renderFlags();
 }
 
-// ── sessions + blocks ─────────────────────────────────────────────────────
+// ── sessions + deduplicated Saved (%) + blocks ─────────────────────────────
+
+function renderSavedCell(session) {
+  const savedChars = Number(session.saved_chars || 0);
+  if (savedChars <= 0) return cell("0", "num muted");
+  const tokEst = savedTokensFromChars(savedChars);
+  const pctVal = Number(session.saved_pct || session.block_saved_pct || 0);
+  const cumTok = savedTokensFromChars(session.cumulative_saved_chars || savedChars);
+  const tip = [
+    `Unique blocks folded: ${num(session.folded_count)}`,
+    `Unique corpus saved: ${num(savedChars)} / ${num(session.original_chars || savedChars)} chars (~${num(tokEst)} tok, ${pct(session.block_saved_pct || pctVal)} block compression)`,
+    `Multi-turn prefill avoided: ~${num(cumTok)} tok (${pct(pctVal)} effective prompt reduction)`,
+  ].join("\n");
+  return h(
+    "td",
+    { class: "num", title: tip },
+    h("span", {}, `~${compactTok(tokEst)}`),
+    h("span", { class: "saved-pct" }, `(${pct(pctVal)})`)
+  );
+}
 
 function renderSessions() {
   const host = $("#sessions-table");
   if (!state.sessions.length) {
     if (unchanged("sessions", state.sessions)) return;
-    host.replaceChildren(h("div", { class: "empty" }, "No sessions for this project."));
+    host.replaceChildren(h("div", { class: "empty" }, t("no_sessions")));
     return;
   }
   if (unchanged("sessions", state.sessions)) return;
@@ -409,15 +1022,17 @@ function renderSessions() {
     const row = h(
       "tr",
       {
-        class:
-          "clickable" + (state.selectedSession === session.id ? " selected" : ""),
+        class: "clickable" + (state.selectedSession === session.id ? " selected" : ""),
+        "data-ctx-kind": "session",
+        "data-ctx-id": session.id,
+        title: `Session ${session.id} · Prompt Σ ${num(session.total_prompt_tokens)} tok · Cached ${num(session.total_cached_tokens)} tok (Right-click for actions)`,
       },
       cell(fmtTime(session.last_activity)),
-      cell(session.model, "mono"),
+      cell(short(session.model, 24), "mono"),
       cell(num(session.message_count), "num"),
       cell(pct(session.cache_hit_pct), "num"),
       cell(num(session.folded_count), "num"),
-      cell(num(session.saved_chars), "num"),
+      renderSavedCell(session),
       cell(session.avg_tok_s == null ? "—" : Number(session.avg_tok_s).toFixed(1), "num"),
       cell(session.avg_ttft_ms == null ? "—" : Number(session.avg_ttft_ms).toFixed(0) + " ms", "num"),
       h(
@@ -448,9 +1063,9 @@ function renderSessions() {
   });
   host.replaceChildren(
     table(
-      ["updated", "model", "msgs", "cache", "folded", "saved", "tok/s", "ttft", ""],
+      ["updated", "model", "msgs", "cache", "folded", "saved (%)", "tok/s", "ttft", ""],
       rows,
-      "No sessions."
+      t("no_sessions")
     )
   );
 }
@@ -495,7 +1110,7 @@ async function clearSessions() {
 }
 
 async function refreshSessions() {
-  const params = new URLSearchParams({ limit: "30" });
+  const params = new URLSearchParams({ limit: "40" });
   if (currentProject()) params.set("project", currentProject());
   const data = await api("/v1/sessions?" + params.toString());
   state.sessions = data.sessions || [];
@@ -508,7 +1123,7 @@ function messageCard(message) {
     { class: "msg-head" },
     badge(message.role, message.role, `Message role: ${message.role}`),
     message.pruned
-      ? badge("pruned", "pruned", "Content was folded out of the live request; the full text stays in memory")
+      ? badge("pruned", "pruned", "Content was folded out of the live request; full text stays in PostgreSQL")
       : null,
     h("span", { class: "muted" }, fmtTime(message.created_at)),
     message.prompt_tokens == null ? null : h("span", { class: "muted" }, `${num(message.prompt_tokens)} prompt`),
@@ -527,20 +1142,24 @@ function messageCard(message) {
 
   const folded = Array.isArray(message.folded_blocks) ? message.folded_blocks : [];
   if (folded.length) {
-    const stubs = h("div", { class: "stub" }, h("span", {}, "folded:"));
+    const stubs = h("div", { class: "stub" }, h("span", {}, `folded (${folded.length}):`));
     for (const entry of folded) {
       if (!entry || !entry.mem_id) continue;
+      const entryPct =
+        entry.original_chars > 0
+          ? ` (-${((100 * Number(entry.saved_chars || 0)) / Number(entry.original_chars)).toFixed(0)}%)`
+          : "";
       stubs.append(
         h(
           "button",
           {
-            title: `Open ${entry.mem_id} (${entry.kind || "block"} ${entry.path || ""}) in the memory inspector`.trim(),
+            title: `${entry.mem_id} · ${entry.kind || "block"} ${entry.path || ""} · ${entry.reason || ""}${entryPct}`,
             onclick: () => openMemory(entry.mem_id).catch(report),
           },
           entry.mem_id
         )
       );
-      stubs.append(h("span", {}, `${entry.kind || ""} ${entry.path || ""}`.trim()));
+      stubs.append(h("span", {}, `${entry.kind || ""} ${entry.path || ""}${entryPct}`.trim()));
     }
     card.append(stubs);
   }
@@ -584,7 +1203,7 @@ function renderMessages(preserveScroll) {
   const scroll = preserveScroll ? host.scrollTop : 0;
   if (!state.selectedSession) {
     if (countNode) countNode.textContent = "";
-    host.replaceChildren(h("div", { class: "muted" }, "Select a session."));
+    host.replaceChildren(h("div", { class: "muted" }, t("select_session")));
     return;
   }
   const deduped = dedupMessages(state.messages || []);
@@ -613,9 +1232,7 @@ function renderMessages(preserveScroll) {
 async function loadMessages(sessionId, quiet) {
   const host = $("#messages");
   if (!quiet) host.replaceChildren(h("div", { class: "muted" }, "Loading…"));
-  const data = await api(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/messages?limit=500`
-  );
+  const data = await api(`/v1/sessions/${encodeURIComponent(sessionId)}/messages?limit=500`);
   const messages = data.messages || [];
   if (quiet && unchanged("messages:" + sessionId, messages)) return;
   state.messages = messages;
@@ -633,13 +1250,16 @@ function downloadFile(filename, content, mimeType) {
 }
 
 function safeSlug(text) {
-  return String(text || "default")
-    .replace(/[^a-zA-Z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "") || "default";
+  return (
+    String(text || "default")
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "default"
+  );
 }
 
 function sessionToMarkdown(session, messages) {
   const ordered = messages.slice().reverse();
+  const tokSaved = savedTokensFromChars(session?.saved_chars || 0);
   const lines = [
     `# sfoltire Session Export`,
     "",
@@ -653,8 +1273,8 @@ function sessionToMarkdown(session, messages) {
       `- **Messages**: ${num(session.message_count)}`,
       `- **Prompt tokens**: ${num(session.total_prompt_tokens)}`,
       `- **Cached tokens**: ${num(session.total_cached_tokens)} (${pct(session.cache_hit_pct)})`,
-      `- **Folded blocks**: ${num(session.folded_count)}`,
-      `- **Saved chars**: ${num(session.saved_chars)}`,
+      `- **Unique folded blocks**: ${num(session.folded_count)}`,
+      `- **Saved (deduplicated)**: ~${num(tokSaved)} tok / ${num(session.saved_chars)} chars (${pct(session.saved_pct)})`,
       `- **Avg tok/s**: ${session.avg_tok_s == null ? "—" : Number(session.avg_tok_s).toFixed(1)}`,
       `- **Avg TTFT**: ${session.avg_ttft_ms == null ? "—" : Number(session.avg_ttft_ms).toFixed(0) + " ms"}`
     );
@@ -703,15 +1323,13 @@ async function exportSession(format) {
   const projectSlug = safeSlug(session.project || currentProject());
   const shortId = String(sessionId).slice(0, 8);
   if (format === "json") {
-    const payload = {
-      exported_at: new Date().toISOString(),
-      project: session.project || currentProject(),
-      session,
-      messages,
-    };
     downloadFile(
       `sfoltire-session-${projectSlug}-${shortId}.json`,
-      JSON.stringify(payload, null, 2),
+      JSON.stringify(
+        { exported_at: new Date().toISOString(), project: session.project || currentProject(), session, messages },
+        null,
+        2
+      ),
       "application/json;charset=utf-8"
     );
     toast("Exported session JSON.");
@@ -728,7 +1346,6 @@ async function exportSession(format) {
 async function generateReport() {
   const button = $("#generate-report");
   button.disabled = true;
-  button.textContent = "Generating…";
   try {
     const project = currentProject();
     const sessionParams = new URLSearchParams({ limit: "50" });
@@ -746,12 +1363,15 @@ async function generateReport() {
     const projects = projectsData.projects || [];
     const sessions = sessionsData.sessions || [];
     const facts = truthData.facts || [];
-    const flags = health.active_flags || {};
     const totalPrompt = sessions.reduce((acc, s) => acc + Number(s.total_prompt_tokens || 0), 0);
     const totalCached = sessions.reduce((acc, s) => acc + Number(s.total_cached_tokens || 0), 0);
     const totalFolded = sessions.reduce((acc, s) => acc + Number(s.folded_count || 0), 0);
     const totalSavedChars = sessions.reduce((acc, s) => acc + Number(s.saved_chars || 0), 0);
+    const totalCumChars = sessions.reduce((acc, s) => acc + Number(s.cumulative_saved_chars || 0), 0);
     const overallKv = totalPrompt > 0 ? (100 * totalCached) / totalPrompt : 0;
+    const cumSavedTok = savedTokensFromChars(totalCumChars);
+    const overallSavedPct =
+      totalPrompt + cumSavedTok > 0 ? (100 * cumSavedTok) / (totalPrompt + cumSavedTok) : 0;
 
     const lines = [
       `# sfoltire Gateway Report`,
@@ -759,82 +1379,56 @@ async function generateReport() {
       `- **Generated**: ${new Date().toISOString()}`,
       `- **Selected project**: \`${project || "(default)"}\``,
       `- **Gateway version**: ${health.version || "unknown"}`,
-      `- **Upstream model**: \`${health.upstream_model || health.upstream?.model || "unreachable"}\``,
-      `- **Embedder**: ${health.embedding?.ok ? "ok" : "unavailable"} (${health.embedding?.dim || "?"}d)`,
+      `- **Upstream model**: \`${health.upstream_model || health.upstream?.model || "offline"}\` (${health.upstream?.url || ""})`,
+      `- **Embedder**: ${health.embedding?.ok ? "ok" : "unavailable"} (${health.embedding?.dim || "?"}d -> halfvec(1024), RSS ${health.embedding?.rss_mb ? Number(health.embedding.rss_mb).toFixed(1) + " MB" : "n/a"})`,
       "",
-      "## Live DB & Memory Stats",
+      "## Knowledge Bases Overview",
       "",
-      `- **PostgreSQL**: ${health.db?.ok ? "ok" : "down"} (size: ${mb(health.db_size_bytes)})`,
-      `- **Active project blocks**: ${num(health.memory?.blocks)}`,
-      `- **Active project embeddings**: ${num(health.memory?.embeddings)} (${num(health.embedding_pending_blocks)} pending)`,
-      `- **Active project code edges**: ${num(health.memory?.edges)}`,
-      "",
-      "| Project | Blocks | Embeddings | Code Edges | Truth Facts |",
-      "| --- | ---: | ---: | ---: | ---: |",
+      "| Project | Kind | Blocks | Embeddings | Graph Edges | Truth Facts | Sessions |",
+      "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
       ...projects.map(
         (p) =>
-          `| \`${p.project}\` | ${num(p.blocks)} | ${num(p.embeddings)} | ${num(p.edges)} | ${num(p.truth_facts)} |`
+          `| \`${p.project}\` | ${p.source_kind} | ${num(p.blocks)} | ${num(p.embeddings)} | ${num(p.edges)} | ${num(p.truth_facts)} | ${num(p.sessions || 0)} |`
       ),
       "",
-      "## Active Flags",
-      "",
-      `- **Loop Break**: ${Boolean(flags.loop_break)}`,
-      `- **ReFold stride**: ${flags.refold_stride ?? "?"}`,
-      `- **Pending max chars**: ${num(flags.pending_max_chars)}`,
-      `- **Coordinated epoch**: ${Boolean(flags.coordinated_epoch)}`,
-      `- **Query guard**: ${Boolean(flags.query_guard)} (graph: ${Boolean(flags.query_guard_graph)})`,
-      `- **Length rescue**: ${Boolean(flags.length_rescue)}`,
-      `- **Clean alias**: ${Boolean(flags.clean_alias)}`,
-      `- **Watch roots**: ${(flags.watch_roots || []).map((r) => `${r.project} -> ${r.root}`).join(", ") || "none"}`,
-      "",
-      "## Recent Sessions & Token/Cache Savings",
+      "## Recent Sessions & Deduplicated Savings",
       "",
       `- **Sessions counted**: ${sessions.length}`,
       `- **Total prompt tokens**: ${num(totalPrompt)}`,
       `- **Total cached tokens**: ${num(totalCached)} (${overallKv.toFixed(1)}%)`,
-      `- **Total folded blocks**: ${num(totalFolded)}`,
-      `- **Total saved chars**: ${num(totalSavedChars)}`,
+      `- **Unique folded blocks**: ${num(totalFolded)}`,
+      `- **Unique saved corpus**: ~${num(savedTokensFromChars(totalSavedChars))} tok (${num(totalSavedChars)} chars)`,
+      `- **Multi-turn prefill tokens avoided**: ~${num(cumSavedTok)} tok (${overallSavedPct.toFixed(1)}%)`,
       "",
     ];
 
     if (sessions.length) {
       lines.push(
-        "| Updated | Model | Msgs | Prompt Tok | Cached Tok | KV % | Folded | Saved Chars | Avg tok/s |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| Updated | Model | Msgs | Prompt Tok | KV % | Unique Folded | Saved Tok (%) | Avg tok/s |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"
       );
       for (const s of sessions) {
         lines.push(
-          `| ${fmtTime(s.last_activity)} | \`${s.model}\` | ${num(s.message_count)} | ` +
-            `${num(s.total_prompt_tokens)} | ${num(s.total_cached_tokens)} | ${pct(s.cache_hit_pct)} | ` +
-            `${num(s.folded_count)} | ${num(s.saved_chars)} | ` +
+          `| ${fmtTime(s.last_activity)} | \`${s.model}\` | ${num(s.message_count)} | ${num(s.total_prompt_tokens)} | ` +
+            `${pct(s.cache_hit_pct)} | ${num(s.folded_count)} | ~${num(savedTokensFromChars(s.saved_chars))} (${pct(s.saved_pct)}) | ` +
             `${s.avg_tok_s == null ? "—" : Number(s.avg_tok_s).toFixed(1)} |`
         );
       }
       lines.push("");
     }
 
-    lines.push("## Truth Ledger Entries", "");
+    lines.push("## Truth Ledger & Blackboard Entries", "");
     if (!facts.length) {
       lines.push("_No truth facts recorded for this project._", "");
     } else {
-      const byStatus = {};
-      for (const f of facts) {
-        byStatus[f.truth_status] = (byStatus[f.truth_status] || 0) + 1;
-      }
       lines.push(
-        "Status counts: " +
-          Object.entries(byStatus)
-            .map(([k, v]) => `${k}=${v}`)
-            .join(", "),
-        "",
-        "| ID | Status | Subject | Predicate | Value | Evidence | Created |",
+        "| ID | Status | Subject | Predicate | Author | Value | Created |",
         "| ---: | --- | --- | --- | --- | --- | --- |"
       );
       for (const f of facts) {
         const val = short(valueText(f.value_json).replace(/\|/g, "\\|").replace(/\n/g, " "), 90);
-        const ev = short((f.evidence_ref || f.evidence_type || "—").replace(/\|/g, "\\|"), 50);
         lines.push(
-          `| ${f.id} | ${f.truth_status} | \`${f.subject}\` | \`${f.predicate}\` | ${val} | ${ev} | ${fmtTime(f.created_at)} |`
+          `| ${f.id} | ${f.truth_status} | \`${f.subject}\` | \`${f.predicate}\` | ${f.author_agent || "—"} | ${val} | ${fmtTime(f.created_at)} |`
         );
       }
       lines.push("");
@@ -851,7 +1445,6 @@ async function generateReport() {
     report(error);
   } finally {
     button.disabled = false;
-    button.textContent = "Generate Report";
   }
 }
 
@@ -876,8 +1469,7 @@ async function copyText(text, okMessage) {
 
 async function deleteBlock(memId, closeModalAfter) {
   const ok = window.confirm(
-    `Delete memory block ${memId}?\n\n` +
-      "Watched 'read' file blocks will re-index on the next file edit or Re-index Project; folded chat blocks are permanently deleted."
+    `Delete memory block ${memId}?\n\nWatched 'read' file blocks re-index on next file edit; folded chat blocks are permanently deleted.`
   );
   if (!ok) return;
   await api(`/v1/blocks/${encodeURIComponent(memId)}`, { method: "DELETE" });
@@ -890,26 +1482,31 @@ function renderBlocks() {
   const host = $("#blocks-table");
   if (unchanged("blocks", state.blocks)) return;
   if (!state.blocks.length) {
-    host.replaceChildren(h("div", { class: "empty" }, "No blocks for this project."));
+    host.replaceChildren(h("div", { class: "empty" }, t("no_blocks")));
     return;
   }
   const rows = state.blocks.map((block) => {
-    const where = block.symbol ? `${block.path} :: ${block.symbol}` : block.path;
+    const where = block.symbol ? `${block.path} :: ${block.symbol}` : block.path || block.mem_id;
     const summaryPreview = short((block.folded_summary || "").replace(/\s+/g, " ").trim(), 280);
+    const embLabel = block.has_embedding ? `${block.embedding_dim || 1024}d` : "no";
     const tip = [
       `${block.mem_id} (${block.source_kind})`,
-      `lines ${block.line_start}-${block.line_end} · ${num(block.char_len)} chars`,
+      `lines ${block.line_start}-${block.line_end} · ${num(block.char_len)} chars · emb: ${embLabel}`,
       summaryPreview || "(no summary)",
     ].join("\n");
     const row = h(
       "tr",
-      { class: "clickable", title: tip },
+      {
+        class: "clickable",
+        "data-ctx-kind": "block",
+        "data-ctx-id": block.mem_id,
+        title: tip,
+      },
       cell(block.source_kind, "mono"),
-      cell(short(where, 80), "mono"),
+      cell(short(where, 72), "mono"),
       cell(`${block.line_start}-${block.line_end}`, "num"),
       cell(num(block.char_len), "num"),
-      cell(block.has_embedding ? "yes" : "no", "num"),
-      cell(Number(block.priority).toFixed(2), "num"),
+      cell(embLabel, "num mono"),
       cell(fmtTime(block.created_at)),
       h(
         "td",
@@ -918,7 +1515,7 @@ function renderBlocks() {
           "button",
           {
             class: "icon danger",
-            title: "Delete block (watched 'read' file blocks re-index on next edit/re-index; folded chat blocks are permanently deleted)",
+            title: "Delete block",
             "aria-label": "Delete block",
             onclick: (event) => {
               event.stopPropagation();
@@ -935,7 +1532,7 @@ function renderBlocks() {
     return row;
   });
   host.replaceChildren(
-    table(["kind", "path / symbol", "lines", "chars", "emb", "prio", "created", ""], rows, "No blocks.")
+    table(["kind", "path / symbol", "lines", "chars", "emb", "created", ""], rows, t("no_blocks"))
   );
 }
 
@@ -966,30 +1563,17 @@ async function openMemory(memId) {
     { class: "modal-actions" },
     h(
       "button",
-      {
-        type: "button",
-        title: "Copy the full stored raw_content of this block to the clipboard",
-        onclick: () => copyText(raw, "Copied raw_content to clipboard."),
-      },
+      { type: "button", onclick: () => copyText(raw, "Copied raw_content.") },
       "Copy raw_content"
     ),
     h(
       "button",
-      {
-        type: "button",
-        title: "Copy the content-addressed mem_id to the clipboard",
-        onclick: () => copyText(memId, "Copied mem_id to clipboard."),
-      },
+      { type: "button", onclick: () => copyText(memId, "Copied mem_id.") },
       "Copy mem_id"
     ),
     h(
       "button",
-      {
-        type: "button",
-        class: "danger",
-        title: "Delete this block via DELETE /v1/blocks/{mem_id}. Note: watched 'read' file blocks re-index on next edit/re-index, while folded chat blocks are permanently deleted.",
-        onclick: () => deleteBlock(memId, true).catch(report),
-      },
+      { type: "button", class: "danger", onclick: () => deleteBlock(memId, true).catch(report) },
       "Delete block"
     )
   );
@@ -1005,7 +1589,6 @@ async function openMemory(memId) {
       ["chars", num(raw.length)],
       ["priority", Number(block.priority).toFixed(3)],
       ["created", fmtTime(block.created_at)],
-      ["sha256", Array.isArray(block.content_sha256) ? "(binary)" : block.content_sha256],
     ]),
     actions,
     h("h3", {}, "folded_summary"),
@@ -1018,20 +1601,22 @@ async function openMemory(memId) {
 
 function watchRootFor(project) {
   const roots = state.health?.active_flags?.watch_roots || [];
-  const match = roots.find((root) => root.project === project) || roots[0];
-  return match ? match.root : null;
+  const match = roots.find((root) => root.project === project);
+  if (match) return match.root;
+  const kb = state.projects.find((p) => p.project === project);
+  if (kb && kb.root_path) return kb.root_path;
+  return roots[0] ? roots[0].root : null;
 }
 
 async function reindexProject() {
   const project = currentProject();
   const root = watchRootFor(project);
   if (!root) {
-    toast(`No watch root registered for project ${project}. Start the gateway with --watch DIR:${project}.`, true);
+    toast(`No root_path registered for project "${project}".`, true);
     return;
   }
   const button = $("#reindex-project");
   button.disabled = true;
-  button.textContent = "Indexing…";
   try {
     const reportData = await api("/v1/index", {
       method: "POST",
@@ -1049,19 +1634,15 @@ async function reindexProject() {
           ["blocks", num(reportData.blocks)],
           ["edges", num(reportData.edges)],
           ["embedded", num(reportData.embedded)],
-          ["skipped", num(reportData.skipped)],
-          ["bytes", num(reportData.bytes)],
           ["elapsed", ms(reportData.elapsed_ms)],
         ])
       )
     );
-    await refreshBlocks();
-    await refreshStatus();
+    await Promise.all([refreshBlocks(), refreshStatus()]);
   } catch (error) {
     report(error);
   } finally {
     button.disabled = false;
-    button.textContent = "Re-index Project";
   }
 }
 
@@ -1079,21 +1660,42 @@ function signalRows(hit, maxima) {
         { class: "signal" },
         h("span", {}, key),
         h("div", { class: "bar" }, h("i", { style: `width:${(ratio * 100).toFixed(1)}%` })),
-        h(
-          "span",
-          { class: "val" },
-          value === null || value === undefined ? "—" : Number(value).toFixed(4)
-        )
+        h("span", { class: "val" }, value === null || value === undefined ? "—" : Number(value).toFixed(4))
       )
     );
   }
   return host;
 }
 
-function renderHits(hits, quiet) {
+function renderHits(hits, truthFacts, quiet) {
   const host = $("#search-results");
-  if (quiet && unchanged("hits", hits)) return;
+  if (quiet && unchanged("hits", { hits, truthFacts })) return;
   host.replaceChildren();
+  const facts = Array.isArray(truthFacts) ? truthFacts : [];
+  if (facts.length) {
+    host.append(
+      h(
+        "article",
+        { class: "hit truth-banner" },
+        h(
+          "div",
+          { class: "hit-head" },
+          badge("VERIFIED_TRUE", "assistant"),
+          h("strong", {}, `Active Blackboard Facts (${facts.length})`)
+        ),
+        ...facts.map((fact) =>
+          h(
+            "div",
+            { class: "truth-fact-row" },
+            h("span", { class: "mono" }, fact.subject),
+            h("span", { class: "muted mono" }, fact.predicate),
+            h("span", { class: "mono" }, "= " + short(valueText(fact.value_json), 180)),
+            fact.author_agent ? badge(fact.author_agent, "", "Author agent") : null
+          )
+        )
+      )
+    );
+  }
   if (!hits.length) {
     host.append(h("div", { class: "panel empty" }, "No hits."));
     return;
@@ -1108,35 +1710,33 @@ function renderHits(hits, quiet) {
   }
 
   for (const hit of hits) {
-    const where = hit.symbol ? `${hit.path} :: ${hit.symbol}` : hit.path;
-    const card = h(
-      "article",
-      { class: "hit" },
+    const where = hit.symbol ? `${hit.path} :: ${hit.symbol}` : hit.path || hit.mem_id;
+    const isStale = Boolean(hit.truth_status && hit.truth_status !== "VERIFIED_TRUE");
+    host.append(
       h(
-        "div",
-        { class: "hit-head" },
-        h("span", { class: "score" }, `RRF ${Number(hit.score).toFixed(4)}`),
-        badge(hit.source_kind, hit.source_kind, `Memory source kind: ${hit.source_kind}`),
-        h("span", { class: "where" }, where),
-        h("span", { class: "muted" }, `lines ${hit.line_start}-${hit.line_end}`)
-      ),
-      h("pre", { class: "content excerpt" }, hit.excerpt || ""),
-      signalRows(hit, maxima),
-      h(
-        "div",
-        { class: "row" },
+        "article",
+        { class: "hit" + (isStale ? " stale" : "") },
         h(
-          "button",
-          {
-            title: `Open the full stored block ${hit.mem_id}`,
-            onclick: () => openMemory(hit.mem_id).catch(report),
-          },
-          "Show full block"
+          "div",
+          { class: "hit-head" },
+          h("span", { class: "score" }, `RRF ${Number(hit.score).toFixed(4)}`),
+          badge(hit.source_kind, hit.source_kind),
+          hit.truth_status
+            ? h("span", { class: "status-chip " + hit.truth_status, title: hit.truth_note || "" }, hit.truth_status)
+            : null,
+          h("span", { class: "where" }, where),
+          h("span", { class: "muted" }, `lines ${hit.line_start}-${hit.line_end}`)
         ),
-        h("span", { class: "mono muted" }, hit.mem_id)
+        h("pre", { class: "content excerpt" }, hit.excerpt || ""),
+        signalRows(hit, maxima),
+        h(
+          "div",
+          { class: "row" },
+          h("button", { onclick: () => openMemory(hit.mem_id).catch(report) }, "Show full block"),
+          h("span", { class: "mono muted" }, hit.mem_id)
+        )
       )
     );
-    host.append(card);
   }
 }
 
@@ -1147,7 +1747,7 @@ async function executeSearch(payload, quiet) {
   state.lastSearch = payload;
   state.lastSearchAt = Date.now();
   state.searchActive = true;
-  renderHits(data.hits || [], quiet);
+  renderHits(data.hits || [], data.truth_facts || [], quiet);
   return data;
 }
 
@@ -1159,25 +1759,38 @@ async function runSearch(event) {
     .value.split(",")
     .map((value) => value.trim())
     .filter(Boolean);
+  const globalSearch = Boolean($("#search-global")?.checked);
   const payload = {
     query,
-    project: $("#search-project").value.trim() || currentProject(),
+    project: globalSearch ? "*" : $("#search-project").value.trim() || currentProject(),
     top_k: Number($("#search-top-k").value) || 10,
     include_ppr: $("#search-ppr").checked,
+    exclude_session_folds: $("#search-exclude-folds").checked,
   };
   if (kinds.length) payload.source_kinds = kinds;
   const prefix = $("#search-prefix").value.trim();
   if (prefix) payload.path_prefix = prefix;
 
-  const host = $("#search-results");
   try {
     await executeSearch(payload, false);
   } catch (error) {
-    host.replaceChildren(h("div", { class: "panel empty" }, error.message));
+    $("#search-results").replaceChildren(h("div", { class: "panel empty" }, error.message));
   }
 }
 
-// ── truth ledger ───────────────────────────────────────────────────────────
+function clearSearchView() {
+  if ($("#search-query")) $("#search-query").value = "";
+  if ($("#search-kinds")) $("#search-kinds").value = "";
+  if ($("#search-prefix")) $("#search-prefix").value = "";
+  if ($("#search-global")) $("#search-global").checked = false;
+  if ($("#search-project")) $("#search-project").disabled = false;
+  state.searchActive = false;
+  state.lastSearch = null;
+  state.lastSearchAt = 0;
+  $("#search-results").replaceChildren(h("div", { class: "muted" }, "Run a query to see the four-way fusion."));
+}
+
+// ── blackboard & live prompt pins ──────────────────────────────────────────
 
 function valueText(value) {
   if (value === null || value === undefined) return "—";
@@ -1189,52 +1802,137 @@ function valueText(value) {
   }
 }
 
+function kpi(label, val, sub) {
+  return h(
+    "div",
+    { class: "kpi-card" },
+    h("div", { class: "kpi-label" }, label),
+    h("div", { class: "kpi-val" }, String(val)),
+    sub ? h("div", { class: "kpi-sub" }, String(sub)) : null
+  );
+}
+
+function renderBlackboardSummary() {
+  const host = $("#blackboard-summary");
+  if (!host || !state.blackboard) return;
+  const b = state.blackboard;
+  const pinsCount = (state.facts || []).filter(
+    (f) =>
+      f.truth_status === "VERIFIED_TRUE" &&
+      !f.invalidated_at &&
+      (f.predicate === "pin" || String(f.predicate || "").startsWith("live_"))
+  ).length;
+  host.replaceChildren(
+    kpi(t("kpi_verified"), num(b.verified_true), t("kpi_verified_sub").replace("{{pins}}", num(pinsCount))),
+    kpi(t("kpi_claimed"), num(b.claimed), t("kpi_claimed_sub")),
+    kpi(t("kpi_stale"), `${num(b.stale)} / ${num(b.superseded)}`, t("kpi_stale_sub")),
+    kpi(t("kpi_falsified"), num(b.falsified), t("kpi_falsified_sub")),
+    kpi(
+      t("kpi_agents"),
+      `${num(b.distinct_agents)} / ${num(b.distinct_models)}`,
+      t("kpi_agents_sub").replace("{{cross}}", num(b.cross_agent_resolutions))
+    )
+  );
+}
+
+async function deleteTruthFact(id) {
+  await api(`/v1/truth/${encodeURIComponent(id)}`, { method: "DELETE" });
+  delete state.sigs.truth;
+  toast(`Deleted fact #${id}.`);
+  await refreshTruth();
+}
+
 function renderTruth() {
   const host = $("#truth-table");
+  renderBlackboardSummary();
   if (unchanged("truth", state.facts)) return;
   if (!state.facts.length) {
-    host.replaceChildren(h("div", { class: "empty" }, "No facts for this filter."));
+    host.replaceChildren(h("div", { class: "empty" }, t("no_facts")));
     return;
   }
   const rows = state.facts.map((fact) => {
-    const paths = Array.isArray(fact.depends_on_paths) ? fact.depends_on_paths.join(", ") : "—";
+    const isPin =
+      fact.truth_status === "VERIFIED_TRUE" &&
+      (fact.predicate === "pin" || String(fact.predicate || "").startsWith("live_"));
+    const predCell = h(
+      "td",
+      { class: "mono" },
+      fact.predicate,
+      isPin ? h("span", { class: "saved-pct", title: "Injected at prompt tail (0% KV invalidation)" }, " 📌") : null
+    );
     return h(
       "tr",
-      {},
-      h("td", {}, h("span", { class: "status-chip " + fact.truth_status }, fact.truth_status)),
-      cell(short(fact.subject, 70), "mono"),
-      cell(fact.predicate, "mono"),
-      cell(short(valueText(fact.value_json), 120), "mono"),
-      cell(short(paths, 90), "mono"),
-      cell(short(fact.evidence_ref || fact.evidence_type || "—", 80), "mono"),
-      cell(fmtTime(fact.created_at))
+      {
+        title: fact.evidence_ref ? `Evidence: ${fact.evidence_ref}` : "",
+        "data-ctx-kind": "fact",
+        "data-ctx-id": String(fact.id),
+        "data-ctx-label": fact.subject,
+      },
+      h(
+        "td",
+        {},
+        h(
+          "span",
+          { class: "status-chip " + fact.truth_status, title: fact.truth_status },
+          statusLabel(fact.truth_status)
+        )
+      ),
+      cell(short(fact.subject, 54), "mono"),
+      predCell,
+      cell(short(valueText(fact.value_json), 110), "mono"),
+      cell(fact.author_agent || "—", "mono"),
+      cell(short(fact.evidence_ref || fact.evidence_type || "—", 60), "mono"),
+      cell(fmtTime(fact.created_at)),
+      h(
+        "td",
+        {},
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm danger",
+            title: t("ctx_delete"),
+            onclick: () => deleteTruthFact(fact.id).catch(report),
+          },
+          "×"
+        )
+      )
     );
   });
   host.replaceChildren(
-    table(["status", "subject", "predicate", "value", "depends_on_paths", "evidence", "created"], rows, "No facts.")
+    table(["status", "subject", "predicate", "value", "agent", "evidence", "created", ""], rows, t("no_facts"))
   );
 }
 
 async function refreshTruth() {
+  const project = currentProject();
   const params = new URLSearchParams({ limit: $("#truth-limit").value || "100" });
-  if (currentProject()) params.set("project", currentProject());
+  if (project) params.set("project", project);
   const subject = $("#truth-subject").value.trim();
   if (subject) params.set("subject", subject);
   const status = $("#truth-status").value;
   if (status) params.set("status", status);
-  const data = await api("/v1/truth?" + params.toString());
+  const bbParams = new URLSearchParams();
+  if (project) bbParams.set("project", project);
+
+  const [data, bb] = await Promise.all([
+    api("/v1/truth?" + params.toString()),
+    api("/v1/blackboard?" + bbParams.toString()).catch(() => null),
+  ]);
   state.facts = data.facts || [];
+  state.blackboard = bb;
   renderTruth();
 }
 
 async function submitFact(event) {
   event.preventDefault();
+  const rawVal = $("#report-value").value.trim();
   let value;
   try {
-    value = JSON.parse($("#report-value").value);
+    value = JSON.parse(rawVal);
   } catch {
-    toast("value must be valid JSON", true);
-    return;
+    // Allow plain text convenience so users injecting quick pins don't have to wrap quotes.
+    value = rawVal;
   }
   const paths = $("#report-paths")
     .value.split(",")
@@ -1246,8 +1944,9 @@ async function submitFact(event) {
     predicate: $("#report-predicate").value.trim(),
     value,
     truth_status: $("#report-status").value,
+    author_agent: $("#report-agent").value.trim() || "web-ui",
     depends_on_paths: paths,
-    evidence_type: $("#report-evidence-type").value.trim() || "manual",
+    evidence_type: "manual",
     evidence_ref: $("#report-evidence-ref").value.trim(),
   };
   try {
@@ -1257,6 +1956,947 @@ async function submitFact(event) {
   } catch (error) {
     report(error);
   }
+}
+
+// ── knowledge bases + side-by-side comparator ──────────────────────────────
+
+function selectProject(project) {
+  state.project = project;
+  state.selectedSession = "";
+  state.messages = [];
+  state.sigs = {};
+  localStorage.setItem("sfoltire.project", state.project);
+  renderProjectSelect();
+  $("#search-project").value = state.project;
+  renderMessages();
+  renderKnowledgeBases();
+  Promise.allSettled([refreshSessions(), refreshBlocks(), refreshTruth()]);
+}
+
+async function triggerReembed(project) {
+  const res = await api(`/v1/projects/${encodeURIComponent(project)}/reembed`, {
+    method: "POST",
+    body: JSON.stringify({ upgrade_legacy: true }),
+  });
+  toast(`Queued 1024d embedding job #${res.job_id} for "${project}".`);
+  await refreshStatus();
+  if ($("#tab-system").classList.contains("active")) {
+    await refreshSystem();
+  }
+}
+
+async function triggerDocGraph(project) {
+  const res = await api(`/v1/projects/${encodeURIComponent(project)}/graph`, { method: "POST" });
+  toast(`Built ${num(res.doc_edges)} document/chat graph edges for "${project}".`);
+  await refreshKnowledgeBases();
+  if ($("#tab-graph")?.classList.contains("active") && ($("#graph-kb-select")?.value || currentProject()) === project) {
+    await refreshGraph();
+  }
+}
+
+async function activateProxyProject(project) {
+  await api("/v1/settings", {
+    method: "POST",
+    body: JSON.stringify({ project }),
+  });
+  state.project = project;
+  const select = $("#project-select");
+  if (select && select.value !== project) select.value = project;
+  toast(`Proxy & MCP default KB activated: ${project}`);
+  await Promise.all([refreshStatus(), refreshKnowledgeBases(), refreshVisible()]);
+}
+
+function renderKnowledgeBases() {
+  const host = $("#kbs-table");
+  if (!host) return;
+  const active = currentProject();
+  const gatewayDefault = state.health?.project || "";
+  if (!state.projects.length) {
+    host.replaceChildren(h("div", { class: "empty" }, "No Knowledge Bases found."));
+    return;
+  }
+  const rows = state.projects.map((kb) => {
+    const isCurrent = kb.project === active;
+    const isGatewayDefault = kb.project === gatewayDefault;
+    const titleCell = h(
+      "td",
+      {},
+      h(
+        "div",
+        { class: "kb-title row" },
+        h("span", {}, kb.title || kb.project),
+        isGatewayDefault
+          ? badge("Proxy/MCP ★", "assistant", "Default KB active in :8083 proxy and MCP")
+          : null
+      ),
+      kb.description ? h("div", { class: "kb-desc" }, kb.description) : null,
+      kb.root_path ? h("div", { class: "kb-desc mono" }, kb.root_path) : null
+    );
+    const actionsCell = h(
+      "td",
+      {},
+      h(
+        "div",
+        { class: "row" },
+        h(
+          "button",
+          {
+            type: "button",
+            class: isCurrent ? "sm primary" : "sm",
+            onclick: () => {
+              selectProject(kb.project);
+              toast(`Viewing KB: ${kb.project}`);
+            },
+          },
+          isCurrent ? "Viewing" : "View"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: isGatewayDefault ? "sm ok" : "sm primary",
+            disabled: isGatewayDefault,
+            title: isGatewayDefault
+              ? "This KB is already the active default for :8083 proxy and MCP"
+              : "Switch the live :8083 proxy & MCP default KB to this Knowledge Base",
+            onclick: () => activateProxyProject(kb.project).catch(report),
+          },
+          isGatewayDefault ? "Proxy Active" : "Activate Proxy/MCP"
+        ),
+        kb.root_path
+          ? h(
+              "button",
+              { type: "button", class: "sm", onclick: () => reindexKb(kb).catch(report) },
+              "Re-index"
+            )
+          : null,
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm",
+            title: "Open 4th-leg PPR Graph Explorer for this Knowledge Base",
+            onclick: () => openGraphFor(kb.project),
+          },
+          "Graph"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm",
+            title: "Build/refresh sequential & cross-reference PPR graph edges for this Knowledge Base",
+            onclick: () => triggerDocGraph(kb.project).catch(report),
+          },
+          "Build Graph"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm",
+            title: "Run background 1024d embedding / upgrade job for this KB",
+            onclick: () => triggerReembed(kb.project).catch(report),
+          },
+          "1024d"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm danger",
+            onclick: () => deleteKb(kb.project).catch(report),
+          },
+          "×"
+        )
+      )
+    );
+    return h(
+      "tr",
+      {
+        class: isCurrent ? "selected" : "",
+        "data-ctx-kind": "kb",
+        "data-ctx-id": kb.project,
+        "data-ctx-label": kb.title || kb.project,
+      },
+      cell(kb.project, "mono"),
+      titleCell,
+      cell(kb.source_kind || "mixed", "mono"),
+      cell(num(kb.sessions || 0), "num"),
+      cell(num(kb.blocks), "num"),
+      cell(num(kb.embeddings), "num"),
+      cell(num(kb.edges), "num"),
+      cell(num(kb.truth_facts), "num"),
+      actionsCell
+    );
+  });
+  host.replaceChildren(
+    table(
+      ["project", "title & root", "kind", "sess", "blocks", "emb", "edges", "truth", "actions"],
+      rows,
+      "No Knowledge Bases."
+    )
+  );
+}
+
+async function refreshKnowledgeBases() {
+  await loadProjects();
+  state.projectsAt = Date.now();
+  renderProjectSelect();
+  renderKnowledgeBases();
+}
+
+async function reindexKb(kb) {
+  const reportData = await api("/v1/index", {
+    method: "POST",
+    body: JSON.stringify({ root: kb.root_path, project: kb.project, embed: true, prune: false }),
+  });
+  toast(`Re-indexed ${kb.project}: ${num(reportData.blocks)} blocks, ${num(reportData.edges)} edges.`);
+  await refreshKnowledgeBases();
+}
+
+async function deleteKb(project) {
+  const ok = window.confirm(
+    `Delete Knowledge Base "${project}"?\n\nRemoves all sessions, messages, memory blocks, edges, and truth facts belonging to "${project}".`
+  );
+  if (!ok) return;
+  await api(`/v1/projects/${encodeURIComponent(project)}`, { method: "DELETE" });
+  toast(`Deleted Knowledge Base "${project}".`);
+  if (state.project === project) state.project = "";
+  await refreshKnowledgeBases();
+  await refreshStatus();
+  if (currentProject()) selectProject(currentProject());
+}
+
+async function resetEntireDb() {
+  const typed = window.prompt(
+    "TRUNCATE all KB tables (sessions, messages, memory_blocks, code_edges, indexed_files, truth_facts, projects) back to zero?\n\nType RESET_ALL to confirm:"
+  );
+  if (typed !== "RESET_ALL") {
+    if (typed !== null) toast("Reset cancelled.", true);
+    return;
+  }
+  await api("/v1/db/reset", { method: "POST", body: JSON.stringify({ confirm: "RESET_ALL" }) });
+  state.projects = [];
+  state.sessions = [];
+  state.messages = [];
+  state.blocks = [];
+  state.facts = [];
+  state.selectedSession = "";
+  state.sigs = {};
+  toast("Database reset cleanly to zero.");
+  await refreshStatus();
+  await refreshKnowledgeBases();
+  renderSessions();
+  renderMessages();
+  renderBlocks();
+  renderTruth();
+}
+
+function parsePastedDocuments(rawText, defaultTitle) {
+  const text = (rawText || "").trim();
+  if (!text) return [];
+  const marker = /^---\s*doc:\s*(.+?)\s*---\s*$/gm;
+  const matches = Array.from(text.matchAll(marker));
+  if (!matches.length) {
+    return [{ title: (defaultTitle || "").trim() || "notes.md", content: text }];
+  }
+  const docs = [];
+  if (matches[0].index > 0) {
+    const head = text.slice(0, matches[0].index).trim();
+    if (head) docs.push({ title: (defaultTitle || "").trim() || "notes.md", content: head });
+  }
+  for (let i = 0; i < matches.length; i++) {
+    const start = matches[i].index + matches[i][0].length;
+    const end = i + 1 < matches.length ? matches[i + 1].index : text.length;
+    const content = text.slice(start, end).trim();
+    const title = matches[i][1].trim() || `doc-${i + 1}.md`;
+    if (content) docs.push({ title, content });
+  }
+  return docs;
+}
+
+async function submitKbForm(event) {
+  event.preventDefault();
+  const project = $("#kb-project").value.trim();
+  if (!project) return;
+  const docs = parsePastedDocuments($("#kb-doc-content").value, $("#kb-doc-title").value);
+  const activate = Boolean($("#kb-activate-now")?.checked);
+  const payload = {
+    project,
+    title: $("#kb-title").value.trim() || project,
+    description: $("#kb-description").value.trim(),
+    source_kind: $("#kb-kind").value,
+    root_path: $("#kb-root").value.trim(),
+    index_root: $("#kb-index-root").checked,
+    activate,
+    documents: docs,
+    embed: true,
+  };
+  try {
+    const result = await api("/v1/projects", { method: "POST", body: JSON.stringify(payload) });
+    const indexedBlocks = result.indexed ? result.indexed.blocks : 0;
+    const jobNote = result.async_job_id ? ` · background 1024d job #${result.async_job_id}` : "";
+    toast(
+      `Saved KB "${project}" (${num(result.ingested_blocks || 0)} doc blocks, ${num(indexedBlocks)} code blocks, ${num(result.doc_edges || 0)} doc edges${jobNote}).`
+    );
+    $("#kb-doc-title").value = "";
+    $("#kb-doc-content").value = "";
+    await refreshKnowledgeBases();
+    if (activate) await refreshStatus();
+    selectProject(project);
+  } catch (error) {
+    report(error);
+  }
+}
+
+// ── side-by-side KB & session pruned comparator ────────────────────────────
+
+function syncCompareProjectOptions() {
+  const selA = $("#cmp-kb-a");
+  const selB = $("#cmp-kb-b");
+  if (!selA || !selB || !state.projects.length) return;
+  const prevA = selA.value;
+  const prevB = selB.value;
+
+  const makeOpts = () =>
+    state.projects.map((p) => h("option", { value: p.project }, `${p.project} (${num(p.blocks)} blk · ${num(p.sessions || 0)} sess)`));
+
+  selA.replaceChildren(...makeOpts());
+  selB.replaceChildren(...makeOpts());
+
+  const names = projectNames();
+  if (prevA && names.includes(prevA)) selA.value = prevA;
+  else {
+    const benchHi = names.find((n) => n.includes("high") && !n.includes("xhigh"));
+    selA.value = benchHi || names[0];
+  }
+  if (prevB && names.includes(prevB)) selB.value = prevB;
+  else {
+    const benchXhi = names.find((n) => n.includes("xhigh"));
+    selB.value = benchXhi || names[Math.min(1, names.length - 1)];
+  }
+  loadCompareSessions("a").catch(() => {});
+  loadCompareSessions("b").catch(() => {});
+}
+
+async function loadCompareSessions(side) {
+  const kbSel = side === "a" ? $("#cmp-kb-a") : $("#cmp-kb-b");
+  const sessSel = side === "a" ? $("#cmp-sess-a") : $("#cmp-sess-b");
+  if (!kbSel || !sessSel || !kbSel.value) return;
+  const prev = sessSel.value;
+  const data = await api(`/v1/sessions?project=${encodeURIComponent(kbSel.value)}&limit=30`);
+  const list = data.sessions || [];
+  if (side === "a") state.cmpSessionsA = list;
+  else state.cmpSessionsB = list;
+
+  const opts = [h("option", { value: "" }, `(All ${list.length} sessions)`)];
+  for (const s of list) {
+    opts.push(
+      h(
+        "option",
+        { value: s.id },
+        `${String(s.id).slice(0, 8)} · ${s.model} · ${num(s.message_count)}m · ${num(s.folded_count)} fold (${pct(s.saved_pct)})`
+      )
+    );
+  }
+  sessSel.replaceChildren(...opts);
+  if (prev && list.some((s) => s.id === prev)) sessSel.value = prev;
+}
+
+async function collectFoldedForComparison(project, sessionId, sessionsList) {
+  const targets = sessionId
+    ? sessionsList.filter((s) => s.id === sessionId)
+    : sessionsList.slice(0, 5);
+  const byMem = new Map();
+  for (const s of targets) {
+    const data = await api(`/v1/sessions/${encodeURIComponent(s.id)}/messages?limit=500`);
+    for (const m of data.messages || []) {
+      if (!Array.isArray(m.folded_blocks)) continue;
+      for (const f of m.folded_blocks) {
+        if (!f || !f.mem_id) continue;
+        const prev = byMem.get(f.mem_id);
+        if (!prev || Number(f.saved_chars || 0) > Number(prev.saved_chars || 0)) {
+          byMem.set(f.mem_id, Object.assign({}, f, { session_id: s.id }));
+        }
+      }
+    }
+  }
+  return { targets, foldedMap: byMem };
+}
+
+function summarizeSide(kbMeta, sessions) {
+  const msgs = sessions.reduce((a, s) => a + Number(s.message_count || 0), 0);
+  const prompt = sessions.reduce((a, s) => a + Number(s.total_prompt_tokens || 0), 0);
+  const cached = sessions.reduce((a, s) => a + Number(s.total_cached_tokens || 0), 0);
+  const kv = prompt > 0 ? (100 * cached) / prompt : 0;
+  const folded = sessions.reduce((a, s) => a + Number(s.folded_count || 0), 0);
+  const savedChars = sessions.reduce((a, s) => a + Number(s.saved_chars || 0), 0);
+  const origChars = sessions.reduce((a, s) => a + Number(s.original_chars || 0), 0);
+  const cumChars = sessions.reduce((a, s) => a + Number(s.cumulative_saved_chars || 0), 0);
+  const cumTok = savedTokensFromChars(cumChars);
+  const effPct =
+    prompt + cumTok > 0
+      ? (100 * cumTok) / (prompt + cumTok)
+      : origChars > 0
+      ? (100 * savedChars) / origChars
+      : 0;
+  const withTokS = sessions.filter((s) => s.avg_tok_s != null);
+  const avgTokS = withTokS.length
+    ? withTokS.reduce((a, s) => a + Number(s.avg_tok_s), 0) / withTokS.length
+    : null;
+  const withTtft = sessions.filter((s) => s.avg_ttft_ms != null);
+  const avgTtft = withTtft.length
+    ? withTtft.reduce((a, s) => a + Number(s.avg_ttft_ms), 0) / withTtft.length
+    : null;
+  return {
+    kb: kbMeta || {},
+    sessionCount: sessions.length,
+    msgs,
+    prompt,
+    cached,
+    kv,
+    folded,
+    savedTok: savedTokensFromChars(savedChars),
+    effPct,
+    avgTokS,
+    avgTtft,
+  };
+}
+
+async function runCompare() {
+  const kbA = $("#cmp-kb-a").value;
+  const kbB = $("#cmp-kb-b").value;
+  const sessA = $("#cmp-sess-a").value;
+  const sessB = $("#cmp-sess-b").value;
+  const host = $("#compare-output");
+  if (!kbA || !kbB) return;
+
+  host.replaceChildren(h("div", { class: "muted" }, "Comparing…"));
+  try {
+    const [resA, resB] = await Promise.all([
+      collectFoldedForComparison(kbA, sessA, state.cmpSessionsA),
+      collectFoldedForComparison(kbB, sessB, state.cmpSessionsB),
+    ]);
+    const metaA = state.projects.find((p) => p.project === kbA);
+    const metaB = state.projects.find((p) => p.project === kbB);
+    const sumA = summarizeSide(metaA, sessA ? resA.targets : state.cmpSessionsA);
+    const sumB = summarizeSide(metaB, sessB ? resB.targets : state.cmpSessionsB);
+
+    const labelA = sessA ? `${kbA} (${sessA.slice(0, 8)})` : `${kbA} (KB total)`;
+    const labelB = sessB ? `${kbB} (${sessB.slice(0, 8)})` : `${kbB} (KB total)`;
+
+    const metricRows = [
+      ["Source Kind", sumA.kb.source_kind || "mixed", sumB.kb.source_kind || "mixed"],
+      ["KB Blocks / 1024d Embeddings", `${num(sumA.kb.blocks || 0)} / ${num(sumA.kb.embeddings || 0)}`, `${num(sumB.kb.blocks || 0)} / ${num(sumB.kb.embeddings || 0)}`],
+      ["Graph Edges (PPR 4th Leg)", num(sumA.kb.edges || 0), num(sumB.kb.edges || 0)],
+      ["Truth Facts (Blackboard)", num(sumA.kb.truth_facts || 0), num(sumB.kb.truth_facts || 0)],
+      ["Sessions / Messages", `${num(sumA.sessionCount)} / ${num(sumA.msgs)}`, `${num(sumB.sessionCount)} / ${num(sumB.msgs)}`],
+      ["Prompt Tokens Σ", num(sumA.prompt), num(sumB.prompt)],
+      ["KV Cache Hit %", pct(sumA.kv), pct(sumB.kv)],
+      ["Unique Folded Blocks", num(sumA.folded), num(sumB.folded)],
+      ["Saved Tokens (%)", `~${compactTok(sumA.savedTok)} (${pct(sumA.effPct)})`, `~${compactTok(sumB.savedTok)} (${pct(sumB.effPct)})`],
+      [
+        "Avg tok/s · Avg TTFT",
+        `${sumA.avgTokS == null ? "—" : sumA.avgTokS.toFixed(1) + " tok/s"} · ${sumA.avgTtft == null ? "—" : sumA.avgTtft.toFixed(0) + " ms"}`,
+        `${sumB.avgTokS == null ? "—" : sumB.avgTokS.toFixed(1) + " tok/s"} · ${sumB.avgTtft == null ? "—" : sumB.avgTtft.toFixed(0) + " ms"}`,
+      ],
+    ].map(([metric, va, vb]) => h("tr", {}, h("td", {}, h("b", {}, metric)), cell(va, "num mono"), cell(vb, "num mono")));
+
+    const renderFoldSide = (sideLabel, ownMap, otherMap) => {
+      const items = Array.from(ownMap.values()).sort((x, y) => Number(y.saved_chars || 0) - Number(x.saved_chars || 0));
+      const rows = items.map((f) => {
+        const shared = otherMap.has(f.mem_id);
+        const orig = Number(f.original_chars || 0);
+        const saved = Number(f.saved_chars || 0);
+        const p = orig > 0 ? ((100 * saved) / orig).toFixed(1) + "%" : "—";
+        return h(
+          "tr",
+          { class: shared ? "" : "diff-only" },
+          h(
+            "td",
+            { class: "mono" },
+            h(
+              "button",
+              { class: "sm mono", onclick: () => openMemory(f.mem_id).catch(report) },
+              f.mem_id.slice(0, 12) + "…"
+            )
+          ),
+          cell(f.kind || "—", "mono"),
+          cell(short(f.path || f.reason || "—", 36), "mono"),
+          cell(`~${compactTok(savedTokensFromChars(saved))} (${p})`, "num"),
+          h("td", {}, badge(shared ? "shared" : "unique", shared ? "" : "user"))
+        );
+      });
+      return h(
+        "div",
+        {},
+        h("h3", { class: "sub" }, `${sideLabel} — Pruned Blocks (${items.length})`),
+        h("div", { class: "table-wrap" }, table(["mem_id", "kind", "path / reason", "saved (%)", "diff"], rows, "0 pruned blocks in this selection."))
+      );
+    };
+
+    host.replaceChildren(
+      h("div", { class: "table-wrap" }, table(["Metric", labelA, labelB], metricRows)),
+      h(
+        "div",
+        { class: "diff-grid" },
+        renderFoldSide(labelA, resA.foldedMap, resB.foldedMap),
+        renderFoldSide(labelB, resB.foldedMap, resA.foldedMap)
+      )
+    );
+  } catch (error) {
+    host.replaceChildren(h("div", { class: "empty" }, error.message));
+  }
+}
+
+function clearCompareView() {
+  const host = $("#compare-output");
+  if (host) host.replaceChildren();
+}
+
+// ── 4th-leg PPR graph explorer ─────────────────────────────────────────────
+
+function syncGraphProjectOptions() {
+  const sel = $("#graph-kb-select");
+  if (!sel) return;
+  const list = state.projects.length ? state.projects : [{ project: currentProject(), title: currentProject(), edges: 0 }];
+  const prev = sel.value;
+  sel.replaceChildren(
+    ...list.map((p) =>
+      h("option", { value: p.project }, `${p.project} (${num(p.edges || 0)} edges · ${num(p.blocks || 0)} blk)`)
+    )
+  );
+  const names = projectNames();
+  if (prev && names.includes(prev)) sel.value = prev;
+  else if (currentProject()) sel.value = currentProject();
+}
+
+function openGraphFor(project) {
+  syncGraphProjectOptions();
+  const sel = $("#graph-kb-select");
+  if (sel && project) sel.value = project;
+  activateTab("graph");
+}
+
+async function refreshGraph() {
+  syncGraphProjectOptions();
+  const proj = $("#graph-kb-select")?.value || currentProject();
+  if (!proj) return;
+  const data = await api(`/v1/projects/${encodeURIComponent(proj)}/graph`);
+  const summaryHost = $("#graph-summary");
+  if (summaryHost) {
+    const kindKpis = (data.by_kind || []).slice(0, 4).map((k) =>
+      kpi(k.edge_kind, num(k.count), `Project "${data.project}"`)
+    );
+    summaryHost.replaceChildren(
+      kpi("Total Edges", num(data.total_edges || 0), `4th-leg PPR graph · ${data.project}`),
+      kpi("Hubs", num((data.top_nodes || []).length), "Highest in/out degree nodes"),
+      ...kindKpis
+    );
+  }
+  const hubsHost = $("#graph-hubs-table");
+  if (hubsHost) {
+    const hubRows = (data.top_nodes || []).map((n) =>
+      h(
+        "tr",
+        {
+          "data-ctx-kind": "block",
+          "data-ctx-id": n.mem_id,
+          "data-ctx-label": n.path || n.mem_id,
+        },
+        h(
+          "td",
+          {},
+          h(
+            "button",
+            { type: "button", class: "mem-link", onclick: () => openMemory(n.mem_id).catch(report) },
+            n.mem_id
+          )
+        ),
+        h("td", {}, badge(n.source_kind, n.source_kind)),
+        cell(short(n.path || "—", 48), "mono"),
+        cell(short(n.symbol || "—", 36), "mono"),
+        cell(num(n.degree || 0), "num")
+      )
+    );
+    hubsHost.replaceChildren(
+      table(["mem_id", "kind", "path", "symbol", "degree"], hubRows, "0 graph hub nodes in this KB yet. Click 'Build Doc/Session Graph' or 'Re-index AST + Graph'.")
+    );
+  }
+  const edgesHost = $("#graph-edges-table");
+  if (edgesHost) {
+    const edgeRows = (data.sample_edges || []).map((e) =>
+      h(
+        "tr",
+        {},
+        h(
+          "td",
+          {},
+          h(
+            "button",
+            { type: "button", class: "mem-link", onclick: () => openMemory(e.src_mem_id).catch(report) },
+            short(e.src_label || e.src_mem_id, 40)
+          )
+        ),
+        cell(e.edge_kind, "mono"),
+        h(
+          "td",
+          {},
+          h(
+            "button",
+            { type: "button", class: "mem-link", onclick: () => openMemory(e.dst_mem_id).catch(report) },
+            short(e.dst_label || e.dst_mem_id, 40)
+          )
+        ),
+        cell(Number(e.weight || 0).toFixed(2), "num")
+      )
+    );
+    edgesHost.replaceChildren(
+      table(["source", "edge_kind", "target", "weight"], edgeRows, "0 graph edges in this KB yet.")
+    );
+  }
+}
+
+async function rebuildAstGraphForSelection() {
+  const proj = $("#graph-kb-select")?.value || currentProject();
+  const kb = state.projects.find((p) => p.project === proj);
+  if (!kb || !kb.root_path) {
+    toast(`KB "${proj}" has no root_path configured for AST scan. Use "Build Doc/Session Graph" instead.`, true);
+    return;
+  }
+  await reindexKb(kb);
+  await refreshGraph();
+}
+
+// ── system & CPU embedder observability tab ────────────────────────────────
+
+async function refreshSystem() {
+  const data = await api("/v1/activity");
+  state.activity = data;
+  renderSystem();
+}
+
+function renderSystem() {
+  const data = state.activity;
+  if (!data) return;
+  const emb = data.embedder || {};
+  const up = data.upstream || {};
+  const pg = data.postgres || {};
+  const gw = data.gateway || {};
+
+  const cardsHost = $("#system-cards");
+  if (cardsHost) {
+    const cacheHitPct =
+      emb.cache_entries && emb.cache_hits != null
+        ? ` (${num(emb.cache_hits)} hits / ${num(emb.cache_entries)} cached)`
+        : "";
+    cardsHost.replaceChildren(
+      h(
+        "article",
+        { class: "panel" },
+        h(
+          "div",
+          { class: "panel-head" },
+          h("h2", {}, "CPU / ONNX Embedder Service"),
+          badge(emb.ok ? "ONLINE" : "OFFLINE", emb.ok ? "assistant" : "tool")
+        ),
+        metaList([
+          ["Endpoint", emb.url || "disabled"],
+          ["Model", emb.model || "—"],
+          ["Device / Runtime", `${emb.device || "cpu"} · ${emb.runtime || "openai-http"}`],
+          ["RAM (RSS)", emb.rss_mb != null ? `${Number(emb.rss_mb).toFixed(1)} MB (${(Number(emb.rss_mb) / 1024).toFixed(2)} GB)` : "—"],
+          ["CPU Threads", emb.threads != null ? num(emb.threads) : "—"],
+          ["Vector Geometry", `${emb.requested_dim || 1024}d requested · ${emb.native_dim || 1024}d native -> PG halfvec(${emb.storage_dim || 1024})`],
+          ["Max Input Tokens", emb.max_tokens != null ? num(emb.max_tokens) : "512"],
+          ["Embedder Cache", emb.cache_entries != null ? `${num(emb.cache_entries)} entries${cacheHitPct}` : "—"],
+          ["Gateway Embedded", `${num(emb.gateway_embedded_total || 0)} vectors (${num(emb.gateway_inflight_batches || 0)} batch in flight)`],
+        ])
+      ),
+      h(
+        "article",
+        { class: "panel" },
+        h(
+          "div",
+          { class: "panel-head" },
+          h("h2", {}, "Upstream LLM & PostgreSQL Cross-Process Activity"),
+          badge(up.model ? "READY" : "OFFLINE", up.model ? "assistant" : "tool")
+        ),
+        metaList([
+          ["Upstream URL", up.url || "—"],
+          ["Loaded Model", up.model || "unreachable"],
+          ["Context Ceiling", up.max_ctx ? `${num(up.max_ctx)} tok (ReFold watermark @ ${num(up.watermark_tokens)} tok)` : "auto-detect"],
+          ["PostgreSQL", `${pg.url_masked || ""} (${mb(pg.size_bytes)})`],
+          ["PG Connections", `${num(pg.active_queries)} active / ${num(pg.total_connections)} total`],
+          ["Writes (last 60s)", `${num(pg.writes_60s)} total (${num(pg.messages_last_60s)} msgs · ${num(pg.blocks_last_60s)} blocks · ${num(pg.facts_last_60s)} facts)`],
+          ["Latest MCP/DB Write", pg.last_write_project ? `${pg.last_write_project}${pg.last_write_agent ? " by " + pg.last_write_agent : ""} (${fmtTime(pg.last_write_at)})` : "quiet"],
+          ["Gateway Totals", `${num(gw.total_proxy_requests || 0)} proxy turns · ${num(gw.total_rescues || 0)} rescues · ${num(gw.total_searches || 0)} hybrid searches`],
+        ])
+      )
+    );
+  }
+
+  const qHost = $("#embed-queues-table");
+  if (qHost) {
+    const queues = data.embedding_queues?.by_project || [];
+    const rows = queues.map((q) => {
+      const pct1024 = q.total_blocks > 0 ? (100 * Number(q.native_1024_blocks || 0)) / Number(q.total_blocks) : 100;
+      const needsWork = Number(q.pending_blocks || 0) > 0 || Number(q.legacy_dim_blocks || 0) > 0;
+      return h(
+        "tr",
+        {},
+        cell(q.project, "mono"),
+        cell(num(q.total_blocks), "num"),
+        cell(`${num(q.native_1024_blocks)} (${pct(pct1024)})`, "num"),
+        cell(num(q.legacy_dim_blocks), "num"),
+        cell(num(q.pending_blocks), "num"),
+        h(
+          "td",
+          { class: "num" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: needsWork ? "sm primary" : "sm",
+              onclick: () => triggerReembed(q.project).catch(report),
+            },
+            needsWork ? "Upgrade / Embed 1024d" : "Re-verify 1024d"
+          )
+        )
+      );
+    });
+    qHost.replaceChildren(
+      table(["project", "total blocks", "native 1024d", "legacy <1024d", "pending (NULL)", "action"], rows, "No blocks in database.")
+    );
+  }
+
+  const jHost = $("#jobs-container");
+  if (jHost) {
+    const activeReqs = gw.active_requests || [];
+    const activeJobs = gw.active_jobs || [];
+    const recentJobs = gw.recent_jobs || [];
+    const items = [];
+
+    for (const r of activeReqs) {
+      items.push(
+        h(
+          "div",
+          { class: "msg" },
+          h(
+            "div",
+            { class: "msg-head" },
+            badge("LLM STREAM", "assistant"),
+            h("strong", { class: "mono" }, `${r.project} · ${r.model}`),
+            badge(r.phase, "pruned"),
+            h("span", { class: "muted" }, `${(Number(r.elapsed_ms || 0) / 1000).toFixed(1)}s elapsed · session ${String(r.session_id).slice(0, 8)}`)
+          )
+        )
+      );
+    }
+
+    for (const j of [...activeJobs, ...recentJobs]) {
+      const ratio = j.total > 0 ? Math.min(100, (100 * j.done) / j.total) : j.status === "completed" ? 100 : 15;
+      items.push(
+        h(
+          "div",
+          { class: "msg" },
+          h(
+            "div",
+            { class: "msg-head" },
+            badge(j.status.toUpperCase(), j.status === "running" ? "tool" : j.status === "completed" ? "assistant" : "pruned"),
+            h("strong", { class: "mono" }, `#${j.id} ${j.kind} · ${j.project}`),
+            h("span", {}, `${num(j.done)} / ${num(j.total)} (${ratio.toFixed(0)}%)`),
+            h("span", { class: "muted" }, `${(Number(j.elapsed_ms || 0) / 1000).toFixed(1)}s`),
+            j.message ? h("span", { class: "muted mono" }, j.message) : null
+          ),
+          h("div", { class: "job-bar" }, h("i", { style: `width:${ratio.toFixed(1)}%` }))
+        )
+      );
+    }
+
+    if (!items.length) {
+      jHost.replaceChildren(h("div", { class: "empty" }, "No active proxy streams or background jobs."));
+    } else {
+      jHost.replaceChildren(...items);
+    }
+  }
+}
+
+// ── settings modal (LAN / Windows / i18n / ReFold) ─────────────────────────
+
+async function openSettingsModal() {
+  const s = await api("/v1/settings");
+  const probeBox = h("div", { class: "hint-box", style: "display:none" });
+
+  const inUpstream = h("input", { type: "text", value: s.upstream_url || "", placeholder: "http://10.0.0.50:8080/v1" });
+  const inMaxCtx = h("input", { type: "number", min: "0", value: String(s.upstream_max_ctx || 0), title: "0 = auto-detect from upstream server" });
+  const inEmbedUrl = h("input", { type: "text", value: s.embed_url || "", placeholder: "http://10.0.0.50:8082/v1" });
+  const inEmbedModel = h("input", { type: "text", value: s.embed_model || "" });
+  const inEmbedDim = h("input", { type: "number", min: "64", max: "4096", value: String(s.embed_dim || 1024) });
+  const inEmbedEn = h("input", { type: "checkbox", checked: Boolean(s.embed_enabled) });
+  const inToken = h("input", { type: "password", value: state.token, placeholder: s.api_token_configured ? "(configured on server)" : "(optional for loopback)" });
+
+  const inProject = h("input", { type: "text", value: s.project || "" });
+  const inLang = h(
+    "select",
+    {},
+    h("option", { value: "es" }, "Español"),
+    h("option", { value: "en" }, "English"),
+    h("option", { value: "zh" }, "中文")
+  );
+  inLang.value = I18N[s.ui_lang] ? s.ui_lang : state.lang;
+
+  const inDateFmt = h(
+    "select",
+    {},
+    h("option", { value: "24h" }, "24h (DD/MM/YYYY HH:mm:ss)"),
+    h("option", { value: "iso" }, "ISO (YYYY-MM-DD HH:mm:ss)"),
+    h("option", { value: "us" }, "US (MM/DD/YYYY hh:mm AM/PM)")
+  );
+  inDateFmt.value = s.date_format || state.dateFormat || "24h";
+
+  const inActPct = h("input", { type: "number", step: "0.05", min: "0", max: "1", value: String(Number(s.refold_activate_pct ?? 0.45).toFixed(2)) });
+  const inLowPct = h("input", { type: "number", step: "0.05", min: "0", max: "1", value: String(Number(s.refold_low_pct ?? 0.25).toFixed(2)) });
+  const inCrush = h("input", { type: "number", min: "0", step: "500", value: String(s.admission_crush_chars ?? 4000) });
+  const inStride = h("input", { type: "number", min: "1", max: "32", value: String(s.refold_stride ?? 3) });
+  const inTailTruth = h("input", { type: "checkbox", checked: Boolean(s.tail_truth) });
+  const inRescue = h("input", { type: "checkbox", checked: Boolean(s.length_rescue) });
+  const inContract = h("input", { type: "checkbox", checked: s.contract_guard !== false });
+  const inLoop = h("input", { type: "checkbox", checked: Boolean(s.loop_break) });
+  const inCoord = h("input", { type: "checkbox", checked: Boolean(s.coordinated_epoch) });
+
+  const testBtn = h(
+    "button",
+    {
+      type: "button",
+      onclick: async () => {
+        probeBox.style.display = "block";
+        probeBox.textContent = "Testing connections…";
+        try {
+          const res = await api("/v1/settings/test", {
+            method: "POST",
+            body: JSON.stringify({
+              upstream_url: inUpstream.value.trim(),
+              embed_url: inEmbedUrl.value.trim(),
+              embed_model: inEmbedModel.value.trim(),
+              embed_dim: Number(inEmbedDim.value) || 1024,
+            }),
+          });
+          const u = res.upstream || {};
+          const e = res.embedder || {};
+          probeBox.textContent =
+            `LLM (${u.url}): ${u.ok ? "OK — " + u.model + " (" + u.latency_ms + " ms)" : "UNREACHABLE"} | ` +
+            `Embedder (${e.url}): ${e.ok ? "OK — " + (e.model || "ready") + (e.rss_mb ? " · " + Number(e.rss_mb).toFixed(0) + " MB RSS" : "") + " (" + e.latency_ms + " ms)" : "UNREACHABLE"}`;
+        } catch (err) {
+          probeBox.textContent = "Probe failed: " + err.message;
+        }
+      },
+    },
+    "Test Connections"
+  );
+
+  const form = h(
+    "form",
+    {
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        state.token = inToken.value.trim();
+        if (state.token) localStorage.setItem("sfoltire.token", state.token);
+        else localStorage.removeItem("sfoltire.token");
+
+        const patch = {
+          upstream_url: inUpstream.value.trim(),
+          upstream_max_ctx: Number(inMaxCtx.value) || 0,
+          embed_url: inEmbedUrl.value.trim(),
+          embed_model: inEmbedModel.value.trim(),
+          embed_dim: Number(inEmbedDim.value) || 1024,
+          embed_enabled: inEmbedEn.checked,
+          project: inProject.value.trim(),
+          ui_lang: inLang.value,
+          date_format: inDateFmt.value,
+          refold_activate_pct: Number(inActPct.value),
+          refold_low_pct: Number(inLowPct.value),
+          admission_crush_chars: Number(inCrush.value),
+          refold_stride: Number(inStride.value),
+          tail_truth: inTailTruth.checked,
+          length_rescue: inRescue.checked,
+          contract_guard: inContract.checked,
+          loop_break: inLoop.checked,
+          coordinated_epoch: inCoord.checked,
+        };
+        await api("/v1/settings", { method: "POST", body: JSON.stringify(patch) });
+        state.lang = inLang.value;
+        state.dateFormat = inDateFmt.value;
+        localStorage.setItem("sfoltire.lang", state.lang);
+        localStorage.setItem("sfoltire.dateFormat", state.dateFormat);
+        applyI18n();
+        $("#modal-root").replaceChildren();
+        toast("Settings saved and applied live.");
+        await refreshVisible();
+      },
+    },
+    metaList([
+      ["Gateway Bind", s.bind],
+      ["PostgreSQL (env/.env)", s.database_url_masked],
+      ["Detected Max Context", s.detected_max_ctx ? `${num(s.detected_max_ctx)} tok` : "auto"],
+      ["PG Vector Column", `halfvec(${s.storage_embed_dim || 1024}) (smaller models auto zero-padded)`],
+    ]),
+    probeBox,
+    h(
+      "div",
+      { class: "settings-section" },
+      h("h3", {}, "1. LAN / Local Service Connections"),
+      h(
+        "div",
+        { class: "form-grid" },
+        h("label", { class: "field" }, "Upstream OpenAI URL (TabbyAPI / llama.cpp / vLLM / Ollama)", inUpstream),
+        h("label", { class: "field" }, "Max Context Override (0 = auto-detect)", inMaxCtx),
+        h("label", { class: "field" }, "Embedder URL (Harrier / Qwen3 / Ollama, local or LAN)", inEmbedUrl),
+        h("label", { class: "field" }, "Embedder Model ID", inEmbedModel),
+        h("label", { class: "field" }, "Embedder Dimension (1024 native recommended)", inEmbedDim),
+        h("label", { class: "field" }, "Browser Bearer Token (SFOLTIRE_API_TOKEN for LAN)", inToken),
+        h("label", { class: "toggle inline" }, inEmbedEn, "Enable Vector Embedder"),
+        testBtn
+      )
+    ),
+    h(
+      "div",
+      { class: "settings-section" },
+      h("h3", {}, "2. Interface, Language & Default Knowledge Base"),
+      h(
+        "div",
+        { class: "form-grid compact" },
+        h("label", { class: "field" }, "Default Project / KB", inProject),
+        h("label", { class: "field" }, "UI Language", inLang),
+        h("label", { class: "field" }, "Timestamp Format", inDateFmt)
+      )
+    ),
+    h(
+      "div",
+      { class: "settings-section" },
+      h("h3", {}, "3. ReFold Hysteresis, Tail Pins & Rescue Engine"),
+      h(
+        "div",
+        { class: "form-grid" },
+        h("label", { class: "field" }, "High-Watermark activate_pct (0.45 = 45% of max_ctx)", inActPct),
+        h("label", { class: "field" }, "Low-Watermark target_low_pct (0.25 = 25% of max_ctx)", inLowPct),
+        h("label", { class: "field" }, "Admission Crush Threshold (chars)", inCrush),
+        h("label", { class: "field" }, "Milestone Stride", inStride),
+        h("label", { class: "toggle inline" }, inTailTruth, "Tail Truth & Live Pins (0% KV invalidation)"),
+        h("label", { class: "toggle inline" }, inCoord, "Coordinated Epoch Flushing"),
+        h("label", { class: "toggle inline" }, inRescue, "Blank Length Rescue (Non-Stream & Stream)"),
+        h("label", { class: "toggle inline" }, inContract, "Deterministic Syntax, Drift & Semantic Guards"),
+        h("label", { class: "toggle inline" }, inLoop, "Semantic Reasoning Loop Break")
+      )
+    ),
+    h(
+      "div",
+      { class: "row mt-16" },
+      h("button", { type: "submit", class: "primary" }, "Save & Apply Live")
+    )
+  );
+
+  openModal(t("settings_modal_title"), form);
 }
 
 // ── live diagnostics ───────────────────────────────────────────────────────
@@ -1282,29 +2922,29 @@ function diagnosticsView(data) {
     h(
       "tr",
       {},
-      h("td", {}, "Harrier :8082"),
+      h("td", {}, "Embedder"),
       h("td", { class: harrier.ok ? "ok-text" : "bad-text" }, harrier.ok ? "ok" : "fail"),
       cell(
         harrier.ok
-          ? `${ms(harrier.latency_ms)} · ${num(harrier.dim)} dims · L2 ${Number(harrier.l2_norm).toFixed(4)}`
+          ? `${ms(harrier.latency_ms)} · ${num(harrier.dim)}d -> halfvec(${harrier.storage_dim || 1024}) · L2 ${Number(harrier.l2_norm).toFixed(4)}`
           : harrier.error || "disabled"
       )
     ),
     h(
       "tr",
       {},
-      h("td", {}, "TabbyAPI :8080"),
+      h("td", {}, "Upstream LLM"),
       h("td", { class: tabby.ok ? "ok-text" : "bad-text" }, tabby.ok ? "ok" : "fail"),
       cell(tabby.ok ? `${ms(tabby.latency_ms)} · ${tabby.model}` : tabby.error || "unreachable")
     ),
     h(
       "tr",
       {},
-      h("td", {}, "Hybrid search"),
+      h("td", {}, "4-Leg Hybrid Search"),
       h("td", { class: search.ok ? "ok-text" : "bad-text" }, search.ok ? "ok" : "fail"),
       cell(
         search.ok
-          ? `${ms(search.total_ms)} total · query ${ms(search.query_embed_ms)} · fts ${ms(search.fts_ms)} · trgm ${ms(search.trgm_ms)} · vector ${ms(search.vector_ms)} · ppr ${ms(search.ppr_ms)} · ${num(search.hits)} hits`
+          ? `${ms(search.total_ms)} total · embed ${ms(search.query_embed_ms)} · fts ${ms(search.fts_ms)} · trgm ${ms(search.trgm_ms)} · vec ${ms(search.vector_ms)} · ppr ${ms(search.ppr_ms)} · ${num(search.hits)} hits`
           : search.error || "failed"
       )
     ),
@@ -1321,19 +2961,17 @@ function diagnosticsView(data) {
 async function runDiagnostics() {
   const button = $("#run-diagnostics");
   button.disabled = true;
-  button.textContent = "Checking…";
   try {
     const data = await api("/v1/diagnostics", { method: "POST" });
-    openModal("Live self-check", diagnosticsView(data));
+    openModal("Live Self-Check", diagnosticsView(data));
   } catch (error) {
     report(error);
   } finally {
     button.disabled = false;
-    button.textContent = "Run Live Self-Check";
   }
 }
 
-// ── modal + theme + tabs ───────────────────────────────────────────────────
+// ── modal + theme + tabs + adaptive polling ────────────────────────────────
 
 function openModal(title, body) {
   const root = $("#modal-root");
@@ -1354,7 +2992,7 @@ function openModal(title, body) {
         "div",
         { class: "modal-head" },
         h("h2", { text: title }),
-        h("button", { onclick: close, "aria-label": "Close", title: "Close this dialog (Esc)" }, "×")
+        h("button", { onclick: close, "aria-label": "Close" }, "×")
       ),
       h("div", { class: "modal-body" }, body)
     )
@@ -1372,11 +3010,29 @@ function applyTheme(theme) {
   localStorage.setItem("sfoltire.theme", theme);
 }
 
+function activateTab(tabName) {
+  $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  $$(".tab").forEach((sec) => sec.classList.toggle("active", sec.id === "tab-" + tabName));
+  if (tabName === "sessions") {
+    refreshSessions().catch(report);
+    refreshBlocks().catch(report);
+  } else if (tabName === "truth") {
+    refreshTruth().catch(report);
+  } else if (tabName === "kbs") {
+    refreshKnowledgeBases().catch(report);
+  } else if (tabName === "compare") {
+    syncCompareProjectOptions();
+  } else if (tabName === "graph") {
+    syncGraphProjectOptions();
+    refreshGraph().catch(report);
+  } else if (tabName === "system") {
+    refreshSystem().catch(report);
+  }
+}
+
 async function refreshVisible() {
   if (document.hidden) return;
   await background(async () => {
-    // Health failure is the backoff signal, so it is awaited; the panel
-    // refreshes are independent and may fail without stopping the loop.
     await refreshStatus();
     const active = document.querySelector(".tab.active");
     const id = active ? active.id : "";
@@ -1386,18 +3042,27 @@ async function refreshVisible() {
       if (state.selectedSession) jobs.push(loadMessages(state.selectedSession, true));
     } else if (id === "tab-truth") {
       jobs.push(refreshTruth());
+    } else if (id === "tab-kbs") {
+      jobs.push(refreshKnowledgeBases());
+    } else if (id === "tab-graph") {
+      jobs.push(refreshGraph());
+    } else if (id === "tab-system") {
+      jobs.push(refreshSystem());
     } else if (
       id === "tab-search" &&
       state.searchActive &&
       state.lastSearch &&
       Date.now() - state.lastSearchAt >= REFRESH_MS.searchStale
     ) {
-      // Embedding + four DB legs are not free: don't re-run a search that is
-      // still fresh, and never re-run it from a hidden tab.
       jobs.push(executeSearch(state.lastSearch, true));
     }
     await Promise.allSettled(jobs);
   });
+}
+
+function nextPollDelay() {
+  const onSystem = $("#tab-system")?.classList.contains("active");
+  return isGatewayBusy() || onSystem ? REFRESH_MS.busy : REFRESH_MS.base;
 }
 
 function scheduleRefresh(delay) {
@@ -1423,12 +3088,10 @@ async function tick() {
   try {
     await refreshVisible();
     state.failures = 0;
-    scheduleRefresh(REFRESH_MS.base);
+    scheduleRefresh(nextPollDelay());
   } catch {
     state.failures = Math.min(state.failures + 1, 4);
-    scheduleRefresh(
-      Math.min(REFRESH_MS.max, REFRESH_MS.base * 2 ** state.failures)
-    );
+    scheduleRefresh(Math.min(REFRESH_MS.max, REFRESH_MS.base * 2 ** state.failures));
   } finally {
     refreshing = false;
   }
@@ -1445,11 +3108,32 @@ function stopAutoRefresh() {
 
 function wire() {
   applyTheme(state.theme);
+  applyI18n();
+  wireMiddleClickPan();
+  wireContextMenu();
   $("#auto-refresh").checked = state.auto;
 
   $("#toggle-theme").addEventListener("click", () => {
     applyTheme(state.theme === "dark" ? "light" : "dark");
   });
+
+  $("#lang-select").addEventListener("change", (ev) => {
+    state.lang = ev.target.value;
+    state.langSyncedOnce = true;
+    localStorage.setItem("sfoltire.lang", state.lang);
+    applyI18n();
+    renderSessions();
+    renderBlocks();
+    renderTruth();
+    renderKnowledgeBases();
+    renderSystem();
+    if ($("#tab-graph")?.classList.contains("active")) refreshGraph().catch(() => {});
+    api("/v1/settings", { method: "POST", body: JSON.stringify({ ui_lang: state.lang }) }).catch(() => {});
+  });
+
+  $("#open-settings").addEventListener("click", () => openSettingsModal().catch(report));
+  $("#sb-flags-btn").addEventListener("click", () => openSettingsModal().catch(report));
+  $("#activity-pill").addEventListener("click", () => activateTab("system"));
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && state.auto) scheduleRefresh(0);
@@ -1463,38 +3147,11 @@ function wire() {
   });
 
   $("#project-select").addEventListener("change", (event) => {
-    state.project = event.target.value;
-    state.selectedSession = "";
-    state.messages = [];
-    state.sigs = {};
-    localStorage.setItem("sfoltire.project", state.project);
-    $("#search-project").value = state.project;
-    renderMessages();
-    refreshSessions().catch(report);
-    refreshBlocks().catch(report);
-    refreshTruth().catch(report);
+    selectProject(event.target.value);
   });
 
   $$("#tabs button").forEach((button) => {
-    button.addEventListener("click", () => {
-      $$("#tabs button").forEach((other) => other.classList.toggle("active", other === button));
-      $$(".tab").forEach((tab) =>
-        tab.classList.toggle("active", tab.id === "tab-" + button.dataset.tab)
-      );
-      if (button.dataset.tab === "sessions") {
-        refreshSessions().catch(report);
-        refreshBlocks().catch(report);
-      } else if (button.dataset.tab === "truth") {
-        refreshTruth().catch(report);
-      } else if (
-        button.dataset.tab === "search" &&
-        state.searchActive &&
-        state.lastSearch &&
-        Date.now() - state.lastSearchAt >= REFRESH_MS.searchStale
-      ) {
-        executeSearch(state.lastSearch, true).catch(report);
-      }
-    });
+    button.addEventListener("click", () => activateTab(button.dataset.tab));
   });
 
   $("#refresh-sessions").addEventListener("click", () => refreshSessions().catch(report));
@@ -1504,9 +3161,7 @@ function wire() {
   $$("#msg-role-chips button").forEach((button) => {
     button.addEventListener("click", () => {
       state.msgRoleFilter = button.dataset.role || "";
-      $$("#msg-role-chips button").forEach((other) =>
-        other.classList.toggle("active", other === button)
-      );
+      $$("#msg-role-chips button").forEach((other) => other.classList.toggle("active", other === button));
       renderMessages();
     });
   });
@@ -1525,12 +3180,51 @@ function wire() {
   $("#generate-report").addEventListener("click", () => generateReport());
 
   $("#search-form").addEventListener("submit", runSearch);
-  $("#truth-filter").addEventListener("submit", (event) => {
-    event.preventDefault();
-    refreshTruth().catch(report);
+  $("#search-global").addEventListener("change", (ev) => {
+    const projInput = $("#search-project");
+    if (projInput) projInput.disabled = ev.target.checked;
+  });
+  $("#clear-search").addEventListener("click", clearSearchView);
+  $("#truth-apply-filter").addEventListener("click", () => refreshTruth().catch(report));
+  $("#truth-status").addEventListener("change", () => refreshTruth().catch(report));
+  ["#truth-subject", "#truth-limit"].forEach((sel) => {
+    const el = $(sel);
+    if (el) {
+      el.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          refreshTruth().catch(report);
+        }
+      });
+    }
   });
   $("#refresh-truth").addEventListener("click", () => refreshTruth().catch(report));
+  $("#preset-live-pin").addEventListener("click", () => {
+    $("#report-predicate").value = "pin";
+    $("#report-status").value = "VERIFIED_TRUE";
+    if (!$("#report-subject").value.trim()) $("#report-subject").value = currentProject() || "global";
+    $("#report-value").focus();
+  });
   $("#report-form").addEventListener("submit", submitFact);
+
+  $("#refresh-kbs").addEventListener("click", () => refreshKnowledgeBases().catch(report));
+  $("#reset-db").addEventListener("click", () => resetEntireDb().catch(report));
+  $("#kb-form").addEventListener("submit", submitKbForm);
+  $("#cmp-kb-a").addEventListener("change", () => loadCompareSessions("a").catch(report));
+  $("#cmp-kb-b").addEventListener("change", () => loadCompareSessions("b").catch(report));
+  $("#run-compare").addEventListener("click", () => runCompare());
+  $("#clear-compare").addEventListener("click", clearCompareView);
+
+  $("#graph-kb-select").addEventListener("change", () => refreshGraph().catch(report));
+  $("#refresh-graph").addEventListener("click", () => refreshGraph().catch(report));
+  $("#build-doc-graph").addEventListener("click", () => {
+    const proj = $("#graph-kb-select")?.value || currentProject();
+    if (proj) triggerDocGraph(proj).catch(report);
+  });
+  $("#rebuild-ast-graph").addEventListener("click", () => rebuildAstGraphForSelection().catch(report));
+
+  $("#refresh-system").addEventListener("click", () => refreshSystem().catch(report));
+  $("#reembed-all-1024").addEventListener("click", () => triggerReembed("*").catch(report));
 }
 
 function boot() {

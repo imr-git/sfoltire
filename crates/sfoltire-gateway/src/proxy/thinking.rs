@@ -16,12 +16,27 @@ pub fn apply_thinking_off(cfg: &Config, body: &mut Value) {
         ThinkingToggleMode::Tabby => {
             body["enable_thinking"] = json!(false);
             body["reasoning_effort"] = json!("off");
+            if let Some(kw) = body
+                .get_mut("chat_template_kwargs")
+                .and_then(Value::as_object_mut)
+            {
+                kw.insert("enable_thinking".to_string(), json!(false));
+                kw.insert("reasoning_effort".to_string(), json!("off"));
+            }
         }
         ThinkingToggleMode::LlamaCpp => {
             // Qwen templates on llama-server only honour the flag inside
             // `chat_template_kwargs`; `reasoning_effort` at the root is
             // silently discarded, so send both and let each build pick.
-            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            if let Some(kw) = body
+                .get_mut("chat_template_kwargs")
+                .and_then(Value::as_object_mut)
+            {
+                kw.insert("enable_thinking".to_string(), json!(false));
+                kw.remove("reasoning_effort");
+            } else {
+                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            }
             body["reasoning_effort"] = json!("none");
         }
         ThinkingToggleMode::OpenAiEffort => {

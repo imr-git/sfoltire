@@ -1,0 +1,40 @@
+---
+name: sfoltire
+description: Use sfoltire MCP for folded-context surgical/batch recall (`mem:id`), 4-leg hybrid RAG (`search_hybrid`), and multi-agent Blackboard truth tracking (`CLAIMED`/`VERIFIED_TRUE`/`FALSIFIED`/`STALE`).
+---
+
+# sfoltire Protocol
+
+## 1. DeLoop & Surgical/Batch Recall (`recall_memory`)
+- Never re-read a file via `read`/`cat` when `[folded:<kind> ... -> mem:<id>]` is in context.
+- Trust preserved symbol/anomaly lines in the stub first. Call `recall_memory` **only** for omitted details:
+  - Surgical filter: `recall_memory({ mem_id: "mem:...", grep: "CycleSentinel" })` (±2 lines) or `{ mem_id, line_start: 120, line_end: 160 }`.
+  - Batch recall (1 round-trip): `recall_memory({ mem_id: "mem:a,mem:b,mem:c", max_chars: 1200 })`.
+  - Full raw block: omit `grep`, line range, and `max_chars` only when exact content is needed.
+- Inspect any tail `[recall_hint: ... -> mem:<id>]` before searching elsewhere.
+
+## 2. 4-Leg Hybrid RAG (`list_projects`, `upsert_project`, `search_hybrid`)
+- Call `list_projects()` once if the target Knowledge Base (`project`) is unknown.
+- To create/isolate a new KB (workspace or docs), call `upsert_project({ project: "slug", title: "...", root_path: "/abs/dir", index_root: true, activate: true })` (or pass `documents: [{ title, content }]`). `activate: true` binds the proxy and MCP default to that KB cleanly.
+- Run `search_hybrid({ query, project, top_k: 6, source_kinds, path_prefix })` (FTS `english`+`simple` + trigrams + dense vectors + graph PPR). Pass `project: "*"` for global cross-KB search; pass `exclude_session_folds: false` to include folded chat history (`think`/`tool`/`bash`/`read`).
+- Hits marked `STALE`, `SUPERSEDED`, or `FALSIFIED` are outdated; rely on `truth_facts` returned alongside hits or re-verify on disk.
+
+## 3. Multi-Agent Blackboard (`truth_query`, `report_fact`, `blackboard_stats`)
+- **Read first:** Call `truth_query({ project, status: "VERIFIED_TRUE" })` (or `{ subject: "entity_or_path" }`; pass `full: true` only when full large JSON values are needed in list mode) before assuming ports, flags, schemas, or invariants.
+  - Tail `[truth_ledger (...)]` notes override older turns.
+  - If `current` is absent and `stale_fact` exists, a dependent file changed on disk: re-verify.
+- **Write discipline (`report_fact`):**
+  - Untested hypothesis/edit -> `truth_status: "CLAIMED"`, `author_agent` (`"pi"`, `"opencode"`, `"hermes"`), `author_model`, `depends_on_paths`.
+  - Proven (`exit 0` test/build/probe) -> `"VERIFIED_TRUE"` (supersedes prior truth) or `"FALSIFIED"`, with `evidence_ref`.
+  - Live tail pin / watchdog datum -> `predicate: "pin"` or `"live_<name>"` with `"VERIFIED_TRUE"` (0% prefix-cache invalidation).
+- **Audit parallel work:** `blackboard_stats({ project })`.
+
+## 4. Pi `codemode` Batch Pattern
+```js
+const parse = (r) => JSON.parse(r.content[0].text);
+const [ledger, hits] = await Promise.all([
+  mcp__sfoltire__truth_query({ project: "sfoltire" }).then(parse),
+  mcp__sfoltire__search_hybrid({ query: "CycleSentinel", top_k: 5 }).then(parse),
+]);
+return { ledger, hits };
+```

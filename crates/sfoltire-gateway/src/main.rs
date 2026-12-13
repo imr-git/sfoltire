@@ -136,6 +136,7 @@ enum Command {
 
 #[tokio::main]
 async fn main() {
+    load_dotenv_if_present();
     let cli = Cli::parse();
     let is_mcp = matches!(cli.command, Command::Mcp);
     init_tracing(&cli.log, is_mcp);
@@ -144,6 +145,27 @@ async fn main() {
         tracing::error!(error = %e, "sfoltire failed");
         eprintln!("sfoltire: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Load `.env` from the current directory, or fall back to `.env` alongside the
+/// binary / repository root when `sfoltire mcp` is spawned from another CWD.
+/// Existing environment variables always take precedence.
+fn load_dotenv_if_present() {
+    if dotenvy::dotenv().is_ok() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent();
+        for _ in 0..4 {
+            let Some(d) = dir else { break };
+            let candidate = d.join(".env");
+            if candidate.is_file() {
+                let _ = dotenvy::from_path(&candidate);
+                break;
+            }
+            dir = d.parent();
+        }
     }
 }
 
@@ -294,7 +316,7 @@ async fn run(cli: Cli) -> Result<(), GatewayError> {
         }
 
         Command::Mcp => {
-            let gateway = Gateway::connect(cfg.clone()).await?;
+            let gateway = Gateway::connect_mcp(cfg.clone()).await?;
             store::migrate(&gateway.pool).await?;
             let service = SfoltireMcp::new(gateway)
                 .serve(rmcp::transport::stdio())
@@ -328,6 +350,7 @@ async fn run(cli: Cli) -> Result<(), GatewayError> {
                     }),
                     path_prefix,
                     include_ppr: !no_ppr,
+                    exclude_session_folds: false,
                 })
                 .await?;
 

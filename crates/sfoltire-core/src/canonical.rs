@@ -436,11 +436,12 @@ pub fn summarize_json_array(input: &str, budget: usize) -> Option<String> {
         schema_text.push_str(", …");
     }
 
+    let candidate_pks = detect_candidate_pk_keys(&objects, &schema);
     let detected = detect_json_anomalies(&objects);
     let anomalies: Vec<String> = detected
         .into_iter()
         .take(2)
-        .map(|(obj, extra_keys)| anomaly_snippet(obj, &extra_keys))
+        .map(|(index, obj, extra_keys)| anomaly_snippet(index, obj, &candidate_pks, &extra_keys))
         .collect();
 
     let snippet = |value: &Value| compact_json(value, 100);
@@ -469,6 +470,60 @@ pub fn summarize_json_array(input: &str, budget: usize) -> Option<String> {
     Some(out)
 }
 
+/// Statistically detect candidate primary-key columns in `O(N)` without
+/// relying on English key names: any short scalar column present in >= 90% of
+/// rows whose values are >= 98% distinct across the array (e.g. `case: 0..199`,
+/// `seq`, `run_id`, `pedido_id`, `编号`) acts as a natural row identifier.
+fn detect_candidate_pk_keys(
+    objects: &[&serde_json::Map<String, Value>],
+    schema: &[String],
+) -> Vec<String> {
+    let n = objects.len();
+    if n < 4 {
+        return Vec::new();
+    }
+    let mut pks = Vec::new();
+    for key in schema {
+        let mut present = 0usize;
+        let mut distinct: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(n);
+        let mut valid_scalar = true;
+        for obj in objects {
+            let Some(val) = obj.get(key) else {
+                continue;
+            };
+            match val {
+                Value::Number(num) => {
+                    // Floating-point metrics (latencies, ratios) can happen to
+                    // be unique in small samples; integer/string keys are true
+                    // row identifiers.
+                    if num.as_i64().is_none() && num.as_u64().is_none() {
+                        valid_scalar = false;
+                        break;
+                    }
+                    present += 1;
+                    distinct.insert(num.to_string());
+                }
+                Value::String(s) if !s.is_empty() && s.len() <= 48 => {
+                    present += 1;
+                    distinct.insert(s.clone());
+                }
+                _ => {
+                    valid_scalar = false;
+                    break;
+                }
+            }
+        }
+        if valid_scalar && present * 10 >= n * 9 && distinct.len() * 100 >= present * 98 {
+            pks.push(key.clone());
+            if pks.len() >= 2 {
+                break;
+            }
+        }
+    }
+    pks
+}
+
 /// Detect anomalous objects in a homogeneous JSON object array using:
 ///   1. existing keyword/key-name anomaly signals,
 ///   2. numeric column outliers (high >= 3x median & above Tukey upper fence, or
@@ -480,7 +535,7 @@ pub fn summarize_json_array(input: &str, budget: usize) -> Option<String> {
 /// surface ahead of incidental single-field blips.
 fn detect_json_anomalies<'a>(
     objects: &[&'a serde_json::Map<String, Value>],
-) -> Vec<(&'a serde_json::Map<String, Value>, Vec<String>)> {
+) -> Vec<(usize, &'a serde_json::Map<String, Value>, Vec<String>)> {
     let n = objects.len();
     if n == 0 {
         return Vec::new();
@@ -596,7 +651,9 @@ fn detect_json_anomalies<'a>(
         }
     }
     hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.index.cmp(&b.index)));
-    hits.into_iter().map(|h| (h.object, h.extra)).collect()
+    hits.into_iter()
+        .map(|h| (h.index, h.object, h.extra))
+        .collect()
 }
 
 /// One-line JSON for a summary snippet, capped without splitting UTF-8.
@@ -614,13 +671,28 @@ fn compact_json(value: &Value, max_chars: usize) -> String {
     out
 }
 
-fn anomaly_snippet(object: &serde_json::Map<String, Value>, extra_keys: &[String]) -> String {
-    // Keep the fields that explain the failure (and a short id for
-    // traceability) before the budget cut, so a long sibling field cannot push
-    // the message out of the summary.
+fn anomaly_snippet(
+    index: usize,
+    object: &serde_json::Map<String, Value>,
+    candidate_pks: &[String],
+    extra_keys: &[String],
+) -> String {
+    // Preserve statistically detected primary-key columns first (language- and
+    // schema-agnostic, e.g. `case`, `seq`, `pedido_id`, `编号`), followed by
+    // common identifier/status fields and anomalous value columns.
     let mut picked = serde_json::Map::new();
+    for key in candidate_pks {
+        if let Some(value) = object.get(key) {
+            picked.insert(key.clone(), value.clone());
+        }
+    }
     for key in [
         "id",
+        "case",
+        "index",
+        "idx",
+        "seq",
+        "step",
         "name",
         "node",
         "host",
@@ -672,9 +744,19 @@ fn anomaly_snippet(object: &serde_json::Map<String, Value>, extra_keys: &[String
         }
     }
     if picked.is_empty() {
-        return compact_json(&Value::Object(object.clone()), 100);
+        return format!(
+            "@{index}:{}",
+            compact_json(&Value::Object(object.clone()), 100)
+        );
     }
-    compact_json(&Value::Object(picked), 140)
+    if candidate_pks.is_empty()
+        && !["id", "case", "index", "idx", "seq", "step"]
+            .iter()
+            .any(|k| picked.contains_key(*k))
+    {
+        picked.insert("_idx".to_string(), Value::from(index));
+    }
+    compact_json(&Value::Object(picked), 160)
 }
 
 fn is_anomalous(object: &serde_json::Map<String, Value>) -> bool {
@@ -922,5 +1004,52 @@ mod tests {
         assert!(summary.contains("anomalies="), "got {summary}");
         assert!(summary.contains("canary-broken"), "got {summary}");
         assert!(!summary.contains("\"id\":0") || summary.contains("head={\"id\":0"));
+    }
+
+    #[test]
+    fn preserves_arbitrary_primary_key_columns_like_case_or_multilingual_ids() {
+        let rows: Vec<String> = (0..200)
+            .map(|i| {
+                let (node, status, lat) = if i == 142 {
+                    ("shard-7b".to_string(), "degraded", 9840)
+                } else {
+                    (format!("shard-{:02}", i % 16), "healthy", 10 + (i % 70))
+                };
+                format!(
+                    r#"{{"case":{i},"pedido_id":"P-{i:04}","node":"{node}","status":"{status}","latency_ms":{lat}}}"#
+                )
+            })
+            .collect();
+        let raw = format!("[{}]", rows.join(","));
+        let summary = summarize_json_array(&raw, 400).expect("array should be crushed");
+        assert!(summary.contains("\"case\":142"), "got {summary}");
+        assert!(
+            summary.contains("\"pedido_id\":\"P-0142\""),
+            "got {summary}"
+        );
+        assert!(summary.contains("\"node\":\"shard-7b\""), "got {summary}");
+        assert!(summary.contains("\"status\":\"degraded\""), "got {summary}");
+        assert!(summary.contains("9840"), "got {summary}");
+    }
+
+    #[test]
+    fn injects_row_index_when_array_has_no_unique_key_column() {
+        let rows: Vec<String> = (0..50)
+            .map(|i| {
+                let (status, lat) = if i == 33 {
+                    ("degraded", 9100)
+                } else {
+                    ("healthy", 25 + (i % 8))
+                };
+                format!(
+                    r#"{{"group":"workers","status":"{status}","latency_ms":{lat},"pad":"{}"}}"#,
+                    "z".repeat(45)
+                )
+            })
+            .collect();
+        let raw = format!("[{}]", rows.join(","));
+        let summary = summarize_json_array(&raw, 400).expect("array should be crushed");
+        assert!(summary.contains("\"_idx\":33"), "got {summary}");
+        assert!(summary.contains("9100"), "got {summary}");
     }
 }

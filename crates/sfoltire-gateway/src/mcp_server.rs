@@ -1,41 +1,102 @@
-//! MCP server (stdio) exposing the memory system to agent runtimes.
+//! MCP server (stdio) exposing the memory system and multi-agent Blackboard to
+//! agent runtimes (`OpenCode`, `Pi` / `codemode`, `Hermes`, `Claude Code`, etc.).
 //!
-//! Four tools, each a thin wrapper over the same `Gateway` calls the HTTP API
-//! uses:
+//! Six focused tools, engineered for minimum token overhead:
 //!
 //! | tool | purpose |
 //! |---|---|
-//! | `recall_memory` | fetch a folded block verbatim by `mem_id` |
-//! | `search_hybrid` | four-way hybrid retrieval with per-signal scores |
-//! | `truth_query` | current belief + history from the epistemic ledger |
-//! | `report_fact` | verify/falsify/claim a fact |
+//! | `recall_memory` | expand 1 or comma-separated `mem:id` blocks (full or surgical `grep`/line slice) |
+//! | `search_hybrid` | 4-leg hybrid retrieval (FTS english+simple + trigram + dense vector + PPR + Truth Ledger) |
+//! | `truth_query` | query Blackboard by `subject` or list active project ledger (`subject` optional / `"*"`, `status` filter) |
+//! | `report_fact` | write `CLAIMED` / `VERIFIED_TRUE` / `FALSIFIED` / `pin` to the Blackboard |
+//! | `list_projects` | list Knowledge Bases with block/embedding/edge/truth counters |
+//! | `blackboard_stats` | multi-agent Blackboard telemetry & cross-agent verification metrics |
 //!
-//! Run it with `sfoltire-gateway mcp`; it speaks JSON-RPC over stdin/stdout and
-//! logs to stderr only, which is the transport contract MCP clients expect.
+//! Design choices for token efficiency:
+//! * Returns `CallToolResult::success(vec![ContentBlock::text(...)])` rather than
+//!   `rmcp::Json<T>`: suppresses ~2,350 tokens of redundant `outputSchema` in
+//!   `tools/list` and avoids serialising every tool response twice
+//!   (`content[0].text` + `structuredContent`).
+//! * Strips redundant JSON-Schema noise (`$schema`, `"default": null`, Rust-only
+//!   `uint`/`float` format tags) from `inputSchema` while preserving full client
+//!   validator compatibility (both omitted keys and explicit `null`).
+//! * Declares MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`,
+//!   `idempotentHint`, `openWorldHint`) so harnesses auto-approve read calls.
+//! * Deduplicates AST chunk summaries, omits empty/default fields, rounds RRF
+//!   floats to 4 decimals, and caps wildcard `truth_query` previews so large
+//!   stored JSON values never flood cold-start context.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use chrono::SecondsFormat;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{ServerCapabilities, ServerConfig};
-use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, Json, ServerHandler};
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, ServerCapabilities, ServerConfig};
+use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::db::introspect;
 use crate::db::models::{NewFact, SearchHit, TruthFact};
 use crate::service::SearchRequest;
 use crate::Gateway;
 
+/// Cap applied to each fact's `value` in wildcard (`subject="*"`/omitted)
+/// ledger listings unless `full=true`, preventing multi-KB JSON blobs from
+/// flooding cold-start context. Specific `subject` queries always return the
+/// full un-truncated `value`.
+const WILDCARD_FACT_VALUE_MAX_CHARS: usize = 180;
+
+/// Maximum blocks recalled in a single comma-separated `recall_memory` batch.
+const MAX_BATCH_RECALL_IDS: usize = 25;
+
 #[derive(Clone)]
 pub struct SfoltireMcp {
     gateway: Gateway,
-    #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
 }
 
 impl SfoltireMcp {
     pub fn new(gateway: Gateway) -> Self {
+        let mut tool_router = Self::tool_router();
+        for route in tool_router.map.values_mut() {
+            compact_input_schema(&mut route.attr.input_schema);
+        }
         Self {
             gateway,
-            tool_router: Self::tool_router(),
+            tool_router,
+        }
+    }
+}
+
+/// Strip `schemars` boilerplate (`$schema`, `"default": null`, Rust `uint`/`float`
+/// format hints) from an MCP `inputSchema` without altering accepted JSON types.
+pub fn compact_input_schema(schema: &mut Arc<JsonObject>) {
+    let obj = Arc::make_mut(schema);
+    obj.remove("$schema");
+    if obj
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        obj.remove("required");
+    }
+    if let Some(Value::Object(props)) = obj.get_mut("properties") {
+        for prop in props.values_mut() {
+            if let Value::Object(p) = prop {
+                if p.get("default").is_some_and(Value::is_null) {
+                    p.remove("default");
+                }
+                if p.get("format").and_then(Value::as_str).is_some_and(|fmt| {
+                    matches!(fmt, "uint" | "uint32" | "uint64" | "float" | "double")
+                }) {
+                    p.remove("format");
+                    if p.get("minimum").and_then(Value::as_i64) == Some(0) {
+                        p.remove("minimum");
+                    }
+                }
+            }
         }
     }
 }
@@ -44,174 +105,504 @@ fn internal(e: crate::GatewayError) -> ErrorData {
     ErrorData::internal_error(e.to_string(), None)
 }
 
-// ── tool inputs ─────────────────────────────────────────────────────────────
+fn json_result<T: Serialize>(payload: &T) -> Result<CallToolResult, ErrorData> {
+    let text = serde_json::to_string(payload)
+        .map_err(|e| ErrorData::internal_error(format!("json serialize failed: {e}"), None))?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+fn round4_opt(v: Option<f64>) -> Option<f64> {
+    v.map(round4)
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_one_f32(v: &f32) -> bool {
+    (*v - 1.0).abs() < f32::EPSILON
+}
+
+fn is_default_evidence_type(s: &str) -> bool {
+    s.is_empty() || s == "mcp"
+}
+
+/// Normalize `mem:1a2b...` so callers passing bare 16-hex ids still succeed.
+pub fn normalize_mem_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("mem:") || trimmed.starts_with("code:") {
+        trimmed.to_string()
+    } else if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        format!("mem:{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Parse one or more comma/whitespace-separated `mem_id` tokens, preserving
+/// order and deduplicating up to `MAX_BATCH_RECALL_IDS`.
+pub fn parse_mem_ids(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ' ', '\n', '\t']) {
+        let norm = normalize_mem_id(part);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+            if out.len() >= MAX_BATCH_RECALL_IDS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Compact large JSON values in wildcard ledger listings so cold-start
+/// `truth_query({})` calls stay concise.
+pub fn compact_fact_value(val: &Value, max_chars: usize) -> Value {
+    let Ok(serialized) = serde_json::to_string(val) else {
+        return val.clone();
+    };
+    if serialized.chars().count() <= max_chars {
+        return val.clone();
+    }
+    let head = sfoltire_core::truncate_chars(&serialized, max_chars);
+    Value::String(format!(
+        "{head}… (+{}c)",
+        serialized.len().saturating_sub(head.len())
+    ))
+}
+
+/// Apply surgical `grep`, 1-based `[line_start, line_end]`, and `max_chars`
+/// slicing to a recalled block so agents can inspect specific lines without
+/// pulling tens of kilobytes back into context.
+pub fn slice_recalled_content(
+    raw: &str,
+    block_line_start: i32,
+    line_start: Option<usize>,
+    line_end: Option<usize>,
+    grep: Option<&str>,
+    max_chars: Option<usize>,
+) -> (String, usize, usize, bool) {
+    let all_lines: Vec<&str> = raw.lines().collect();
+    let total_lines = all_lines.len();
+    let total_chars = raw.len();
+    let base_line = block_line_start.max(1) as usize;
+
+    let needle = grep.map(str::trim).filter(|s| !s.is_empty());
+    let has_range = line_start.is_some() || line_end.is_some();
+
+    let (mut selected, mut truncated) = if !has_range && needle.is_none() {
+        (raw.to_string(), false)
+    } else {
+        let lo_line = line_start.unwrap_or(base_line).max(base_line);
+        let hi_line = line_end.unwrap_or(usize::MAX).max(lo_line);
+        let start_idx = lo_line.saturating_sub(base_line).min(total_lines);
+        let end_idx = if hi_line == usize::MAX {
+            total_lines
+        } else {
+            (hi_line.saturating_sub(base_line) + 1).min(total_lines)
+        };
+
+        if let Some(pat) = needle {
+            let pat_low = pat.to_ascii_lowercase();
+            let mut keep_indices = BTreeSet::new();
+            for (idx, line) in all_lines.iter().enumerate().take(end_idx).skip(start_idx) {
+                if line.to_ascii_lowercase().contains(&pat_low) {
+                    let ctx_lo = idx.saturating_sub(2).max(start_idx);
+                    let ctx_hi = (idx + 2).min(end_idx.saturating_sub(1));
+                    for c in ctx_lo..=ctx_hi {
+                        keep_indices.insert(c);
+                    }
+                }
+            }
+            let is_partial = keep_indices.len() < total_lines;
+            let mut buf = String::new();
+            let mut prev: Option<usize> = None;
+            for idx in keep_indices {
+                if let Some(p) = prev {
+                    if idx > p + 1 {
+                        buf.push_str("...\n");
+                    }
+                }
+                let lineno = base_line + idx;
+                buf.push_str(&format!("L{lineno}: {}\n", all_lines[idx]));
+                prev = Some(idx);
+            }
+            if buf.ends_with('\n') {
+                buf.pop();
+            }
+            (buf, is_partial)
+        } else {
+            let mut buf = String::new();
+            for (offset, line) in all_lines[start_idx..end_idx].iter().enumerate() {
+                if offset > 0 {
+                    buf.push('\n');
+                }
+                let lineno = base_line + start_idx + offset;
+                buf.push_str(&format!("L{lineno}: {line}"));
+            }
+            (buf, (end_idx - start_idx) < total_lines)
+        }
+    };
+
+    if let Some(cap) = max_chars.filter(|&c| c > 0) {
+        if selected.len() > cap {
+            selected = format!("{}…", sfoltire_core::truncate_chars(&selected, cap));
+            truncated = true;
+        }
+    }
+
+    (selected, total_lines, total_chars, truncated)
+}
+
+// ── tool inputs (kept concise for minimal inputSchema tokens) ───────────────
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RecallInput {
-    #[schemars(
-        description = "memory id, e.g. mem:1a2b3c4d5e6f7a8b (as returned by search_hybrid)"
-    )]
+    #[schemars(description = "Block id (or comma-separated ids, e.g. \"mem:a,mem:b\")")]
     pub mem_id: String,
+    #[serde(default)]
+    #[schemars(description = "Case-insensitive filter returning matches ±2 lines")]
+    pub grep: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "1-based start line")]
+    pub line_start: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "1-based inclusive end line")]
+    pub line_end: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Max chars per block")]
+    pub max_chars: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SearchInput {
-    #[schemars(description = "natural-language or code query")]
+    #[schemars(description = "Natural-language, symbol, or code query")]
     pub query: String,
-    #[schemars(description = "project namespace; defaults to the gateway's configured project")]
+    #[serde(default)]
+    #[schemars(
+        description = "KB slug or \"*\" for global cross-KB search (defaults to active KB)"
+    )]
     pub project: Option<String>,
-    #[schemars(description = "maximum hits (1-100, default 10)")]
+    #[serde(default)]
+    #[schemars(description = "Max hits (1-50, default 8)")]
     pub top_k: Option<usize>,
-    #[schemars(description = "restrict to memory kinds: read, bash, think, prose, tool, folded")]
+    #[serde(default)]
+    #[schemars(description = "Filter kinds: read, bash, think, prose, tool")]
     pub source_kinds: Option<Vec<String>>,
-    #[schemars(description = "restrict to paths starting with this prefix")]
+    #[serde(default)]
+    #[schemars(description = "Path prefix filter")]
     pub path_prefix: Option<String>,
-    #[schemars(description = "include Personalized PageRank over the code graph (default true)")]
+    #[serde(default)]
+    #[schemars(description = "Include graph PPR (default true)")]
     pub include_ppr: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Omit ephemeral session scratchpad folds (think/tool)")]
+    pub exclude_session_folds: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TruthQueryInput {
-    #[schemars(description = "subject, usually a path, symbol or entity name")]
-    pub subject: String,
-    #[schemars(description = "predicate; omit to return every predicate for the subject")]
+    #[serde(default)]
+    #[schemars(description = "Subject entity/path; omit or \"*\" to list project facts")]
+    pub subject: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional predicate filter")]
     pub predicate: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Filter status: VERIFIED_TRUE, CLAIMED, STALE, FALSIFIED, SUPERSEDED, or \"*\""
+    )]
+    pub status: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Max facts in list mode (default 10, max 100)")]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Return full untruncated JSON values in list mode")]
+    pub full: Option<bool>,
+    #[serde(default)]
     pub project: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ReportFactInput {
     pub subject: String,
+    #[schemars(description = "Predicate (\"pin\" or \"live_*\" injects at prompt tail)")]
     pub predicate: String,
-    #[schemars(description = "arbitrary JSON value the fact asserts")]
+    #[schemars(description = "JSON value asserted")]
     pub value: Value,
-    pub project: Option<String>,
-    #[schemars(description = "VERIFIED_TRUE (default), FALSIFIED or CLAIMED")]
+    #[serde(default)]
+    #[schemars(description = "CLAIMED, VERIFIED_TRUE (default), or FALSIFIED")]
     pub truth_status: Option<String>,
-    #[schemars(description = "paths this fact depends on; changing them marks it STALE")]
+    #[serde(default)]
+    #[schemars(description = "Files anchoring this fact; edits mark it STALE")]
     pub depends_on_paths: Option<Vec<String>>,
+    #[serde(default)]
     pub evidence_type: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Command, test, or mem:id proving the fact")]
     pub evidence_ref: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Caller id (e.g. pi, opencode, hermes)")]
+    pub author_agent: Option<String>,
+    #[serde(default)]
+    pub author_model: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f32>,
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
-// ── tool outputs ────────────────────────────────────────────────────────────
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BlackboardInput {
+    #[serde(default)]
+    pub project: Option<String>,
+}
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct McpDocInput {
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UpsertProjectMcpInput {
+    #[schemars(description = "KB slug (e.g. \"demo2-snowglobe\")")]
+    pub project: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "code | docs | chat | mixed")]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Workspace root directory; auto-routes proxy turns touching files under it"
+    )]
+    pub root_path: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Index root_path files now (requires allowed root)")]
+    pub index_root: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Inline docs to chunk, graph-link, and embed")]
+    pub documents: Option<Vec<McpDocInput>>,
+    #[serde(default)]
+    #[schemars(description = "Set true to make this the active default KB for proxy + MCP")]
+    pub activate: Option<bool>,
+}
+
+// ── compact tool outputs (skip empty/null fields to save response tokens) ───
+
+#[derive(Debug, Serialize)]
 pub struct RecalledBlock {
     pub mem_id: String,
     pub project: String,
     pub source_kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub symbol: String,
+    #[serde(skip_serializing_if = "is_zero_i32")]
     pub line_start: i32,
+    #[serde(skip_serializing_if = "is_zero_i32")]
     pub line_end: i32,
-    pub folded_summary: String,
-    pub raw_content: String,
-    pub priority: f32,
+    pub total_lines: usize,
+    pub total_chars: usize,
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    pub content: String,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize)]
+pub struct BatchRecallOutput {
+    pub count: usize,
+    pub blocks: Vec<RecalledBlock>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Hit {
     pub mem_id: String,
-    pub project: String,
     pub source_kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub symbol: String,
+    #[serde(skip_serializing_if = "is_zero_i32")]
     pub line_start: i32,
+    #[serde(skip_serializing_if = "is_zero_i32")]
     pub line_end: i32,
-    pub folded_summary: String,
-    pub excerpt: String,
     pub score: f64,
     pub signals: SignalsOut,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truth_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truth_note: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    pub excerpt: String,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize)]
 pub struct SignalsOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fts: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trgm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub vector: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ppr: Option<f64>,
-    pub rrf: f64,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize)]
 pub struct SearchOutput {
-    pub query: String,
     pub project: String,
     pub count: usize,
     pub hits: Vec<Hit>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub truth_facts: Vec<Fact>,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize)]
+pub struct ProjectInfo {
+    pub project: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub source_kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub root_path: String,
+    pub blocks: i64,
+    pub embeddings: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub edges: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub truth_facts: i64,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectsOutput {
+    pub count: usize,
+    pub projects: Vec<ProjectInfo>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Fact {
     pub id: i64,
-    pub project: String,
     pub subject: String,
     pub predicate: String,
     pub value: Value,
     pub truth_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supersedes_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub depends_on_paths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "is_default_evidence_type")]
     pub evidence_type: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub evidence_ref: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub author_agent: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub author_model: String,
+    #[serde(skip_serializing_if = "is_one_f32")]
+    pub confidence: f32,
     pub valid_from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub invalidated_at: Option<String>,
-    pub created_at: String,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize)]
 pub struct TruthOutput {
     pub project: String,
     pub subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub current: Option<Fact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_fact: Option<Fact>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Fact>,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize)]
 pub struct ReportOutput {
     pub fact: Fact,
 }
 
 impl From<SearchHit> for Hit {
     fn from(hit: SearchHit) -> Self {
+        let trimmed_summary = hit.folded_summary.trim();
+        // Suppress AST chunk header summaries (`function foo — path:10-20`) when
+        // `symbol`, `path`, and line spans are already present on `Hit`; preserve
+        // structured `[json_array ...]` / `[terminal ...]` anomaly summaries.
+        let redundant_ast_header = !hit.path.is_empty()
+            && !hit.symbol.is_empty()
+            && !trimmed_summary.starts_with('[')
+            && trimmed_summary.contains(&hit.path);
+        let summary = if trimmed_summary == hit.excerpt.trim() || redundant_ast_header {
+            String::new()
+        } else {
+            hit.folded_summary
+        };
         Self {
             mem_id: hit.mem_id,
-            project: hit.project,
             source_kind: hit.source_kind,
             path: hit.path,
             symbol: hit.symbol,
             line_start: hit.line_start,
             line_end: hit.line_end,
-            folded_summary: hit.folded_summary,
-            excerpt: hit.excerpt,
-            score: hit.score,
+            score: round4(hit.score),
             signals: SignalsOut {
-                fts: hit.signals.fts,
-                trgm: hit.signals.trgm,
-                vector: hit.signals.vector,
-                ppr: hit.signals.ppr,
-                rrf: hit.signals.rrf,
+                fts: round4_opt(hit.signals.fts),
+                trgm: round4_opt(hit.signals.trgm),
+                vector: round4_opt(hit.signals.vector),
+                ppr: round4_opt(hit.signals.ppr),
             },
+            truth_status: hit.truth_status,
+            truth_note: hit.truth_note,
+            summary,
+            excerpt: hit.excerpt,
         }
     }
 }
 
 impl From<TruthFact> for Fact {
     fn from(f: TruthFact) -> Self {
+        let deps = f.depends_on_paths.filter(|d| !d.is_empty());
         Self {
             id: f.id,
-            project: f.project,
             subject: f.subject,
             predicate: f.predicate,
             value: f.value_json,
             truth_status: f.truth_status,
             supersedes_id: f.supersedes_id,
-            depends_on_paths: f.depends_on_paths,
+            depends_on_paths: deps,
             evidence_type: f.evidence_type,
             evidence_ref: f.evidence_ref,
-            valid_from: f.valid_from.to_rfc3339(),
-            invalidated_at: f.invalidated_at.map(|d| d.to_rfc3339()),
-            created_at: f.created_at.to_rfc3339(),
+            author_agent: f.author_agent,
+            author_model: f.author_model,
+            confidence: f.confidence,
+            valid_from: f.valid_from.to_rfc3339_opts(SecondsFormat::Secs, true),
+            invalidated_at: f
+                .invalidated_at
+                .map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true)),
         }
     }
 }
@@ -221,104 +612,278 @@ impl From<TruthFact> for Fact {
 #[tool_router]
 impl SfoltireMcp {
     #[tool(
-        description = "Fetch a folded memory block by its mem_id, byte-for-byte. Use it when a context stub says `[folded:... -> mem:xxxxxxxxxxxxxxxx]` and the raw content matters again."
+        description = "Expand 1 or comma-separated `[folded:... -> mem:id]` blocks. Pass `grep`, `line_start`/`line_end`, or `max_chars` to fetch only needed lines.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn recall_memory(
         &self,
         Parameters(input): Parameters<RecallInput>,
-    ) -> Result<Json<RecalledBlock>, ErrorData> {
-        let block = self
-            .gateway
-            .recall(&input.mem_id)
-            .await
-            .map_err(internal)?
-            .ok_or_else(|| {
-                ErrorData::internal_error(format!("memory block {} not found", input.mem_id), None)
-            })?;
-        Ok(Json(RecalledBlock {
-            mem_id: block.mem_id,
-            project: block.project,
-            source_kind: block.source_kind,
-            path: block.path,
-            symbol: block.symbol,
-            line_start: block.line_start,
-            line_end: block.line_end,
-            folded_summary: block.folded_summary,
-            raw_content: block.raw_content,
-            priority: block.priority,
-        }))
+    ) -> Result<CallToolResult, ErrorData> {
+        let ids = parse_mem_ids(&input.mem_id);
+        if ids.is_empty() {
+            return Err(ErrorData::invalid_params("mem_id must not be empty", None));
+        }
+
+        if ids.len() == 1 {
+            let mem_id = &ids[0];
+            let block = self
+                .gateway
+                .recall(mem_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| {
+                    ErrorData::internal_error(format!("memory block {mem_id} not found"), None)
+                })?;
+            let (content, total_lines, total_chars, truncated) = slice_recalled_content(
+                &block.raw_content,
+                block.line_start,
+                input.line_start,
+                input.line_end,
+                input.grep.as_deref(),
+                input.max_chars,
+            );
+            return json_result(&RecalledBlock {
+                mem_id: block.mem_id,
+                project: block.project,
+                source_kind: block.source_kind,
+                path: block.path,
+                symbol: block.symbol,
+                line_start: block.line_start,
+                line_end: block.line_end,
+                total_lines,
+                total_chars,
+                truncated,
+                content,
+            });
+        }
+
+        let mut blocks = Vec::with_capacity(ids.len());
+        let mut missing = Vec::new();
+        for mem_id in &ids {
+            match self.gateway.recall(mem_id).await.map_err(internal)? {
+                Some(block) => {
+                    let (content, total_lines, total_chars, truncated) = slice_recalled_content(
+                        &block.raw_content,
+                        block.line_start,
+                        input.line_start,
+                        input.line_end,
+                        input.grep.as_deref(),
+                        input.max_chars,
+                    );
+                    blocks.push(RecalledBlock {
+                        mem_id: block.mem_id,
+                        project: block.project,
+                        source_kind: block.source_kind,
+                        path: block.path,
+                        symbol: block.symbol,
+                        line_start: block.line_start,
+                        line_end: block.line_end,
+                        total_lines,
+                        total_chars,
+                        truncated,
+                        content,
+                    });
+                }
+                None => missing.push(mem_id.clone()),
+            }
+        }
+        json_result(&BatchRecallOutput {
+            count: blocks.len(),
+            blocks,
+            missing,
+        })
     }
 
     #[tool(
-        description = "Hybrid memory search: PostgreSQL full-text + pg_trgm fuzzy + pgvector semantic + Personalized PageRank over the tree-sitter code graph, fused with reciprocal rank fusion. Returns excerpts with per-signal scores so you can see why a block matched."
+        description = "4-leg hybrid RAG search (FTS english+simple + trigram + dense vector + graph PPR). Penalizes STALE/SUPERSEDED blocks and surfaces VERIFIED_TRUE facts.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn search_hybrid(
         &self,
         Parameters(input): Parameters<SearchInput>,
-    ) -> Result<Json<SearchOutput>, ErrorData> {
-        let project = input
-            .project
-            .clone()
-            .unwrap_or_else(|| self.gateway.cfg.project.clone());
-        let hits = self
+    ) -> Result<CallToolResult, ErrorData> {
+        let project = match input.project.clone() {
+            Some(p) if !p.trim().is_empty() => p,
+            _ => self.gateway.active_default_project().await,
+        };
+        let top_k = Some(input.top_k.unwrap_or(8).clamp(1, 50));
+        let (hits, facts, _timings) = self
             .gateway
-            .search(SearchRequest {
-                query: input.query.clone(),
+            .search_full(SearchRequest {
+                query: input.query,
                 project: Some(project.clone()),
-                top_k: input.top_k,
+                top_k,
                 source_kinds: input.source_kinds,
                 path_prefix: input.path_prefix,
                 include_ppr: input.include_ppr.unwrap_or(true),
+                exclude_session_folds: input.exclude_session_folds.unwrap_or(true),
             })
             .await
             .map_err(internal)?;
-        Ok(Json(SearchOutput {
-            query: input.query,
+        json_result(&SearchOutput {
             project,
             count: hits.len(),
             hits: hits.into_iter().map(Hit::from).collect(),
-        }))
+            truth_facts: facts.into_iter().map(Fact::from).collect(),
+        })
     }
 
     #[tool(
-        description = "Read the bi-temporal epistemic ledger: the current verified belief for a subject (optionally one predicate) plus full superseded/falsified history."
+        description = "List registered Knowledge Bases / projects with block, embedding, edge, and truth-fact counts.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_projects(&self) -> Result<CallToolResult, ErrorData> {
+        let projects = introspect::list_projects(&self.gateway.pool)
+            .await
+            .map_err(internal)?;
+        let rows: Vec<ProjectInfo> = projects
+            .into_iter()
+            .map(|p| ProjectInfo {
+                title: if p.title == p.project {
+                    String::new()
+                } else {
+                    p.title
+                },
+                project: p.project,
+                description: p.description,
+                source_kind: p.source_kind,
+                root_path: p.root_path,
+                blocks: p.blocks,
+                embeddings: p.embeddings,
+                edges: p.edges,
+                truth_facts: p.truth_facts,
+            })
+            .collect();
+        json_result(&ProjectsOutput {
+            count: rows.len(),
+            projects: rows,
+        })
+    }
+
+    #[tool(
+        description = "Query the Blackboard ledger by `subject`, or omit `subject` / pass `\"*\"` to list project facts (optional `status`, `predicate`, `limit`, `full`).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn truth_query(
         &self,
         Parameters(input): Parameters<TruthQueryInput>,
-    ) -> Result<Json<TruthOutput>, ErrorData> {
-        let project = input
-            .project
-            .clone()
-            .unwrap_or_else(|| self.gateway.cfg.project.clone());
-        let answer = self
-            .gateway
-            .truth(
-                Some(project.clone()),
-                &input.subject,
-                input.predicate.as_deref(),
+    ) -> Result<CallToolResult, ErrorData> {
+        let project = match input.project.clone() {
+            Some(p) if !p.trim().is_empty() => p,
+            _ => self.gateway.active_default_project().await,
+        };
+        let subject = input.subject.as_deref().unwrap_or("*").trim();
+        let status_norm = input
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+
+        if subject.is_empty() || subject == "*" {
+            let limit = input.limit.unwrap_or(10).clamp(1, 100) as i64;
+            let status_vec: Option<Vec<String>> = match status_norm.as_deref() {
+                Some("*") | Some("ALL") => None,
+                Some(st) => Some(vec![st.to_string()]),
+                None => Some(vec![
+                    "VERIFIED_TRUE".to_string(),
+                    "CLAIMED".to_string(),
+                    "STALE".to_string(),
+                    "FALSIFIED".to_string(),
+                ]),
+            };
+            let rows = introspect::list_truth(
+                &self.gateway.pool,
+                &project,
+                None,
+                status_vec.as_deref(),
+                limit,
             )
             .await
             .map_err(internal)?;
-        Ok(Json(TruthOutput {
+            let full_values = input.full.unwrap_or(false);
+            let filtered: Vec<Fact> = rows
+                .into_iter()
+                .filter(|f| input.predicate.as_deref().is_none_or(|p| f.predicate == p))
+                .map(|row| {
+                    let mut fact = Fact::from(row);
+                    if !full_values {
+                        fact.value = compact_fact_value(&fact.value, WILDCARD_FACT_VALUE_MAX_CHARS);
+                    }
+                    fact
+                })
+                .collect();
+            return json_result(&TruthOutput {
+                project,
+                subject: "*".to_string(),
+                current: None,
+                stale_fact: None,
+                history: filtered,
+            });
+        }
+
+        let answer = self
+            .gateway
+            .truth(Some(project.clone()), subject, input.predicate.as_deref())
+            .await
+            .map_err(internal)?;
+        let matches_status = |f: &TruthFact| -> bool {
+            match status_norm.as_deref() {
+                None | Some("*") | Some("ALL") => true,
+                Some(st) => f.truth_status.eq_ignore_ascii_case(st),
+            }
+        };
+        json_result(&TruthOutput {
             project,
-            subject: input.subject,
-            current: answer.current.map(Fact::from),
-            history: answer.history.into_iter().map(Fact::from).collect(),
-        }))
+            subject: subject.to_string(),
+            current: answer.current.filter(matches_status).map(Fact::from),
+            stale_fact: answer.stale_fact.filter(matches_status).map(Fact::from),
+            history: answer
+                .history
+                .into_iter()
+                .filter(matches_status)
+                .map(Fact::from)
+                .collect(),
+        })
     }
 
     #[tool(
-        description = "Assert knowledge in the epistemic ledger. VERIFIED_TRUE supersedes the previous verified value for the same subject+predicate, FALSIFIED retires it with a tombstone, CLAIMED stores a hypothesis that never touches verified truth. Facts with depends_on_paths are marked STALE automatically when those files change."
+        description = "Write a fact to the Blackboard: CLAIMED=hypothesis, VERIFIED_TRUE=proven (supersedes old truth), FALSIFIED=refuted, predicate \"pin\"/\"live_*\"=tail-injected live context.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn report_fact(
         &self,
         Parameters(input): Parameters<ReportFactInput>,
-    ) -> Result<Json<ReportOutput>, ErrorData> {
-        let project = input
-            .project
-            .clone()
-            .unwrap_or_else(|| self.gateway.cfg.project.clone());
+    ) -> Result<CallToolResult, ErrorData> {
+        let project = match input.project.clone() {
+            Some(p) if !p.trim().is_empty() => p,
+            _ => self.gateway.active_default_project().await,
+        };
         let fact = NewFact {
             project,
             subject: input.subject,
@@ -328,23 +893,181 @@ impl SfoltireMcp {
                 .truth_status
                 .unwrap_or_else(|| "VERIFIED_TRUE".to_string()),
             depends_on_paths: input.depends_on_paths.unwrap_or_default(),
-            evidence_type: input.evidence_type.unwrap_or_else(|| "manual".to_string()),
+            evidence_type: input.evidence_type.unwrap_or_else(|| "mcp".to_string()),
             evidence_ref: input.evidence_ref.unwrap_or_default(),
+            author_agent: input.author_agent.unwrap_or_else(|| "mcp".to_string()),
+            author_model: input.author_model.unwrap_or_default(),
+            session_id: None,
+            confidence: input.confidence.unwrap_or(1.0),
         };
         let stored = self.gateway.report_fact(fact).await.map_err(internal)?;
-        Ok(Json(ReportOutput {
+        json_result(&ReportOutput {
             fact: Fact::from(stored),
-        }))
+        })
+    }
+
+    #[tool(
+        description = "Multi-agent Blackboard rollup: verified/claimed/falsified/stale counts, distinct agents/models, and cross-agent resolutions.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn blackboard_stats(
+        &self,
+        Parameters(input): Parameters<BlackboardInput>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let stats = self
+            .gateway
+            .blackboard_stats(input.project)
+            .await
+            .map_err(internal)?;
+        json_result(&stats)
+    }
+
+    #[tool(
+        description = "Create/update a Knowledge Base (metadata, optional workspace root_path indexing, or raw documents[] ingestion with doc-graph + 1024d embeddings). Pass activate=true to switch the active default KB.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn upsert_project(
+        &self,
+        Parameters(input): Parameters<UpsertProjectMcpInput>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let docs = input
+            .documents
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| crate::service::UpsertDocumentInput {
+                title: d.title,
+                content: d.content,
+                path: d.path,
+            })
+            .collect();
+        let req = crate::service::UpsertProjectInput {
+            project: input.project,
+            title: input.title,
+            description: input.description,
+            source_kind: input.source_kind,
+            root_path: input.root_path,
+            index_root: input.index_root.unwrap_or(false),
+            documents: docs,
+            embed: true,
+            async_embed: None,
+            activate: input.activate.unwrap_or(false),
+        };
+        let outcome = self
+            .gateway
+            .upsert_project_kb(req, |r| self.gateway.ensure_index_root_allowed(r))
+            .await
+            .map_err(internal)?;
+        json_result(&outcome)
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for SfoltireMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Cortex Gateway episodic memory. Use search_hybrid to find code and past \
-                 context; recall_memory to expand a `[folded: ... -> mem:xxxxxxxxxxxxxxxx]` stub; \
-                 truth_query/report_fact for durable, bi-temporal facts.",
+            "sfoltire memory, 4-leg RAG & Blackboard:\n\
+             1. DeLoop: never re-read `[folded:... -> mem:id]` files; call `recall_memory` with `grep`, line range, or comma-separated `mem:a,mem:b`.\n\
+             2. Tail priority: `[truth_ledger]` and `[recall_hint]` notes override older turns.\n\
+             3. Isolation & Retrieval: use `upsert_project({ project, root_path, activate: true })` to create/switch isolated KBs; run `truth_query({})` or `search_hybrid` before guessing.\n\
+             4. Blackboard: report `CLAIMED` hypotheses; upgrade to `VERIFIED_TRUE`/`FALSIFIED` with `evidence_ref` + `author_agent` after deterministic proof.",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_and_batches_mem_ids() {
+        assert_eq!(normalize_mem_id("1a2b3c4d5e6f7a8b"), "mem:1a2b3c4d5e6f7a8b");
+        assert_eq!(
+            normalize_mem_id("mem:1a2b3c4d5e6f7a8b"),
+            "mem:1a2b3c4d5e6f7a8b"
+        );
+        assert_eq!(normalize_mem_id("code:abc"), "code:abc");
+        assert_eq!(
+            parse_mem_ids("mem:aaa, 1a2b3c4d5e6f7a8b, mem:aaa"),
+            vec!["mem:aaa".to_string(), "mem:1a2b3c4d5e6f7a8b".to_string()]
+        );
+    }
+
+    #[test]
+    fn compacts_wildcard_fact_values_and_input_schemas() {
+        let small = serde_json::json!({"port": 5433});
+        assert_eq!(compact_fact_value(&small, 280), small);
+
+        let huge = serde_json::json!({"blob": "x".repeat(900)});
+        let compacted = compact_fact_value(&huge, 120);
+        assert!(compacted.as_str().is_some_and(|s| s.contains("… (+")));
+
+        let raw_schema: JsonObject = serde_json::from_value(serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [],
+            "properties": {
+                "limit": {
+                    "default": null,
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": ["integer", "null"]
+                }
+            }
+        }))
+        .unwrap();
+        let mut arc_schema = Arc::new(raw_schema);
+        compact_input_schema(&mut arc_schema);
+        assert!(!arc_schema.contains_key("$schema"));
+        assert!(!arc_schema.contains_key("required"));
+        let limit = arc_schema["properties"]["limit"].as_object().unwrap();
+        assert!(!limit.contains_key("default"));
+        assert!(!limit.contains_key("format"));
+        assert!(!limit.contains_key("minimum"));
+        assert_eq!(limit["type"], serde_json::json!(["integer", "null"]));
+    }
+
+    #[test]
+    fn surgical_recall_supports_grep_line_ranges_and_char_caps() {
+        let raw = (1..=30)
+            .map(|i| {
+                if i == 15 {
+                    "case=142 status=degraded latency_ms=9840".to_string()
+                } else {
+                    format!("line {i:02} healthy")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let (full, total_l, total_c, trunc_full) =
+            slice_recalled_content(&raw, 1, None, None, None, None);
+        assert_eq!(full, raw);
+        assert_eq!(total_l, 30);
+        assert_eq!(total_c, raw.len());
+        assert!(!trunc_full);
+
+        let (grepped, _, _, trunc_grep) =
+            slice_recalled_content(&raw, 1, None, None, Some("degraded"), None);
+        assert!(trunc_grep);
+        assert!(grepped.contains("L15: case=142 status=degraded"));
+        assert!(grepped.contains("L13: line 13 healthy"));
+        assert!(!grepped.contains("line 01"));
+
+        let (ranged, _, _, trunc_range) =
+            slice_recalled_content(&raw, 10, Some(12), Some(14), None, None);
+        assert!(trunc_range);
+        assert!(ranged.contains("L12: line 03 healthy"));
+        assert!(ranged.contains("L14: line 05 healthy"));
+        assert_eq!(ranged.lines().count(), 3);
     }
 }

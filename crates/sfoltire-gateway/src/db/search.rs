@@ -15,7 +15,7 @@
 //!   lists, and its output is a fourth ranking. That is what pulls in blocks
 //!   that share no words with the query but sit next to the right code.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use pgvector::HalfVector;
@@ -25,7 +25,7 @@ use sqlx::{Acquire, PgPool};
 use sfoltire_core::fusion::{rrf_fuse, WeightedRanking};
 use sfoltire_core::graph::{personalized_pagerank, CodeGraph, PprConfig};
 
-use crate::db::models::{Candidate, MemoryBlock, SearchHit, Signals};
+use crate::db::models::{Candidate, MemoryBlock, SearchHit, Signals, TruthFact};
 use crate::error::GatewayError;
 
 #[derive(Debug, Clone)]
@@ -42,6 +42,10 @@ pub struct SearchParams {
     pub hnsw_ef_search: i32,
     pub trgm_threshold: f32,
     pub include_ppr: bool,
+    /// When true, strictly omit ephemeral session scratchpad folds (`think`,
+    /// pathless `bash`/`tool`/`folded`, or blocks stamped with `session_id`)
+    /// from search results.
+    pub exclude_session_folds: bool,
 }
 
 impl Default for SearchParams {
@@ -58,6 +62,7 @@ impl Default for SearchParams {
             hnsw_ef_search: 100,
             trgm_threshold: 0.15,
             include_ppr: true,
+            exclude_session_folds: false,
         }
     }
 }
@@ -116,11 +121,20 @@ pub async fn hybrid_search_timed(
     params: &SearchParams,
     query_vector: Option<&HalfVector>,
 ) -> Result<(Vec<SearchHit>, SearchTimings), GatewayError> {
+    let (hits, _facts, timings) = hybrid_search_with_truth(pool, params, query_vector).await?;
+    Ok((hits, timings))
+}
+
+pub async fn hybrid_search_with_truth(
+    pool: &PgPool,
+    params: &SearchParams,
+    query_vector: Option<&HalfVector>,
+) -> Result<(Vec<SearchHit>, Vec<TruthFact>, SearchTimings), GatewayError> {
     let started = Instant::now();
     let mut timings = SearchTimings::default();
     if params.query.trim().is_empty() && query_vector.is_none() {
         timings.total_ms = started.elapsed().as_secs_f64() * 1000.0;
-        return Ok((Vec::new(), timings));
+        return Ok((Vec::new(), Vec::new(), timings));
     }
     let top_k = params.top_k.clamp(1, 100);
     let cand = params.candidate_limit.clamp(top_k.max(20), 1000);
@@ -177,16 +191,22 @@ pub async fn hybrid_search_timed(
 
     let mut lists: Vec<RankedList> = Vec::new();
 
-    // 1. Full-text (tsvector GIN).
+    // 1. Full-text (dual GIN: stemmed 'english' + unstemmed/multilingual 'simple' over path+symbol+body).
     if !query_text.is_empty() {
         let leg = Instant::now();
         let rows = sqlx::query_as::<_, Candidate>(
             r#"
             SELECT mem_id,
-                   ts_rank_cd(fts, plainto_tsquery('english', $2))::float8 AS score
+                   GREATEST(
+                       COALESCE(ts_rank_cd(fts, plainto_tsquery('english', $2)), 0.0),
+                       COALESCE(ts_rank_cd(fts_simple, plainto_tsquery('simple', $2)), 0.0)
+                   )::float8 AS score
             FROM memory_blocks
-            WHERE project = $1
-              AND fts @@ plainto_tsquery('english', $2)
+            WHERE ($1 = '*' OR project = $1)
+              AND (
+                    fts @@ plainto_tsquery('english', $2)
+                 OR fts_simple @@ plainto_tsquery('simple', $2)
+              )
               AND ($3::text[] IS NULL OR source_kind = ANY($3))
               AND ($4::text IS NULL OR path LIKE $4 || '%' ESCAPE '\')
             ORDER BY score DESC, mem_id
@@ -225,7 +245,7 @@ pub async fn hybrid_search_timed(
                        similarity(symbol, $2)
                    )::float8 AS score
             FROM memory_blocks
-            WHERE project = $1
+            WHERE ($1 = '*' OR project = $1)
               AND (path % $2 OR symbol % $2)
               AND ($3::text[] IS NULL OR source_kind = ANY($3))
               AND ($4::text IS NULL OR path LIKE $4 || '%' ESCAPE '\')
@@ -255,7 +275,7 @@ pub async fn hybrid_search_timed(
             r#"
             SELECT mem_id, (1 - (embedding <=> $2::halfvec))::float8 AS score
             FROM memory_blocks
-            WHERE project = $1
+            WHERE ($1 = '*' OR project = $1)
               AND embedding IS NOT NULL
               AND ($3::text[] IS NULL OR source_kind = ANY($3))
               AND ($4::text IS NULL OR path LIKE $4 || '%' ESCAPE '\')
@@ -284,7 +304,7 @@ pub async fn hybrid_search_timed(
     if params.include_ppr && !lists.is_empty() {
         let leg = Instant::now();
         let edges = sqlx::query_as::<_, (String, String, f32)>(
-            "SELECT src_mem_id, dst_mem_id, weight FROM code_edges WHERE project = $1",
+            "SELECT src_mem_id, dst_mem_id, weight FROM code_edges WHERE ($1 = '*' OR project = $1)",
         )
         .bind(&params.project)
         .fetch_all(&mut *tx)
@@ -357,24 +377,38 @@ pub async fn hybrid_search_timed(
 
     let fused = rrf_fuse(&rankings, params.rrf_k);
     if fused.is_empty() {
+        let project_facts = load_project_truth_facts(pool, &params.project).await?;
+        let active_facts = matching_active_truth_facts(&project_facts, query_text, &[]);
         timings.total_ms = started.elapsed().as_secs_f64() * 1000.0;
-        return Ok((Vec::new(), timings));
+        return Ok((Vec::new(), active_facts, timings));
     }
 
     // ── hydrate ─────────────────────────────────────────────────────────────
-    // Ask for a few extra rows: PPR can surface a kind that the caller filtered
-    // out of the other lists, and we drop those after hydration.
-    let want = (top_k.saturating_mul(3)).max(top_k + 10);
+    // Ask for extra rows: PPR can surface a filtered kind, and stale/superseded
+    // truth filtering may demote stale blocks below fresh ones.
+    let want = (top_k.saturating_mul(4)).max(top_k + 20);
     let ids: Vec<String> = fused.iter().take(want).map(|h| h.id.clone()).collect();
 
     let sql = "SELECT mem_id, project, source_kind, path, symbol, line_start, line_end, \
-         raw_content, folded_summary, content_sha256, embedding, priority, created_at \
+         raw_content, folded_summary, content_sha256, embedding, priority, session_id, created_at \
          FROM memory_blocks WHERE mem_id = ANY($1)";
     let leg = Instant::now();
     let blocks = sqlx::query_as::<_, MemoryBlock>(sql)
         .bind(&ids)
         .fetch_all(pool)
         .await?;
+    let project_facts = load_project_truth_facts(pool, &params.project).await?;
+    let indexed_paths: HashSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT path FROM indexed_files WHERE ($1 = '*' OR project = $1)",
+    )
+    .bind(&params.project)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+    let has_code_index = !indexed_paths.is_empty();
+    let explicit_kind_filter = params.source_kinds.as_ref().is_some_and(|k| !k.is_empty());
     timings.hydrate_ms = leg.elapsed().as_secs_f64() * 1000.0;
     let by_id: HashMap<String, MemoryBlock> =
         blocks.into_iter().map(|b| (b.mem_id.clone(), b)).collect();
@@ -387,11 +421,8 @@ pub async fn hybrid_search_timed(
         }
     }
 
-    let mut hits = Vec::with_capacity(top_k);
+    let mut candidates = Vec::with_capacity(want);
     for hit in fused {
-        if hits.len() >= top_k {
-            break;
-        }
         let Some(block) = by_id.get(&hit.id) else {
             continue;
         };
@@ -405,10 +436,54 @@ pub async fn hybrid_search_timed(
                 continue;
             }
         }
+        let is_ephemeral_session_fold = block.session_id.is_some()
+            || block.source_kind == "think"
+            || (block.path.is_empty()
+                && matches!(
+                    block.source_kind.as_str(),
+                    "bash" | "tool" | "folded" | "prose"
+                ))
+            || (has_code_index
+                && block.source_kind == "read"
+                && block.symbol.is_empty()
+                && !block.path.is_empty()
+                && indexed_paths.contains(&block.path)
+                && block.mem_id
+                    != sfoltire_core::FoldedBlock::file_mem_id(&block.project, &block.path));
+        if params.exclude_session_folds && is_ephemeral_session_fold {
+            continue;
+        }
+
         let mut signals = signals_by_id.remove(&hit.id).unwrap_or_default();
         signals.rrf = hit.score;
 
-        hits.push(SearchHit {
+        let mut score = hit.score;
+        // Prevent agent reasoning monologues and folded chat tool scratchpads
+        // from outranking canonical indexed source files unless `source_kinds`
+        // explicitly asks for them.
+        if !explicit_kind_filter {
+            if block.source_kind == "think" {
+                score *= 0.42;
+            } else if has_code_index && is_ephemeral_session_fold {
+                score *= 0.58;
+            }
+        }
+        let mut excerpt = make_excerpt(block, 700);
+        let mut folded_summary = block.folded_summary.clone();
+        let mut truth_status = None;
+        let mut truth_note = None;
+
+        if let Some((status, note)) = evaluate_block_truth(block, &project_facts) {
+            if status != "VERIFIED_TRUE" {
+                score *= 0.15;
+                excerpt = format!("[SUPERSEDED / STALE] {note}\n{excerpt}");
+                folded_summary = format!("[SUPERSEDED / STALE] {folded_summary}");
+            }
+            truth_status = Some(status);
+            truth_note = Some(note);
+        }
+
+        candidates.push(SearchHit {
             mem_id: block.mem_id.clone(),
             project: block.project.clone(),
             source_kind: block.source_kind.clone(),
@@ -416,16 +491,334 @@ pub async fn hybrid_search_timed(
             symbol: block.symbol.clone(),
             line_start: block.line_start,
             line_end: block.line_end,
-            folded_summary: block.folded_summary.clone(),
-            excerpt: make_excerpt(block, 700),
+            folded_summary,
+            excerpt,
             priority: block.priority,
-            score: hit.score,
+            score,
             signals,
+            truth_status,
+            truth_note,
         });
     }
 
+    candidates.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.mem_id.cmp(&b.mem_id))
+    });
+    candidates.truncate(top_k);
+    let active_facts = matching_active_truth_facts(&project_facts, query_text, &candidates);
+
     timings.total_ms = started.elapsed().as_secs_f64() * 1000.0;
-    Ok((hits, timings))
+    Ok((candidates, active_facts, timings))
+}
+
+async fn load_project_truth_facts(
+    pool: &PgPool,
+    project: &str,
+) -> Result<Vec<TruthFact>, GatewayError> {
+    let rows = sqlx::query_as::<_, TruthFact>(
+        r#"
+        SELECT id, project, subject, predicate, value_json, truth_status,
+               supersedes_id, depends_on_paths, evidence_type, evidence_ref,
+               author_agent, author_model, session_id, confidence,
+               valid_from, invalidated_at, created_at
+        FROM truth_facts
+        WHERE ($1 = '*' OR project = $1)
+        ORDER BY created_at DESC, id DESC
+        LIMIT 500
+        "#,
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+fn paths_match(block_path: &str, dep_path: &str) -> bool {
+    if block_path.is_empty() || dep_path.is_empty() {
+        return false;
+    }
+    let a = block_path.trim_start_matches("./");
+    let b = dep_path.trim_start_matches("./");
+    a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
+}
+
+fn compact_json_value(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        _ => v.to_string(),
+    }
+}
+
+fn scalar_needles(v: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match v {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_ascii_lowercase());
+            }
+        }
+        serde_json::Value::Number(n) => {
+            out.push(n.to_string().to_ascii_lowercase());
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values() {
+                out.extend(scalar_needles(val));
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for val in arr {
+                out.extend(scalar_needles(val));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn block_mentions_value(block: &MemoryBlock, v: &serde_json::Value) -> bool {
+    let needles = scalar_needles(v);
+    if needles.is_empty() {
+        return false;
+    }
+    let hay = format!("{}\n{}", block.folded_summary, block.raw_content).to_ascii_lowercase();
+    needles.iter().any(|needle| {
+        if needle.len() <= 2 && needle.chars().all(|c| c.is_ascii_digit()) {
+            // Avoid substring hits like "1" inside "100".
+            hay.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok == needle)
+        } else {
+            hay.contains(needle)
+        }
+    })
+}
+
+fn fact_ties_to_block(fact: &TruthFact, block: &MemoryBlock) -> bool {
+    if !fact.evidence_ref.is_empty() && fact.evidence_ref == block.mem_id {
+        return true;
+    }
+    if paths_match(&block.path, &fact.subject) {
+        return true;
+    }
+    fact.depends_on_paths
+        .as_ref()
+        .is_some_and(|paths| paths.iter().any(|p| paths_match(&block.path, p)))
+}
+
+fn evaluate_block_truth(block: &MemoryBlock, facts: &[TruthFact]) -> Option<(String, String)> {
+    let active_by_key: HashMap<(&str, &str), &TruthFact> = facts
+        .iter()
+        .filter(|f| f.truth_status == "VERIFIED_TRUE" && f.invalidated_at.is_none())
+        .map(|f| ((f.subject.as_str(), f.predicate.as_str()), f))
+        .collect();
+
+    for fact in facts {
+        let is_invalid = matches!(
+            fact.truth_status.as_str(),
+            "SUPERSEDED" | "STALE" | "FALSIFIED"
+        ) || fact.invalidated_at.is_some();
+        if !is_invalid {
+            continue;
+        }
+        if !fact_ties_to_block(fact, block) {
+            continue;
+        }
+        let replacement = active_by_key.get(&(fact.subject.as_str(), fact.predicate.as_str()));
+        let direct_evidence = !fact.evidence_ref.is_empty() && fact.evidence_ref == block.mem_id;
+        let mentions_old = block_mentions_value(block, &fact.value_json);
+        let mentions_new =
+            replacement.is_some_and(|rep| block_mentions_value(block, &rep.value_json));
+        let older_than_invalidation = fact
+            .invalidated_at
+            .or(Some(fact.created_at))
+            .is_some_and(|inv| block.created_at <= inv);
+
+        let is_stale_hit = if fact.truth_status == "SUPERSEDED" {
+            direct_evidence
+                || (mentions_old && !mentions_new)
+                || (older_than_invalidation && !mentions_new)
+        } else {
+            // STALE or FALSIFIED
+            direct_evidence || !mentions_new || older_than_invalidation
+        };
+        if is_stale_hit {
+            let note = match replacement {
+                Some(rep) => format!(
+                    "{} {}: {} superseded by {}",
+                    fact.subject,
+                    fact.predicate,
+                    compact_json_value(&fact.value_json),
+                    compact_json_value(&rep.value_json)
+                ),
+                None => format!(
+                    "{} {}={} ({})",
+                    fact.subject,
+                    fact.predicate,
+                    compact_json_value(&fact.value_json),
+                    fact.truth_status
+                ),
+            };
+            return Some((fact.truth_status.clone(), note));
+        }
+    }
+
+    for fact in facts {
+        if fact.truth_status == "VERIFIED_TRUE"
+            && fact.invalidated_at.is_none()
+            && fact_ties_to_block(fact, block)
+        {
+            return Some((
+                "VERIFIED_TRUE".to_string(),
+                format!(
+                    "{} {}={}",
+                    fact.subject,
+                    fact.predicate,
+                    compact_json_value(&fact.value_json)
+                ),
+            ));
+        }
+    }
+
+    None
+}
+
+fn matching_active_truth_facts(
+    facts: &[TruthFact],
+    query: &str,
+    hits: &[SearchHit],
+) -> Vec<TruthFact> {
+    let query_tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '/')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.chars().count() >= 3)
+        .collect();
+    let hit_paths: HashSet<&str> = hits
+        .iter()
+        .map(|h| h.path.as_str())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let hit_ids: HashSet<&str> = hits.iter().map(|h| h.mem_id.as_str()).collect();
+    let hit_subjects: HashSet<&str> = hits
+        .iter()
+        .filter_map(|h| h.truth_note.as_deref())
+        .filter_map(|note| note.split_whitespace().next())
+        .collect();
+
+    facts
+        .iter()
+        .filter(|f| f.truth_status == "VERIFIED_TRUE" && f.invalidated_at.is_none())
+        .filter(|f| {
+            if hit_subjects.contains(f.subject.as_str()) {
+                return true;
+            }
+            if !f.evidence_ref.is_empty() && hit_ids.contains(f.evidence_ref.as_str()) {
+                return true;
+            }
+            if hit_paths.iter().any(|hp| {
+                paths_match(hp, &f.subject)
+                    || f.depends_on_paths
+                        .as_ref()
+                        .is_some_and(|deps| deps.iter().any(|d| paths_match(hp, d)))
+            }) {
+                return true;
+            }
+            if query_tokens.is_empty() {
+                return false;
+            }
+            let hay = format!(
+                "{} {} {} {}",
+                f.subject,
+                f.predicate,
+                compact_json_value(&f.value_json),
+                f.depends_on_paths
+                    .as_ref()
+                    .map(|d| d.join(" "))
+                    .unwrap_or_default()
+            )
+            .to_ascii_lowercase();
+            query_tokens.iter().any(|tok| hay.contains(tok))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Fast lexical + pin lookup of active truth facts for tail injection on
+/// `/v1/chat/completions`. Returns:
+///   1. Live `VERIFIED_TRUE` facts whose `predicate` starts with `pin`, `live`,
+///      or `override` (always-on live context / watchdog fields for the project),
+///   2. Live `VERIFIED_TRUE` or `FALSIFIED` facts lexically matching `query`.
+pub async fn matching_tail_truth_facts(
+    pool: &PgPool,
+    project: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<TruthFact>, GatewayError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let facts = load_project_truth_facts(pool, project).await?;
+    if facts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query_tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '/')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.chars().count() >= 3)
+        .collect();
+
+    let mut out: Vec<TruthFact> = Vec::new();
+    for f in &facts {
+        if f.invalidated_at.is_some() {
+            continue;
+        }
+        let pred_low = f.predicate.to_ascii_lowercase();
+        let is_live_pin = f.truth_status == "VERIFIED_TRUE"
+            && (pred_low == "pin"
+                || pred_low.starts_with("pin:")
+                || pred_low.starts_with("pin_")
+                || pred_low.starts_with("live")
+                || pred_low.starts_with("override"));
+        if is_live_pin {
+            out.push(f.clone());
+            if out.len() >= limit {
+                return Ok(out);
+            }
+        }
+    }
+
+    if query_tokens.is_empty() {
+        return Ok(out);
+    }
+
+    for f in &facts {
+        if f.invalidated_at.is_some()
+            || !matches!(f.truth_status.as_str(), "VERIFIED_TRUE" | "FALSIFIED")
+            || out.iter().any(|picked| picked.id == f.id)
+        {
+            continue;
+        }
+        let hay = format!(
+            "{} {} {} {}",
+            f.subject,
+            f.predicate,
+            compact_json_value(&f.value_json),
+            f.depends_on_paths
+                .as_ref()
+                .map(|d| d.join(" "))
+                .unwrap_or_default()
+        )
+        .to_ascii_lowercase();
+        if query_tokens.iter().any(|tok| hay.contains(tok)) {
+            out.push(f.clone());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Escape LIKE metacharacters so a caller's literal path prefix cannot turn

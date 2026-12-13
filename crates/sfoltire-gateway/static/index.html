@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="es" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9,55 +9,65 @@
 </head>
 <body>
   <div id="progress" class="progress" aria-hidden="true"><i></i></div>
+
   <header class="topbar">
-    <div class="brand">
-      <span class="logo" aria-hidden="true">s</span>
-      <div>
-        <h1>sfoltire</h1>
-        <p class="tagline">context gateway · episodic memory</p>
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">s</span>
+        <div>
+          <h1>sfoltire</h1>
+          <p class="tagline" data-i18n="tagline">context gateway · 4-leg hybrid RAG · blackboard</p>
+        </div>
       </div>
-    </div>
-    <div class="status" id="status-pills" aria-label="Subsystem status"></div>
-    <div class="actions">
-      <label class="field inline">Project
-        <select id="project-select" title="Project namespace used for indexing, search, reports and sessions"></select>
+      <label class="field inline kb-picker">
+        <span data-i18n="project_label">KB</span>
+        <select id="project-select" title="Active Knowledge Base / project namespace"></select>
       </label>
-      <button id="run-diagnostics" class="primary" title="Run a live non-destructive self-check of PostgreSQL HNSW, Harrier embeddings (:8082), TabbyAPI (:8080) and hybrid 4-way RRF search">Run Live Self-Check</button>
-      <button id="generate-report" title="Download a self-contained Markdown report summarizing live DB stats, active flags, recent session token/cache savings and Truth Ledger entries">Generate Report</button>
+    </div>
+
+    <nav class="tabs" id="tabs" role="tablist">
+      <button data-tab="sessions" class="active" role="tab" data-i18n="tab_sessions">Sessions &amp; ReFold</button>
+      <button data-tab="search" role="tab" data-i18n="tab_search">4-Leg Hybrid Search</button>
+      <button data-tab="truth" role="tab" data-i18n="tab_truth">Blackboard &amp; Pins</button>
+      <button data-tab="kbs" role="tab" data-i18n="tab_kbs">Knowledge Bases</button>
+      <button data-tab="compare" role="tab" data-i18n="tab_compare">Comparator</button>
+      <button data-tab="graph" role="tab" data-i18n="tab_graph">Graph</button>
+      <button data-tab="system" role="tab" data-i18n="tab_system">System &amp; CPU</button>
+    </nav>
+
+    <div class="actions">
+      <select id="lang-select" aria-label="UI Language" title="Switch interface language (Español / English / 中文)">
+        <option value="es">ES</option>
+        <option value="en">EN</option>
+        <option value="zh">中文</option>
+      </select>
+      <button id="open-settings" type="button" title="Configure LAN/Windows Upstream &amp; Embedder URLs, language, date format, and ReFold parameters">⚙ <span data-i18n="btn_settings">Settings</span></button>
+      <button id="run-diagnostics" class="primary" title="Run a live non-destructive self-check of PostgreSQL HNSW, CPU Embedder, Upstream LLM, and 4-way RRF search" data-i18n="btn_selfcheck">Self-Check</button>
+      <button id="generate-report" title="Download a self-contained Markdown report summarizing live DB stats, active flags, deduplicated session savings, and Truth Ledger entries" data-i18n="btn_report">Report</button>
       <button id="toggle-theme" title="Switch between dark and light UI themes" aria-label="Toggle theme">◐</button>
-      <label class="toggle" title="Automatically poll health, sessions and blocks every 15s while this tab is visible"><input type="checkbox" id="auto-refresh" title="Automatically poll health, sessions and blocks every 15s while this tab is visible"> Auto</label>
-      <span id="live-status" class="live" title="Last successful refresh timestamp; hover the dot for stream state"><i></i><span>live</span></span>
     </div>
   </header>
-
-  <nav class="flags" id="flag-badges" aria-label="Active flags"></nav>
-
-  <nav class="tabs" id="tabs" role="tablist">
-    <button data-tab="sessions" class="active" role="tab" title="Sessions, per-turn telemetry and folded history">Sessions &amp; ReFold</button>
-    <button data-tab="search" role="tab" title="Hybrid lexical, vector, trigram and PPR search">Hybrid Search</button>
-    <button data-tab="truth" role="tab" title="Bi-temporal fact ledger with supersede and stale propagation">Truth Ledger</button>
-  </nav>
 
   <main>
     <section id="tab-sessions" class="tab active">
       <div class="grid two">
         <article class="panel">
           <div class="panel-head">
-            <h2>Sessions</h2>
+            <h2 data-i18n="sessions_title">Sessions</h2>
             <div class="row">
               <select id="clear-days" aria-label="Clear sessions older than" title="Delete only sessions whose last activity is older than this">
-                <option value="7">&gt; 7 days</option>
-                <option value="30">&gt; 30 days</option>
-                <option value="90">&gt; 90 days</option>
-                <option value="0">all time</option>
+                <option value="7">&gt; 7d</option>
+                <option value="30">&gt; 30d</option>
+                <option value="90">&gt; 90d</option>
+                <option value="0">all</option>
               </select>
-              <button id="clear-sessions" class="danger" title="Delete sessions in this project older than the selected age; messages cascade with them">Clear Sessions</button>
-              <button id="refresh-sessions" title="Reload the session list and telemetry">Refresh</button>
+              <button id="clear-sessions" class="danger" title="Delete sessions in this project older than the selected age" data-i18n="btn_clear_sessions">Clear</button>
+              <button id="refresh-sessions" title="Reload session list and deduplicated savings telemetry" data-i18n="btn_refresh">Refresh</button>
             </div>
           </div>
           <div id="sessions-table" class="table-wrap"><div class="empty">Loading…</div></div>
           <div class="msg-header">
-            <h2 class="sub">Messages <span id="msg-count" class="muted"></span></h2>
+            <h2 class="sub"><span data-i18n="messages_title">Messages</span> <span id="msg-count" class="muted"></span></h2>
             <div class="row">
               <button id="export-session-json" type="button" title="Export selected session as JSON with full messages, folded_blocks and telemetry">Export JSON</button>
               <button id="export-session-md" type="button" title="Export selected session as Markdown with full messages, folded_blocks and telemetry">Export MD</button>
@@ -65,20 +75,22 @@
           </div>
           <div class="msg-filters">
             <div id="msg-role-chips" class="chip-group" role="group" aria-label="Filter messages by role">
-              <button type="button" class="chip active" data-role="" title="Show messages from all roles">All</button>
-              <button type="button" class="chip" data-role="user" title="Show only user messages">user</button>
-              <button type="button" class="chip" data-role="assistant" title="Show only assistant messages">assistant</button>
-              <button type="button" class="chip" data-role="tool" title="Show only tool output messages">tool</button>
+              <button type="button" class="chip active" data-role="" data-i18n="role_all">All</button>
+              <button type="button" class="chip" data-role="user">user</button>
+              <button type="button" class="chip" data-role="assistant">assistant</button>
+              <button type="button" class="chip" data-role="tool">tool</button>
             </div>
-            <label class="toggle" title="Show only messages that were folded/pruned by ReFold"><input type="checkbox" id="msg-only-pruned"> Only pruned</label>
-            <input id="msg-search" class="msg-search" type="search" placeholder="Filter messages…" title="Quick inline text search over loaded messages (content, reasoning, folded mem_id/path)">
+            <label class="toggle" title="Show only messages that were folded/pruned by ReFold">
+              <input type="checkbox" id="msg-only-pruned"> <span data-i18n="only_pruned">Only pruned</span>
+            </label>
+            <input id="msg-search" class="msg-search" type="search" placeholder="Filter messages…" title="Quick inline text search over loaded messages (right-click for quick clear)">
           </div>
           <div id="messages" class="scrollbox muted">Select a session.</div>
         </article>
 
         <article class="panel">
           <div class="panel-head">
-            <h2>Recent blocks</h2>
+            <h2 data-i18n="recent_blocks_title">Recent blocks</h2>
             <div class="row">
               <select id="block-kind" aria-label="Block kind" title="Filter recent blocks by source kind">
                 <option value="">all kinds</option>
@@ -89,8 +101,8 @@
                 <option value="tool">tool</option>
                 <option value="folded">folded</option>
               </select>
-              <button id="refresh-blocks" title="Reload recent memory blocks for this project">Refresh</button>
-              <button id="reindex-project" class="primary" title="Re-scan the registered watch root for this project; refresh read blocks, code_edges and embeddings">Re-index Project</button>
+              <button id="refresh-blocks" title="Reload recent memory blocks for this project" data-i18n="btn_refresh">Refresh</button>
+              <button id="reindex-project" class="primary" title="Re-scan the registered watch root for this project; refresh blocks, edges and 1024d embeddings" data-i18n="btn_reindex">Re-index Project</button>
             </div>
           </div>
           <div id="blocks-table" class="table-wrap"><div class="empty">Loading…</div></div>
@@ -100,91 +112,256 @@
 
     <section id="tab-search" class="tab">
       <form id="search-form" class="panel form-grid">
-        <label class="field span-2">Query
-          <input id="search-query" type="text" placeholder="how does the loop breaker distill reasoning?" required>
+        <label class="field span-2"><span data-i18n="search_query_label">Query</span>
+          <input id="search-query" type="text" placeholder="CycleSentinel invariant / puerto PostgreSQL / arXiv:2507.01701" required>
         </label>
-        <label class="field">Project
-          <input id="search-project" type="text" placeholder="sfoltire">
+        <label class="field"><span data-i18n="project_label">KB</span>
+          <input id="search-project" type="text" placeholder="sfoltire (or * for global)">
         </label>
         <label class="field">top_k
           <input id="search-top-k" type="number" min="1" max="100" value="10">
         </label>
         <label class="field">source_kinds
-          <input id="search-kinds" type="text" placeholder="read,prose,think">
+          <input id="search-kinds" type="text" placeholder="read,prose">
         </label>
         <label class="field">path_prefix
           <input id="search-prefix" type="text" placeholder="crates/">
         </label>
-        <label class="toggle inline"><input id="search-ppr" type="checkbox" checked> include_ppr</label>
-        <button type="submit" class="primary" title="Run hybrid search: lexical, vector, trigram and personalized pagerank fused with RRF">Search</button>
+        <div class="row span-2">
+          <label class="toggle inline" title="Search across ALL non-ephemeral Knowledge Bases simultaneously (`*`)">
+            <input id="search-global" type="checkbox"> <span data-i18n="global_search_label">Global cross-KB (*)</span>
+          </label>
+          <label class="toggle inline" title="Include 4th-leg Personalized PageRank over AST &amp; document edges">
+            <input id="search-ppr" type="checkbox" checked> include_ppr
+          </label>
+          <label class="toggle inline" title="Strictly hide episodic session scratchpad folds (think/bash/tool/session_id) from results">
+            <input id="search-exclude-folds" type="checkbox"> <span data-i18n="exclude_folds_label">Hide session scratchpads</span>
+          </label>
+        </div>
+        <div class="row span-2">
+          <button type="submit" class="primary" data-i18n="btn_search">Search</button>
+          <button id="clear-search" type="button" data-i18n="btn_clear_view">Clear</button>
+        </div>
       </form>
       <div id="search-results" class="results muted">Run a query to see the four-way fusion.</div>
     </section>
 
     <section id="tab-truth" class="tab">
-      <div class="grid two">
-        <article class="panel">
-          <div class="panel-head">
-            <h2>Truth Ledger</h2>
-            <button id="refresh-truth" title="Reload facts from the truth ledger">Refresh</button>
-          </div>
-          <form id="truth-filter" class="form-grid compact">
-            <label class="field">subject
-              <input id="truth-subject" type="text" placeholder="(all subjects)">
-            </label>
-            <label class="field">status
-              <select id="truth-status">
-                <option value="">all</option>
-                <option value="VERIFIED_TRUE">VERIFIED_TRUE</option>
-                <option value="FALSIFIED">FALSIFIED</option>
-                <option value="SUPERSEDED">SUPERSEDED</option>
-                <option value="STALE">STALE</option>
-                <option value="CLAIMED">CLAIMED</option>
-              </select>
-            </label>
-            <label class="field">limit
-              <input id="truth-limit" type="number" min="1" max="500" value="100">
-            </label>
-            <button type="submit" title="Apply subject, status and limit filters">Filter</button>
-          </form>
-          <div id="truth-table" class="table-wrap"><div class="empty">Loading…</div></div>
-        </article>
+      <div id="blackboard-summary" class="kpi-strip"></div>
 
-        <article class="panel">
-          <div class="panel-head"><h2>Report Fact</h2></div>
+      <details id="report-fact-drawer" class="panel collapsible-panel">
+        <summary class="drawer-summary">
+          <span data-i18n="report_fact_title">Report Fact / Inject Live Prompt Pin</span>
+          <button id="preset-live-pin" type="button" class="sm" title="Pre-fill predicate='pin' + VERIFIED_TRUE so this datum is injected at the prompt tail on every chat turn without invalidating prefix KV cache" data-i18n="btn_preset_pin">+ Live Prompt Pin</button>
+        </summary>
+        <div class="drawer-body">
+          <p class="hint-box" data-i18n="pin_hint">Tip: Use predicate "pin" or "live_*" with VERIFIED_TRUE to inject live corrections or watchdog state at the prompt tail (0% KV-cache invalidation).</p>
           <form id="report-form" class="form-grid">
             <label class="field">subject
-              <input id="report-subject" type="text" required placeholder="crates/foo/src/lib.rs">
+              <input id="report-subject" type="text" required placeholder="postgres_cluster / crates/foo.rs">
             </label>
             <label class="field">predicate
-              <input id="report-predicate" type="text" required placeholder="implements">
+              <input id="report-predicate" type="text" required placeholder="pin / live_status / port">
             </label>
-            <label class="field span-2">value (JSON)
-              <textarea id="report-value" rows="4" required placeholder='{ "what": "personalized pagerank" }'></textarea>
+            <label class="field span-2">value (JSON or plain text; supports {{now_utc}}, {{now_local}}, {{session_elapsed_s}})
+              <textarea id="report-value" rows="3" required placeholder='{ "port": 5433, "note": "Do not use 5432" }'></textarea>
             </label>
             <label class="field">truth_status
               <select id="report-status">
-                <option value="CLAIMED">CLAIMED</option>
                 <option value="VERIFIED_TRUE">VERIFIED_TRUE</option>
+                <option value="CLAIMED">CLAIMED</option>
                 <option value="FALSIFIED">FALSIFIED</option>
               </select>
             </label>
-            <label class="field">evidence_type
-              <input id="report-evidence-type" type="text" value="manual">
+            <label class="field">author_agent
+              <input id="report-agent" type="text" value="web-ui" placeholder="web-ui / watchdog / pi">
             </label>
-            <label class="field span-2">depends_on_paths (comma separated)
-              <input id="report-paths" type="text" placeholder="crates/foo/src/lib.rs, README.md">
+            <label class="field">depends_on_paths (comma separated)
+              <input id="report-paths" type="text" placeholder="crates/sfoltire-core/src/refold.rs">
             </label>
-            <label class="field span-2">evidence_ref
-              <input id="report-evidence-ref" type="text" placeholder="cargo test graph">
+            <label class="field">evidence_ref
+              <input id="report-evidence-ref" type="text" placeholder="cargo test / manual override">
             </label>
-            <button type="submit" class="primary" title="Store this claim in the truth ledger">Report</button>
+            <div class="row span-2">
+              <button type="submit" class="primary" data-i18n="btn_save_fact">Save Fact / Pin</button>
+            </div>
+          </form>
+        </div>
+      </details>
+
+      <article class="panel mt-12">
+        <div class="panel-head">
+          <h2 data-i18n="truth_title">Multi-Agent Blackboard &amp; Live Pins</h2>
+          <div class="row">
+            <input id="truth-subject" type="text" placeholder="(all subjects)" class="sm-input">
+            <select id="truth-status">
+              <option value="">all</option>
+              <option value="VERIFIED_TRUE">VERIFIED_TRUE</option>
+              <option value="CLAIMED">CLAIMED</option>
+              <option value="STALE">STALE</option>
+              <option value="FALSIFIED">FALSIFIED</option>
+              <option value="SUPERSEDED">SUPERSEDED</option>
+            </select>
+            <input id="truth-limit" type="number" min="1" max="500" value="100" class="xs-input">
+            <button id="truth-apply-filter" type="button" data-i18n="btn_filter">Filter</button>
+            <button id="refresh-truth" type="button" title="Reload facts and Blackboard stats" data-i18n="btn_refresh">Refresh</button>
+          </div>
+        </div>
+        <div id="truth-table" class="table-wrap wide-table"><div class="empty">Loading…</div></div>
+      </article>
+    </section>
+
+    <section id="tab-kbs" class="tab">
+      <div class="grid two">
+        <article class="panel">
+          <div class="panel-head">
+            <h2 data-i18n="kbs_title">Knowledge Bases (4-Leg Hybrid RAG)</h2>
+            <div class="row">
+              <button id="refresh-kbs" type="button" data-i18n="btn_refresh">Refresh</button>
+              <button id="reset-db" type="button" class="danger" title="Truncate ALL KB tables cleanly back to zero (preserves Settings; requires typing RESET_ALL)" data-i18n="btn_reset_db">Reset Entire DB</button>
+            </div>
+          </div>
+          <div id="kbs-table" class="table-wrap"><div class="empty">Loading…</div></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head"><h2 data-i18n="kb_new_title">+ New / Import KB</h2></div>
+          <form id="kb-form" class="form-grid">
+            <label class="field">Project slug
+              <input id="kb-project" type="text" required placeholder="docs-architecture">
+            </label>
+            <label class="field">Title
+              <input id="kb-title" type="text" placeholder="Architecture &amp; Ops Docs">
+            </label>
+            <label class="field">Source kind
+              <select id="kb-kind">
+                <option value="mixed">mixed (code + docs)</option>
+                <option value="code">code (Tree-sitter AST)</option>
+                <option value="docs">docs (Markdown + Doc Graph)</option>
+                <option value="chat">chat (Transcript + Turn Graph)</option>
+              </select>
+            </label>
+            <label class="field">Folder root_path (optional)
+              <input id="kb-root" type="text" placeholder="/path/to/workspace">
+            </label>
+            <label class="field span-2">Description
+              <input id="kb-description" type="text" placeholder="Short description for agents and UI">
+            </label>
+            <div class="row span-2">
+              <label class="toggle inline">
+                <input id="kb-index-root" type="checkbox"> <span data-i18n="kb_index_now">Index folder root_path now</span>
+              </label>
+              <label class="toggle inline">
+                <input id="kb-activate-now" type="checkbox" checked> <span data-i18n="kb_activate_now">Activate Proxy/MCP default</span>
+              </label>
+            </div>
+            <label class="field span-2">Document title (optional when pasting Markdown/text below)
+              <input id="kb-doc-title" type="text" placeholder="runbook.md">
+            </label>
+            <label class="field span-2">Paste Markdown / Text Documents (optional)
+              <textarea id="kb-doc-content" rows="5" placeholder="Paste Markdown or plain text chunks directly. Multi-doc delimiter: --- doc: filename.md ---"></textarea>
+            </label>
+            <button type="submit" class="primary" data-i18n="btn_create_kb">Create / Import KB</button>
           </form>
         </article>
       </div>
     </section>
+
+    <section id="tab-compare" class="tab">
+      <article class="panel">
+        <div class="panel-head">
+          <h2 data-i18n="compare_title">Side-by-Side KB &amp; Session Pruned Comparator</h2>
+          <div class="row">
+            <label class="field inline">KB A
+              <select id="cmp-kb-a"></select>
+            </label>
+            <label class="field inline">Session A
+              <select id="cmp-sess-a"></select>
+            </label>
+            <span class="muted">vs</span>
+            <label class="field inline">KB B
+              <select id="cmp-kb-b"></select>
+            </label>
+            <label class="field inline">Session B
+              <select id="cmp-sess-b"></select>
+            </label>
+            <button id="run-compare" type="button" class="primary" data-i18n="btn_compare">Compare</button>
+            <button id="clear-compare" type="button" data-i18n="btn_clear_view">Clear</button>
+          </div>
+        </div>
+        <div id="compare-output"></div>
+      </article>
+    </section>
+
+    <section id="tab-graph" class="tab">
+      <article class="panel">
+        <div class="panel-head">
+          <h2 data-i18n="graph_title">4th-Leg PPR Knowledge Graph Inspector</h2>
+          <div class="row">
+            <label class="field inline"><span data-i18n="project_label">KB</span>
+              <select id="graph-kb-select"></select>
+            </label>
+            <button id="refresh-graph" type="button" data-i18n="btn_refresh">Refresh</button>
+            <button id="build-doc-graph" type="button" class="primary" data-i18n="btn_build_doc_graph">Build Doc/Session Graph</button>
+            <button id="rebuild-ast-graph" type="button" data-i18n="btn_rebuild_ast">Re-index AST + Graph</button>
+          </div>
+        </div>
+        <div id="graph-summary" class="kpi-strip mt-12"></div>
+        <div class="grid two mt-12">
+          <div>
+            <h3 class="sub" data-i18n="graph_hubs_title">Top Connected Nodes (Hubs)</h3>
+            <div id="graph-hubs-table" class="table-wrap mt-8"><div class="empty">Loading…</div></div>
+          </div>
+          <div>
+            <h3 class="sub" data-i18n="graph_edges_title">Sample Edges (src → dst)</h3>
+            <div id="graph-edges-table" class="table-wrap mt-8"><div class="empty">Loading…</div></div>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <section id="tab-system" class="tab">
+      <div class="panel-head">
+        <h2 data-i18n="system_title">Live System Activity, CPU Embedder &amp; Services</h2>
+        <div class="row">
+          <button id="reembed-all-1024" type="button" class="primary" title="Queue background 1024d embedding/upgrade across all projects with pending or legacy 512d vectors" data-i18n="btn_reembed_all">Upgrade / Embed All (1024d)</button>
+          <button id="refresh-system" type="button" data-i18n="btn_refresh">Refresh</button>
+        </div>
+      </div>
+      <div id="system-cards" class="grid two"></div>
+      <article class="panel mt-12">
+        <div class="panel-head">
+          <h2 data-i18n="embed_queues_title">Embedding Queues &amp; 1024d Coverage by Knowledge Base</h2>
+        </div>
+        <div id="embed-queues-table" class="table-wrap"><div class="empty">Loading…</div></div>
+      </article>
+      <article class="panel mt-12">
+        <div class="panel-head">
+          <h2 data-i18n="jobs_title">In-Flight LLM Streams &amp; Background Jobs</h2>
+        </div>
+        <div id="jobs-container"><div class="empty">No active jobs.</div></div>
+      </article>
+    </section>
   </main>
 
+  <footer class="statusbar" id="statusbar" aria-label="System Status Bar">
+    <div class="sb-left" id="sb-left">
+      <button id="activity-pill" type="button" class="sb-cell sb-activity idle" title="Live gateway &amp; CPU embedder status (click to open System &amp; CPU)">
+        <span class="pulse-dot"></span>
+        <span id="activity-pill-text">Idle</span>
+      </button>
+      <div id="status-pills" class="sb-segments"></div>
+    </div>
+    <div class="sb-right">
+      <button id="sb-flags-btn" type="button" class="sb-cell sb-flags" title="Active engine flags (click to open Settings)"></button>
+      <label class="sb-cell toggle" title="Automatically poll health, activity, and active views">
+        <input type="checkbox" id="auto-refresh"> <span data-i18n="auto_label">Auto</span>
+      </label>
+      <span id="live-status" class="sb-cell live" title="Last successful refresh timestamp"><i></i><span>—</span></span>
+    </div>
+  </footer>
+
+  <div id="ctx-menu" class="ctx-menu" hidden role="menu"></div>
   <div id="modal-root"></div>
   <script src="/app.js"></script>
 </body>

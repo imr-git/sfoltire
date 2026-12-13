@@ -31,7 +31,8 @@ pub async fn create_session(
         r#"
         INSERT INTO sessions (project, model)
         VALUES ($1, $2)
-        RETURNING id, project, model, created_at, updated_at, is_active
+        RETURNING id, project, model, created_at, updated_at, is_active, folded_mem_ids,
+                  last_prompt_chars, last_prompt_tokens, last_cached_tokens
         "#,
     )
     .bind(project)
@@ -44,7 +45,8 @@ pub async fn create_session(
 pub async fn get_session(pool: &PgPool, id: Uuid) -> Result<Option<Session>, GatewayError> {
     let session = sqlx::query_as::<_, Session>(
         r#"
-        SELECT id, project, model, created_at, updated_at, is_active
+        SELECT id, project, model, created_at, updated_at, is_active, folded_mem_ids,
+               last_prompt_chars, last_prompt_tokens, last_cached_tokens
         FROM sessions WHERE id = $1
         "#,
     )
@@ -62,7 +64,8 @@ pub async fn ensure_session(
 ) -> Result<Session, GatewayError> {
     if let Some(session) = sqlx::query_as::<_, Session>(
         r#"
-        SELECT id, project, model, created_at, updated_at, is_active
+        SELECT id, project, model, created_at, updated_at, is_active, folded_mem_ids,
+               last_prompt_chars, last_prompt_tokens, last_cached_tokens
         FROM sessions
         WHERE project = $1 AND is_active
         ORDER BY created_at DESC
@@ -78,11 +81,114 @@ pub async fn ensure_session(
     create_session(pool, project, model).await
 }
 
+/// Look up a session by explicit client-supplied UUID (e.g. Pi `x-session-id`),
+/// creating it atomically if this is the first turn of that client session.
+pub async fn ensure_session_by_id(
+    pool: &PgPool,
+    id: Uuid,
+    project: &str,
+    model: &str,
+) -> Result<Session, GatewayError> {
+    let session = sqlx::query_as::<_, Session>(
+        r#"
+        INSERT INTO sessions (id, project, model)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (id) DO UPDATE SET updated_at = sessions.updated_at
+        RETURNING id, project, model, created_at, updated_at, is_active, folded_mem_ids,
+                  last_prompt_chars, last_prompt_tokens, last_cached_tokens
+        "#,
+    )
+    .bind(id)
+    .bind(project)
+    .bind(model)
+    .fetch_one(pool)
+    .await?;
+    Ok(session)
+}
+
+pub async fn append_session_folded_ids(
+    pool: &PgPool,
+    session_id: Uuid,
+    mem_ids: &[String],
+) -> Result<(), GatewayError> {
+    if mem_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        r#"
+        UPDATE sessions
+        SET folded_mem_ids = (
+            SELECT ARRAY(
+                SELECT DISTINCT x
+                FROM unnest(folded_mem_ids || $2::text[]) AS t(x)
+                WHERE x <> ''
+                ORDER BY x
+            )
+        ),
+        updated_at = now()
+        WHERE id = $1
+        "#,
+    )
+    .bind(session_id)
+    .bind(mem_ids)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn touch_session(pool: &PgPool, id: Uuid) -> Result<(), GatewayError> {
     sqlx::query("UPDATE sessions SET updated_at = now() WHERE id = $1")
         .bind(id)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+pub async fn update_session_project(
+    pool: &PgPool,
+    id: Uuid,
+    project: &str,
+) -> Result<(), GatewayError> {
+    sqlx::query("UPDATE sessions SET project = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(project)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn update_session_prompt_chars(
+    pool: &PgPool,
+    id: Uuid,
+    prompt_chars: i32,
+) -> Result<(), GatewayError> {
+    sqlx::query("UPDATE sessions SET last_prompt_chars = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(prompt_chars.max(0))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn update_session_token_telemetry(
+    pool: &PgPool,
+    id: Uuid,
+    prompt_tokens: Option<i32>,
+    cached_tokens: Option<i32>,
+) -> Result<(), GatewayError> {
+    if let Some(pt) = prompt_tokens.filter(|&n| n > 0) {
+        let ct = cached_tokens.unwrap_or(0).max(0);
+        sqlx::query(
+            "UPDATE sessions SET last_prompt_tokens = $2, last_cached_tokens = $3, updated_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(pt)
+        .bind(ct)
+        .execute(pool)
+        .await?;
+    } else {
+        touch_session(pool, id).await?;
+    }
     Ok(())
 }
 
@@ -144,6 +250,7 @@ pub struct LastUserTurn {
     pub id: i64,
     pub content: String,
     pub answered: bool,
+    pub folded_blocks: Option<serde_json::Value>,
 }
 
 pub async fn last_user_turn(
@@ -160,7 +267,8 @@ pub async fn last_user_turn(
                      AND a.id > m.id
                      AND a.role = 'assistant'
                      AND btrim(a.raw_content) <> ''
-               ) AS answered
+               ) AS answered,
+               m.folded_blocks
         FROM messages m
         WHERE m.session_id = $1 AND m.role = 'user'
         ORDER BY m.id DESC
@@ -270,7 +378,7 @@ pub async fn connected_paths(
 // ── memory blocks ───────────────────────────────────────────────────────────
 
 const MEMORY_COLUMNS: &str = "mem_id, project, source_kind, path, symbol, line_start, \
-     line_end, raw_content, folded_summary, content_sha256, embedding, priority, created_at";
+     line_end, raw_content, folded_summary, content_sha256, embedding, priority, session_id, created_at";
 
 /// Batch upsert. Embeddings are optional: folding must never block on the
 /// embedding service, so pruned blocks are inserted immediately and filled in
@@ -297,6 +405,7 @@ where
     let mut hashes = Vec::with_capacity(blocks.len());
     let mut embeddings: Vec<Option<HalfVector>> = Vec::with_capacity(blocks.len());
     let mut priorities = Vec::with_capacity(blocks.len());
+    let mut session_ids: Vec<Option<Uuid>> = Vec::with_capacity(blocks.len());
 
     for b in blocks {
         mem_ids.push(b.mem_id.clone());
@@ -311,17 +420,18 @@ where
         hashes.push(b.content_sha256.clone());
         embeddings.push(b.embedding.clone());
         priorities.push(b.priority);
+        session_ids.push(b.session_id);
     }
 
     let result = sqlx::query(
         r#"
         INSERT INTO memory_blocks
             (mem_id, project, source_kind, path, symbol, line_start, line_end,
-             raw_content, folded_summary, content_sha256, embedding, priority)
+             raw_content, folded_summary, content_sha256, embedding, priority, session_id)
         SELECT * FROM UNNEST(
             $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
             $6::int[], $7::int[], $8::text[], $9::text[], $10::bytea[],
-            $11::halfvec[], $12::real[]
+            $11::halfvec[], $12::real[], $13::uuid[]
         )
         ON CONFLICT (mem_id) DO UPDATE SET
             raw_content    = EXCLUDED.raw_content,
@@ -329,7 +439,11 @@ where
             line_start     = EXCLUDED.line_start,
             line_end       = EXCLUDED.line_end,
             embedding      = COALESCE(EXCLUDED.embedding, memory_blocks.embedding),
-            priority       = GREATEST(memory_blocks.priority, EXCLUDED.priority)
+            priority       = GREATEST(memory_blocks.priority, EXCLUDED.priority),
+            session_id     = CASE
+                WHEN EXCLUDED.session_id IS NULL THEN NULL
+                ELSE COALESCE(memory_blocks.session_id, EXCLUDED.session_id)
+            END
         WHERE memory_blocks.project = EXCLUDED.project
         "#,
     )
@@ -345,6 +459,7 @@ where
     .bind(&hashes)
     .bind(&embeddings)
     .bind(&priorities)
+    .bind(&session_ids)
     .execute(executor)
     .await?;
 
@@ -380,9 +495,20 @@ pub async fn set_embedding(
     mem_id: &str,
     embedding: &HalfVector,
 ) -> Result<(), GatewayError> {
-    sqlx::query("UPDATE memory_blocks SET embedding = $2 WHERE mem_id = $1")
+    let dim = embedding.as_slice().len().min(i16::MAX as usize) as i16;
+    set_embedding_with_dim(pool, mem_id, embedding, dim).await
+}
+
+pub async fn set_embedding_with_dim(
+    pool: &PgPool,
+    mem_id: &str,
+    embedding: &HalfVector,
+    raw_dim: i16,
+) -> Result<(), GatewayError> {
+    sqlx::query("UPDATE memory_blocks SET embedding = $2, embedding_dim = $3 WHERE mem_id = $1")
         .bind(mem_id)
         .bind(embedding)
+        .bind(raw_dim)
         .execute(pool)
         .await?;
     Ok(())
@@ -391,6 +517,14 @@ pub async fn set_embedding(
 pub async fn delete_memory_block(pool: &PgPool, mem_id: &str) -> Result<bool, GatewayError> {
     let result = sqlx::query("DELETE FROM memory_blocks WHERE mem_id = $1")
         .bind(mem_id)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn delete_truth_fact(pool: &PgPool, id: i64) -> Result<bool, GatewayError> {
+    let result = sqlx::query("DELETE FROM truth_facts WHERE id = $1")
+        .bind(id)
         .execute(pool)
         .await?;
     Ok(result.rows_affected() > 0)
@@ -610,6 +744,85 @@ pub async fn clear_project(pool: &PgPool, project: &str) -> Result<(), GatewayEr
     Ok(())
 }
 
+// ── multi-KB projects + full reset ──────────────────────────────────────────
+
+pub async fn upsert_project(
+    pool: &PgPool,
+    project: &str,
+    title: &str,
+    description: &str,
+    source_kind: &str,
+    root_path: &str,
+) -> Result<ProjectRecord, GatewayError> {
+    let record = sqlx::query_as::<_, ProjectRecord>(
+        r#"
+        INSERT INTO projects (project, title, description, source_kind, root_path)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (project) DO UPDATE SET
+            title       = EXCLUDED.title,
+            description = EXCLUDED.description,
+            source_kind = EXCLUDED.source_kind,
+            root_path   = EXCLUDED.root_path,
+            updated_at  = now()
+        RETURNING project, title, description, source_kind, root_path, created_at, updated_at
+        "#,
+    )
+    .bind(project)
+    .bind(title)
+    .bind(description)
+    .bind(source_kind)
+    .bind(root_path)
+    .fetch_one(pool)
+    .await?;
+    Ok(record)
+}
+
+pub async fn delete_project_cascade(pool: &PgPool, project: &str) -> Result<bool, GatewayError> {
+    let mut tx = pool.begin().await?;
+    let mut affected = 0u64;
+    affected += sqlx::query("DELETE FROM truth_facts WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    affected += sqlx::query("DELETE FROM code_edges WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    affected += sqlx::query("DELETE FROM indexed_files WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    affected += sqlx::query("DELETE FROM memory_blocks WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    affected += sqlx::query("DELETE FROM sessions WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    affected += sqlx::query("DELETE FROM projects WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(affected > 0)
+}
+
+pub async fn reset_all_tables(pool: &PgPool) -> Result<(), GatewayError> {
+    sqlx::query(
+        "TRUNCATE TABLE truth_facts, code_edges, indexed_files, memory_blocks, messages, sessions, projects CASCADE",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 // ── code edges ──────────────────────────────────────────────────────────────
 
 pub async fn insert_edges<'e, E>(executor: E, edges: &[NewCodeEdge]) -> Result<u64, GatewayError>
@@ -670,4 +883,119 @@ pub async fn count_edges(pool: &PgPool, project: &str) -> Result<i64, GatewayErr
         .fetch_one(pool)
         .await?;
     Ok(count)
+}
+
+// ── gateway_settings ────────────────────────────────────────────────────────
+
+pub async fn load_gateway_settings(
+    pool: &PgPool,
+) -> Result<std::collections::HashMap<String, serde_json::Value>, GatewayError> {
+    let rows = sqlx::query_as::<_, (String, serde_json::Value)>(
+        "SELECT key, value_json FROM gateway_settings",
+    )
+    .fetch_all(pool)
+    .await;
+    match rows {
+        Ok(list) => Ok(list.into_iter().collect()),
+        // Tolerate un-migrated DB during bootstrap before `migrate` runs.
+        Err(_) => Ok(std::collections::HashMap::new()),
+    }
+}
+
+pub async fn save_gateway_setting(
+    pool: &PgPool,
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<(), GatewayError> {
+    sqlx::query(
+        r#"
+        INSERT INTO gateway_settings (key, value_json, updated_at)
+        VALUES ($1, $2, now())
+        ON CONFLICT (key) DO UPDATE SET
+            value_json = EXCLUDED.value_json,
+            updated_at = now()
+        "#,
+    )
+    .bind(key)
+    .bind(value)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Registered KB `(project, root_path)` pairs ordered by longest `root_path`
+/// first so workspace sub-projects (e.g. `.../sfoltire/assets/demo1`) win over
+/// an enclosing parent root (`.../sfoltire`).
+pub async fn project_roots(pool: &PgPool) -> Result<Vec<(String, String)>, GatewayError> {
+    let rows = sqlx::query_as::<_, (String, String)>(
+        r#"
+        SELECT project, root_path
+        FROM projects
+        WHERE btrim(root_path) <> ''
+        ORDER BY char_length(root_path) DESC, project ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await;
+    Ok(rows.unwrap_or_default())
+}
+
+/// Fetch `raw_content` for a bounded slice of `mem_id`s (used by the
+/// deterministic identifier-drift guard on recently folded session blocks).
+pub async fn raw_contents_for_mem_ids(
+    pool: &PgPool,
+    mem_ids: &[String],
+    limit: i64,
+) -> Result<Vec<String>, GatewayError> {
+    if mem_ids.is_empty() || limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT raw_content
+        FROM memory_blocks
+        WHERE mem_id = ANY($1)
+        ORDER BY created_at DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(mem_ids)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Cross-lingual / paraphrased semantic lookup restricted strictly to a
+/// session's already-folded `mem_id`s (`(mem_id, path, cosine_sim)`).
+pub async fn semantic_match_session_blocks(
+    pool: &PgPool,
+    mem_ids: &[String],
+    query_vec: &HalfVector,
+    min_sim: f64,
+    limit: i64,
+) -> Result<Vec<(String, String, f64)>, GatewayError> {
+    if mem_ids.is_empty() || limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query_as::<_, (String, String, f64)>(
+        r#"
+        SELECT mem_id,
+               path,
+               (1.0 - (embedding <=> $2))::float8 AS sim
+        FROM memory_blocks
+        WHERE mem_id = ANY($1)
+          AND embedding IS NOT NULL
+          AND (1.0 - (embedding <=> $2)) >= $3
+        ORDER BY embedding <=> $2 ASC
+        LIMIT $4
+        "#,
+    )
+    .bind(mem_ids)
+    .bind(query_vec)
+    .bind(min_sim)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }

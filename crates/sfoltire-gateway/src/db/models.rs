@@ -12,6 +12,25 @@ pub struct Session {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub is_active: bool,
+    #[serde(default)]
+    pub folded_mem_ids: Vec<String>,
+    #[serde(default)]
+    pub last_prompt_chars: i32,
+    #[serde(default)]
+    pub last_prompt_tokens: i32,
+    #[serde(default)]
+    pub last_cached_tokens: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ProjectRecord {
+    pub project: String,
+    pub title: String,
+    pub description: String,
+    pub source_kind: String,
+    pub root_path: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -60,6 +79,9 @@ pub struct MemoryBlock {
     #[serde(skip)]
     pub embedding: Option<HalfVector>,
     pub priority: f32,
+    #[sqlx(default)]
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -77,6 +99,7 @@ pub struct NewMemoryBlock {
     pub content_sha256: Vec<u8>,
     pub embedding: Option<HalfVector>,
     pub priority: f32,
+    pub session_id: Option<Uuid>,
 }
 
 impl NewMemoryBlock {
@@ -94,6 +117,7 @@ impl NewMemoryBlock {
             content_sha256: hex::decode(&block.content_sha256).unwrap_or_default(),
             embedding: None,
             priority: 0.0,
+            session_id: None,
         }
     }
 
@@ -152,9 +176,21 @@ pub struct TruthFact {
     pub depends_on_paths: Option<Vec<String>>,
     pub evidence_type: String,
     pub evidence_ref: String,
+    #[serde(default)]
+    pub author_agent: String,
+    #[serde(default)]
+    pub author_model: String,
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
+    #[serde(default = "default_confidence")]
+    pub confidence: f32,
     pub valid_from: DateTime<Utc>,
     pub invalidated_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+}
+
+fn default_confidence() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +203,29 @@ pub struct NewFact {
     pub depends_on_paths: Vec<String>,
     pub evidence_type: String,
     pub evidence_ref: String,
+    pub author_agent: String,
+    pub author_model: String,
+    pub session_id: Option<Uuid>,
+    pub confidence: f32,
+}
+
+impl Default for NewFact {
+    fn default() -> Self {
+        Self {
+            project: String::new(),
+            subject: String::new(),
+            predicate: String::new(),
+            value_json: serde_json::Value::Null,
+            truth_status: "CLAIMED".to_string(),
+            depends_on_paths: Vec::new(),
+            evidence_type: "manual".to_string(),
+            evidence_ref: String::new(),
+            author_agent: String::new(),
+            author_model: String::new(),
+            session_id: None,
+            confidence: 1.0,
+        }
+    }
 }
 
 impl NewFact {
@@ -181,10 +240,7 @@ impl NewFact {
             subject: subject.into(),
             predicate: predicate.into(),
             value_json,
-            truth_status: "CLAIMED".to_string(),
-            depends_on_paths: Vec::new(),
-            evidence_type: "manual".to_string(),
-            evidence_ref: String::new(),
+            ..Self::default()
         }
     }
 }
@@ -192,7 +248,34 @@ impl NewFact {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TruthAnswer {
     pub current: Option<TruthFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_fact: Option<TruthFact>,
     pub history: Vec<TruthFact>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct BlackboardAuthorStat {
+    pub author_agent: String,
+    pub author_model: String,
+    pub total_facts: i64,
+    pub verified_true: i64,
+    pub claimed: i64,
+    pub falsified: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BlackboardStats {
+    pub project: String,
+    pub total_facts: i64,
+    pub verified_true: i64,
+    pub claimed: i64,
+    pub falsified: i64,
+    pub superseded: i64,
+    pub stale: i64,
+    pub distinct_agents: i64,
+    pub distinct_models: i64,
+    pub cross_agent_resolutions: i64,
+    pub authors: Vec<BlackboardAuthorStat>,
 }
 
 /// Per-signal ranks/scores attached to a fused hit.
@@ -219,6 +302,10 @@ pub struct SearchHit {
     pub priority: f32,
     pub score: f64,
     pub signals: Signals,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truth_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truth_note: Option<String>,
 }
 
 /// Candidate row: just id + raw score, before hydration.
@@ -246,6 +333,7 @@ mod tests {
             content_sha256: vec![0; 32],
             embedding: None,
             priority: 1.0,
+            session_id: None,
         }
     }
 

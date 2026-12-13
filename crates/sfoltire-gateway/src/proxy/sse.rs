@@ -20,6 +20,8 @@ pub struct SseTelemetry {
     reasoning: String,
     usage: Option<Value>,
     timings: Option<Value>,
+    saw_tool_calls: bool,
+    finish_reason: Option<String>,
     saw_done: bool,
     bytes: usize,
     chunks: usize,
@@ -81,6 +83,24 @@ impl SseTelemetry {
         self.buffer.clear();
     }
 
+    pub fn has_visible_or_tool_output(&self) -> bool {
+        !self.content.trim().is_empty() || self.saw_tool_calls
+    }
+
+    pub fn reasoning_text(&self) -> &str {
+        &self.reasoning
+    }
+
+    pub fn finish_reason(&self) -> Option<&str> {
+        self.finish_reason.as_deref()
+    }
+
+    pub fn clear_finish_for_continuation(&mut self) {
+        self.saw_done = false;
+        self.finish_reason = None;
+        self.buffer.clear();
+    }
+
     fn handle_line(&mut self, raw: &[u8]) {
         let line = String::from_utf8_lossy(raw);
         let line = line.trim_end_matches('\r').trim();
@@ -117,6 +137,13 @@ impl SseTelemetry {
             return;
         };
         for choice in choices {
+            if let Some(fr) = choice
+                .get("finish_reason")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                self.finish_reason = Some(fr.to_string());
+            }
             let source = choice
                 .get("delta")
                 .or_else(|| choice.get("message"))
@@ -126,6 +153,14 @@ impl SseTelemetry {
                     self.mark_first_token();
                     self.content.push_str(text);
                 }
+            }
+            if source
+                .get("tool_calls")
+                .and_then(|t| t.as_array())
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                self.mark_first_token();
+                self.saw_tool_calls = true;
             }
             for field in ["reasoning_content", "reasoning"] {
                 if let Some(text) = source.get(field).and_then(|c| c.as_str()) {

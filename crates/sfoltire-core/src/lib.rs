@@ -6,6 +6,7 @@
 
 pub mod adapters;
 pub mod canonical;
+pub mod contracts;
 pub mod fusion;
 pub mod graph;
 pub mod refold;
@@ -15,6 +16,10 @@ pub mod types;
 pub use adapters::{ReasoningAdapter, ReasoningStyle};
 pub use canonical::{
     canonicalize_terminal, strip_hanzi, summarize_json_array, truncate_chars, CanonicalOptions,
+};
+pub use contracts::{
+    check_code_syntax, collapse_box_runs, detect_identifier_drift, expand_live_macros,
+    identifier_skeleton,
 };
 pub use fusion::{rrf_fuse, WeightedRanking};
 pub use graph::{personalized_pagerank, CodeGraph, PprConfig};

@@ -13,7 +13,7 @@
 use chrono::Utc;
 use sqlx::PgPool;
 
-use crate::db::models::{NewFact, TruthAnswer, TruthFact};
+use crate::db::models::{BlackboardAuthorStat, BlackboardStats, NewFact, TruthAnswer, TruthFact};
 use crate::error::GatewayError;
 
 const ALLOWED: &[&str] = &[
@@ -39,13 +39,29 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
         }
         _ => {}
     }
+    let confidence = if fact.confidence.is_finite() && fact.confidence > 0.0 {
+        fact.confidence.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
 
     let mut tx = pool.begin().await?;
+
+    // Serialize concurrent multi-agent writes on the exact same
+    // `(project, subject, predicate)` key even when no row exists yet (preventing
+    // `idx_truth_active` unique violations under parallel Blackboard writers).
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2 || ':' || $3))")
+        .bind(&fact.project)
+        .bind(&fact.subject)
+        .bind(&fact.predicate)
+        .execute(&mut *tx)
+        .await?;
 
     let active = sqlx::query_as::<_, TruthFact>(
         r#"
         SELECT id, project, subject, predicate, value_json, truth_status,
                supersedes_id, depends_on_paths, evidence_type, evidence_ref,
+               author_agent, author_model, session_id, confidence,
                valid_from, invalidated_at, created_at
         FROM truth_facts
         WHERE project = $1 AND subject = $2 AND predicate = $3
@@ -62,17 +78,31 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
     .await?;
 
     // Idempotent re-verification: same value, same status → keep the existing
-    // row and only refresh the evidence pointer.
+    // row and refresh evidence + optional author attribution.
     if let Some(existing) = &active {
         if status == "VERIFIED_TRUE" && existing.value_json == fact.value_json {
+            let author_agent = if fact.author_agent.is_empty() {
+                &existing.author_agent
+            } else {
+                &fact.author_agent
+            };
+            let author_model = if fact.author_model.is_empty() {
+                &existing.author_model
+            } else {
+                &fact.author_model
+            };
+            let session_id = fact.session_id.or(existing.session_id);
             let refreshed = sqlx::query_as::<_, TruthFact>(
                 r#"
                 UPDATE truth_facts
                 SET evidence_type = $2, evidence_ref = $3,
-                    depends_on_paths = $4
+                    depends_on_paths = $4,
+                    author_agent = $5, author_model = $6,
+                    session_id = $7, confidence = $8
                 WHERE id = $1
                 RETURNING id, project, subject, predicate, value_json, truth_status,
                           supersedes_id, depends_on_paths, evidence_type, evidence_ref,
+                          author_agent, author_model, session_id, confidence,
                           valid_from, invalidated_at, created_at
                 "#,
             )
@@ -80,6 +110,10 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
             .bind(&fact.evidence_type)
             .bind(&fact.evidence_ref)
             .bind(&fact.depends_on_paths)
+            .bind(author_agent)
+            .bind(author_model)
+            .bind(session_id)
+            .bind(confidence)
             .fetch_one(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -87,15 +121,40 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
         }
     }
 
-    // A verified value or a tombstone retires live hypotheses for the same
-    // key: claims are only meaningful while nothing has been proven.
+    // If a verified fact previously turned STALE (due to a file edit) and is now
+    // being re-verified or falsified, link `supersedes_id` to that STALE row and
+    // close its `invalidated_at` timestamp so the causal chain stays unbroken.
+    let latest_stale_id =
+        if active.is_none() && (status == "VERIFIED_TRUE" || status == "FALSIFIED") {
+            sqlx::query_scalar::<_, i64>(
+                r#"
+            SELECT id
+            FROM truth_facts
+            WHERE project = $1 AND subject = $2 AND predicate = $3
+              AND truth_status = 'STALE' AND invalidated_at IS NULL
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+            "#,
+            )
+            .bind(&fact.project)
+            .bind(&fact.subject)
+            .bind(&fact.predicate)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+
+    // A verified value or a tombstone retires live hypotheses and unclosed STALE
+    // rows for the same key.
     if status == "VERIFIED_TRUE" || status == "FALSIFIED" {
         sqlx::query(
             r#"
             UPDATE truth_facts
-            SET truth_status = 'SUPERSEDED', invalidated_at = now()
+            SET truth_status = CASE WHEN truth_status = 'CLAIMED' THEN 'SUPERSEDED' ELSE truth_status END,
+                invalidated_at = now()
             WHERE project = $1 AND subject = $2 AND predicate = $3
-              AND truth_status = 'CLAIMED' AND invalidated_at IS NULL
+              AND truth_status IN ('CLAIMED', 'STALE') AND invalidated_at IS NULL
             "#,
         )
         .bind(&fact.project)
@@ -105,7 +164,7 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
         .await?;
     }
 
-    let supersedes = active.as_ref().map(|f| f.id);
+    let supersedes = active.as_ref().map(|f| f.id).or(latest_stale_id);
 
     if let Some(existing) = &active {
         // Retire the live fact; keep its value for history.
@@ -125,10 +184,12 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
         r#"
         INSERT INTO truth_facts
             (project, subject, predicate, value_json, truth_status, supersedes_id,
-             depends_on_paths, evidence_type, evidence_ref, valid_from)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+             depends_on_paths, evidence_type, evidence_ref,
+             author_agent, author_model, session_id, confidence, valid_from)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now())
         RETURNING id, project, subject, predicate, value_json, truth_status,
                   supersedes_id, depends_on_paths, evidence_type, evidence_ref,
+                  author_agent, author_model, session_id, confidence,
                   valid_from, invalidated_at, created_at
         "#,
     )
@@ -141,6 +202,10 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
     .bind(&fact.depends_on_paths)
     .bind(&fact.evidence_type)
     .bind(&fact.evidence_ref)
+    .bind(&fact.author_agent)
+    .bind(&fact.author_model)
+    .bind(fact.session_id)
+    .bind(confidence)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -159,6 +224,7 @@ pub async fn truth_query(
         r#"
         SELECT id, project, subject, predicate, value_json, truth_status,
                supersedes_id, depends_on_paths, evidence_type, evidence_ref,
+               author_agent, author_model, session_id, confidence,
                valid_from, invalidated_at, created_at
         FROM truth_facts
         WHERE project = $1 AND subject = $2
@@ -185,12 +251,24 @@ pub async fn truth_query(
         })
         .cloned();
 
+    let stale_fact = if current.is_none() {
+        rows.iter()
+            .find(|f| f.invalidated_at.is_none() && f.truth_status == "STALE")
+            .cloned()
+    } else {
+        None
+    };
+
     let history = rows
         .into_iter()
         .filter(|f| Some(f.id) != current.as_ref().map(|c| c.id))
         .collect();
 
-    Ok(TruthAnswer { current, history })
+    Ok(TruthAnswer {
+        current,
+        stale_fact,
+        history,
+    })
 }
 
 /// Mark every live verified fact that depends (directly or transitively) on any
@@ -260,6 +338,7 @@ pub async fn invalidate_fact(
         WHERE id = $1
         RETURNING id, project, subject, predicate, value_json, truth_status,
                   supersedes_id, depends_on_paths, evidence_type, evidence_ref,
+                  author_agent, author_model, session_id, confidence,
                   valid_from, invalidated_at, created_at
         "#,
     )
@@ -268,6 +347,88 @@ pub async fn invalidate_fact(
     .fetch_optional(pool)
     .await?;
     Ok(fact)
+}
+
+/// Multi-agent Blackboard telemetry rollup for a project (`LbMAS` / `Blackboard`).
+pub async fn blackboard_stats(
+    pool: &PgPool,
+    project: &str,
+) -> Result<BlackboardStats, GatewayError> {
+    let counts = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, i64, i64)>(
+        r#"
+        SELECT
+            COUNT(*)::bigint AS total_facts,
+            COUNT(*) FILTER (WHERE truth_status = 'VERIFIED_TRUE' AND invalidated_at IS NULL)::bigint AS verified_true,
+            COUNT(*) FILTER (WHERE truth_status = 'CLAIMED' AND invalidated_at IS NULL)::bigint AS claimed,
+            COUNT(*) FILTER (WHERE truth_status = 'FALSIFIED' AND invalidated_at IS NULL)::bigint AS falsified,
+            COUNT(*) FILTER (WHERE truth_status = 'SUPERSEDED')::bigint AS superseded,
+            COUNT(*) FILTER (WHERE truth_status = 'STALE')::bigint AS stale,
+            COUNT(DISTINCT NULLIF(author_agent, ''))::bigint AS distinct_agents,
+            COUNT(DISTINCT NULLIF(author_model, ''))::bigint AS distinct_models
+        FROM truth_facts
+        WHERE project = $1
+        "#,
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await?;
+
+    let cross_agent_resolutions = sqlx::query_scalar::<_, i64>(
+        r#"
+        SELECT COUNT(*)::bigint
+        FROM truth_facts cur
+        WHERE cur.project = $1
+          AND cur.truth_status IN ('VERIFIED_TRUE', 'FALSIFIED')
+          AND cur.author_agent <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM truth_facts prev
+              WHERE prev.project = cur.project
+                AND prev.subject = cur.subject
+                AND prev.predicate = cur.predicate
+                AND prev.id < cur.id
+                AND prev.author_agent <> ''
+                AND prev.author_agent <> cur.author_agent
+          )
+        "#,
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await?;
+
+    let authors = sqlx::query_as::<_, BlackboardAuthorStat>(
+        r#"
+        SELECT
+            author_agent,
+            author_model,
+            COUNT(*)::bigint AS total_facts,
+            COUNT(*) FILTER (WHERE truth_status = 'VERIFIED_TRUE')::bigint AS verified_true,
+            COUNT(*) FILTER (WHERE truth_status = 'CLAIMED')::bigint AS claimed,
+            COUNT(*) FILTER (WHERE truth_status = 'FALSIFIED')::bigint AS falsified
+        FROM truth_facts
+        WHERE project = $1 AND (author_agent <> '' OR author_model <> '')
+        GROUP BY author_agent, author_model
+        ORDER BY total_facts DESC, author_agent, author_model
+        LIMIT 50
+        "#,
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(BlackboardStats {
+        project: project.to_string(),
+        total_facts: counts.0,
+        verified_true: counts.1,
+        claimed: counts.2,
+        falsified: counts.3,
+        superseded: counts.4,
+        stale: counts.5,
+        distinct_agents: counts.6,
+        distinct_models: counts.7,
+        cross_agent_resolutions,
+        authors,
+    })
 }
 
 /// Convenience used by the indexer: a fact whose validity is anchored to files.

@@ -62,6 +62,20 @@ pub struct RefoldConfig {
     /// prefix cache pays one consolidated re-prefill instead of multiple
     /// cascading invalidations 1-2 turns later.
     pub coordinated_epoch: bool,
+    /// Detected or configured upstream context window (tokens). `0` disables the
+    /// high-watermark check (always fold when eligible).
+    pub max_ctx_tokens: usize,
+    /// High-watermark fraction of available context (e.g. `0.45`–`0.55`) before
+    /// mid-history `think`/`read`/`prose` blocks are compacted. `0.0` folds from turn 1.
+    pub activate_pct: f32,
+    /// Lower hysteresis target fraction (e.g. `0.25`): once a compaction epoch
+    /// triggers at `activate_pct`, flush milestones and compact ancient sparse
+    /// blocks together so live tokens drop well below `activate_pct`, keeping
+    /// the prefix 100% append-only for many subsequent turns.
+    pub target_low_pct: f32,
+    /// Pre-prefill admission crushing threshold (characters) for noisy `bash`
+    /// logs and large JSON arrays. `0` disables admission crushing.
+    pub admission_crush_chars: usize,
 }
 
 impl Default for RefoldConfig {
@@ -80,6 +94,10 @@ impl Default for RefoldConfig {
             query_guard_min_terms: 2,
             query_guard_graph: true,
             coordinated_epoch: true,
+            max_ctx_tokens: 0,
+            activate_pct: 0.45,
+            target_low_pct: 0.25,
+            admission_crush_chars: 4_000,
         }
     }
 }
@@ -143,6 +161,12 @@ pub enum FoldReason {
     /// Pending milestone in another kind flushed together with a fold triggered
     /// on this turn to consolidate KV-cache prefix invalidation.
     FoldedByEpoch,
+    /// Noisy `bash` or JSON array output crushed at admission before entering
+    /// the upstream KV cache.
+    FoldedAtAdmission,
+    /// Previously folded in this session; kept folded monotonically so the
+    /// upstream prompt prefix never shifts in the middle.
+    FoldedMonotonic,
     /// Oversized and old enough to fold, but the user is asking about it.
     ProtectedByQuery,
     /// Folded into a new memory block.
@@ -159,6 +183,10 @@ pub struct FoldingDecision {
     pub replacement: Option<String>,
     /// Block to persist. `None` for under-budget/kept/duplicate decisions.
     pub block: Option<FoldedBlock>,
+    /// True when an already-folded monotonic/admission block also matched the
+    /// latest query, so the gateway can surface a tail recall hint without
+    /// breaking prefix monotonicity.
+    pub query_matched: bool,
 }
 
 impl FoldingDecision {
@@ -169,7 +197,59 @@ impl FoldingDecision {
                 | FoldReason::FoldedDuplicate
                 | FoldReason::FoldedByPressure
                 | FoldReason::FoldedByEpoch
+                | FoldReason::FoldedAtAdmission
+                | FoldReason::FoldedMonotonic
         )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RefoldSessionOptions<'a> {
+    pub query: Option<&'a str>,
+    pub links: &'a QueryLinks,
+    pub committed_mem_ids: &'a std::collections::HashSet<String>,
+    pub base_prompt_chars: usize,
+    /// Calibrated `chars_per_token * 100` from previous turns of this session
+    /// (e.g. `420` for 4.20 chars/tok on Python/Rust, `180` for CJK). `0` uses
+    /// the conservative default (`355`).
+    pub chars_per_token_x100: usize,
+    /// Requested output generation budget (`max_tokens`), subtracted from
+    /// `max_ctx_tokens` (capped at 1/3 of `max_ctx_tokens`) so compaction fires
+    /// before `prompt + max_tokens` overflows the upstream context ceiling.
+    pub reserve_output_tokens: usize,
+    /// `CARTA` cold-prefix hook: true when the upstream prefix cache for this
+    /// session is known to be cold/evicted, allowing free compaction above
+    /// `target_low_pct` without paying extra cache-invalidation penalty.
+    pub cold_cache: bool,
+}
+
+impl<'a> RefoldSessionOptions<'a> {
+    pub fn basic(
+        query: Option<&'a str>,
+        links: &'a QueryLinks,
+        committed_mem_ids: &'a std::collections::HashSet<String>,
+        base_prompt_chars: usize,
+    ) -> Self {
+        Self {
+            query,
+            links,
+            committed_mem_ids,
+            base_prompt_chars,
+            chars_per_token_x100: 0,
+            reserve_output_tokens: 0,
+            cold_cache: false,
+        }
+    }
+}
+
+/// Format a per-occurrence commitment key so folding the 1st occurrence of a
+/// repeated message never prematurely folds an unfolded 2nd occurrence later in
+/// the conversation. Occurrence `0` stays bare `mem:...` for DB compatibility.
+pub fn committed_occurrence_key(mem_id: &str, occurrence: usize) -> String {
+    if occurrence == 0 {
+        mem_id.to_string()
+    } else {
+        format!("{mem_id}#{occurrence}")
     }
 }
 
@@ -202,10 +282,65 @@ pub fn plan_refold_linked(
     query: Option<&str>,
     links: &QueryLinks,
 ) -> Vec<FoldingDecision> {
+    let empty_committed = std::collections::HashSet::new();
+    plan_refold_session(
+        inputs,
+        cfg,
+        &RefoldSessionOptions::basic(query, links, &empty_committed, 0),
+    )
+}
+
+/// Session-aware ReFold planner:
+/// 1. Pre-prefill admission crushing for noisy `bash` logs & large JSON arrays,
+/// 2. Strict monotonic preservation of `committed_mem_ids` (occurrence-aware),
+/// 3. Calibrated high/low-watermark hysteresis (`activate_pct` -> `target_low_pct`)
+///    with optional cold-prefix opportunistic compaction (`CARTA`),
+/// 4. Chronological horizon cleanup for ancient sparse blocks + milestone flushing.
+pub fn plan_refold_session(
+    inputs: &[RefoldInput],
+    cfg: &RefoldConfig,
+    opts: &RefoldSessionOptions<'_>,
+) -> Vec<FoldingDecision> {
     let mut decisions: Vec<Option<FoldingDecision>> = vec![None; inputs.len()];
     let mut by_kind: [Vec<usize>; 6] = Default::default();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut occurrence_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    let query_terms = opts.query.map(significant_terms).unwrap_or_default();
+    let graph_guard = cfg.query_guard && cfg.query_guard_graph;
+    let protected = |input: &RefoldInput| {
+        cfg.query_guard
+            && (query_protects(&input.content, &query_terms, cfg)
+                || (graph_guard && opts.links.protects(input)))
+    };
 
     for (idx, input) in inputs.iter().enumerate() {
+        let admission_eligible = cfg.admission_crush_chars > 0
+            && input.content.len() > cfg.admission_crush_chars
+            && !input.content.starts_with("[folded:")
+            && (input.kind == BlockKind::Bash
+                || (input.kind == BlockKind::Tool
+                    && input.content.trim_start().starts_with('[')
+                    && crate::canonical::summarize_json_array(
+                        &canonicalize_terminal(&input.content),
+                        cfg.summary_chars,
+                    )
+                    .is_some()));
+
+        if admission_eligible {
+            let canonical = canonicalize_terminal(&input.content);
+            let mem_id = FoldedBlock::mem_id_for_salted(&canonical, &cfg.salt);
+            *occurrence_counts.entry(mem_id).or_insert(0) += 1;
+            let mut decision = fold_decision(idx, inputs, cfg, &mut seen, true);
+            if decision.reason == FoldReason::Folded {
+                decision.reason = FoldReason::FoldedAtAdmission;
+            }
+            decision.query_matched = protected(input);
+            decisions[idx] = Some(decision);
+            continue;
+        }
+
         let budget = input.kind.inline_budget(cfg);
         if input.content.len() <= budget {
             decisions[idx] = Some(FoldingDecision {
@@ -213,27 +348,104 @@ pub fn plan_refold_linked(
                 reason: FoldReason::UnderBudget,
                 replacement: None,
                 block: None,
+                query_matched: false,
             });
-        } else {
-            by_kind[kind_slot(input.kind)].push(idx);
+            continue;
         }
+
+        if !input.content.starts_with("[folded:") {
+            let canonical = canonicalize_terminal(&input.content);
+            let mem_id = FoldedBlock::mem_id_for_salted(&canonical, &cfg.salt);
+            let occ = *occurrence_counts.get(&mem_id).unwrap_or(&0);
+            occurrence_counts.insert(mem_id.clone(), occ + 1);
+            let occ_key = committed_occurrence_key(&mem_id, occ);
+            if !opts.committed_mem_ids.is_empty() && opts.committed_mem_ids.contains(&occ_key) {
+                let mut decision = fold_decision(idx, inputs, cfg, &mut seen, false);
+                if decision.reason == FoldReason::Folded {
+                    decision.reason = FoldReason::FoldedMonotonic;
+                }
+                decision.query_matched = protected(input);
+                decisions[idx] = Some(decision);
+                continue;
+            }
+        }
+
+        by_kind[kind_slot(input.kind)].push(idx);
     }
 
-    let query_terms = query.map(significant_terms).unwrap_or_default();
-    let graph_guard = cfg.query_guard && cfg.query_guard_graph;
-    let protected = |input: &RefoldInput| {
-        cfg.query_guard
-            && (query_protects(&input.content, &query_terms, cfg)
-                || (graph_guard && links.protects(input)))
+    // High/low-watermark hysteresis gating:
+    // Estimate live prompt tokens after admission crushing + monotonic folds
+    // using calibrated `chars_per_token_x100` (falling back to 3.55 chars/tok).
+    let mut watermark_compaction_epoch = false;
+    if cfg.max_ctx_tokens > 0 && cfg.activate_pct > 0.0 {
+        let live_chars: usize = opts.base_prompt_chars
+            + inputs
+                .iter()
+                .enumerate()
+                .map(|(i, inp)| {
+                    decisions[i]
+                        .as_ref()
+                        .and_then(|d| d.replacement.as_ref())
+                        .map_or(inp.content.len(), String::len)
+                })
+                .sum::<usize>();
+        let cpt_x100 = if opts.chars_per_token_x100 > 0 {
+            opts.chars_per_token_x100.clamp(120, 600)
+        } else {
+            355
+        };
+        let est_tokens = (live_chars.saturating_mul(100)).div_ceil(cpt_x100);
+        let reserve = opts.reserve_output_tokens.min(cfg.max_ctx_tokens / 3);
+        let avail_ctx = cfg.max_ctx_tokens.saturating_sub(reserve).max(1);
+        let watermark =
+            ((avail_ctx as f64) * (cfg.activate_pct.clamp(0.0, 1.0) as f64)).round() as usize;
+        let low_target =
+            ((avail_ctx as f64) * (cfg.target_low_pct.clamp(0.0, 1.0) as f64)).round() as usize;
+        let cold_opportunistic = opts.cold_cache && low_target > 0 && est_tokens > low_target;
+
+        if est_tokens <= watermark && !cold_opportunistic {
+            for indices in &by_kind {
+                for &idx in indices {
+                    decisions[idx] = Some(FoldingDecision {
+                        original_index: idx,
+                        reason: FoldReason::KeptRecent,
+                        replacement: None,
+                        block: None,
+                        query_matched: false,
+                    });
+                }
+            }
+            return finalize_decisions(decisions);
+        }
+        watermark_compaction_epoch = true;
+    }
+
+    // During a high-watermark compaction epoch, flush all eligible blocks in one
+    // batch (`stride = 1`) and do not leave ancient sparse-kind blocks (e.g. an
+    // old Turn 2 `prose` reply sitting ahead of 30 folded `read` blocks) inline
+    // inside the compacted prefix where they would fold out-of-order later and
+    // wipe hybrid GDN/KV checkpoints.
+    let stride = if watermark_compaction_epoch && cfg.target_low_pct > 0.0 {
+        1
+    } else {
+        cfg.stride.max(1)
     };
-    let stride = cfg.stride.max(1);
     let keep = cfg.keep_recent;
-    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let tail_horizon = if watermark_compaction_epoch && cfg.target_low_pct > 0.0 {
+        inputs.len().saturating_sub((keep.max(1) * 4).max(8))
+    } else {
+        0
+    };
     let mut kind_folded = [false; 6];
 
     for (slot, indices) in by_kind.iter().enumerate() {
         let total = indices.len();
-        let keep_count = total.min(keep);
+        let mut keep_count = total.min(keep);
+        if tail_horizon > 0 {
+            while keep_count > 0 && indices[total - keep_count] < tail_horizon {
+                keep_count -= 1;
+            }
+        }
         let foldable = &indices[..total - keep_count];
 
         // Milestone batching: fold in whole `stride` groups, oldest first. The
@@ -267,6 +479,7 @@ pub fn plan_refold_linked(
                     reason,
                     replacement: None,
                     block: None,
+                    query_matched: false,
                 });
                 continue;
             }
@@ -276,10 +489,11 @@ pub fn plan_refold_linked(
                     reason: FoldReason::ProtectedByQuery,
                     replacement: None,
                     block: None,
+                    query_matched: false,
                 });
                 continue;
             }
-            let mut decision = fold_decision(idx, inputs, cfg, &mut seen);
+            let mut decision = fold_decision(idx, inputs, cfg, &mut seen, false);
             // Positions past the regular milestone only got here because the
             // valve tripped; report that so callers can log the emergency path.
             if pos >= milestone && decision.reason == FoldReason::Folded {
@@ -297,6 +511,7 @@ pub fn plan_refold_linked(
                 reason: FoldReason::KeptRecent,
                 replacement: None,
                 block: None,
+                query_matched: false,
             });
         }
     }
@@ -317,7 +532,7 @@ pub fn plan_refold_linked(
             if kind_folded[kind_slot(inputs[idx].kind)] {
                 continue;
             }
-            let mut flushed = fold_decision(idx, inputs, cfg, &mut seen);
+            let mut flushed = fold_decision(idx, inputs, cfg, &mut seen, false);
             if flushed.reason == FoldReason::Folded {
                 flushed.reason = FoldReason::FoldedByEpoch;
             }
@@ -325,6 +540,10 @@ pub fn plan_refold_linked(
         }
     }
 
+    finalize_decisions(decisions)
+}
+
+fn finalize_decisions(decisions: Vec<Option<FoldingDecision>>) -> Vec<FoldingDecision> {
     decisions
         .into_iter()
         .enumerate()
@@ -334,6 +553,7 @@ pub fn plan_refold_linked(
                 reason: FoldReason::UnderBudget,
                 replacement: None,
                 block: None,
+                query_matched: false,
             })
         })
         .collect()
@@ -343,7 +563,8 @@ fn fold_decision(
     idx: usize,
     inputs: &[RefoldInput],
     cfg: &RefoldConfig,
-    seen: &mut std::collections::HashMap<String, String>,
+    seen: &mut std::collections::HashSet<String>,
+    admission: bool,
 ) -> FoldingDecision {
     let input = &inputs[idx];
     // Fold. Canonicalise first: ids must be stable across TTY/ANSI noise.
@@ -355,15 +576,13 @@ fn fold_decision(
         .line_end
         .unwrap_or_else(|| line_start.saturating_add(line_count).saturating_sub(1));
 
-    if let Some(existing_mem_id) = seen.get(&mem_id) {
+    if seen.contains(&mem_id) {
         return FoldingDecision {
             original_index: idx,
             reason: FoldReason::FoldedDuplicate,
-            replacement: Some(format!(
-                "[folded:dup {}L -> {}]",
-                line_count, existing_mem_id
-            )),
+            replacement: Some(format!("[folded:dup {}L -> {}]", line_count, mem_id)),
             block: None,
+            query_matched: false,
         };
     }
 
@@ -383,6 +602,11 @@ fn fold_decision(
                     Vec::new()
                 };
                 (json_summary, syms)
+            } else if admission && input.kind == BlockKind::Bash {
+                (
+                    extract_summary(&canonical, cfg.summary_chars),
+                    extract_bash_log_highlights(&canonical, cfg.symbol_budget_lines),
+                )
             } else {
                 (
                     extract_summary(&canonical, cfg.summary_chars),
@@ -408,13 +632,128 @@ fn fold_decision(
         raw_content: canonical,
     };
     let replacement = block.stub();
-    seen.insert(mem_id, replacement.clone());
+    seen.insert(mem_id);
     FoldingDecision {
         original_index: idx,
         reason: FoldReason::Folded,
         replacement: Some(replacement),
         block: Some(block),
+        query_matched: false,
     }
+}
+
+/// For noisy `bash` logs crushed at admission, keep 1-based line numbers on
+/// head lines, any error/anomaly lines anywhere in the log, and tail lines so
+/// root-cause lines (e.g. `L290: ... ERROR ... No space left on device`) stay
+/// directly visible without needing a `recall_memory` round-trip.
+fn extract_bash_log_highlights(canonical: &str, budget_lines: usize) -> Vec<String> {
+    if budget_lines == 0 {
+        return Vec::new();
+    }
+    let lines: Vec<(usize, &str)> = canonical
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.trim_end()))
+        .filter(|(_, l)| !l.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    let mut picked_idx: Vec<usize> = Vec::new();
+    let push_unique = |pos: usize, out: &mut Vec<usize>| {
+        if !out.contains(&pos) {
+            out.push(pos);
+        }
+    };
+
+    // Head (first 3 non-empty lines)
+    for pos in 0..lines.len().min(3) {
+        push_unique(pos, &mut picked_idx);
+    }
+
+    // Error / anomaly / code-symbol lines in the middle
+    let tail_start = lines.len().saturating_sub(3);
+    let mid_cap = budget_lines.saturating_sub(6).max(4);
+    let mut mid_added = 0usize;
+    let mut extra_errors = 0usize;
+    for (pos, &(_, line)) in lines.iter().enumerate() {
+        if pos < 3 || pos >= tail_start {
+            continue;
+        }
+        if is_log_anomaly_line(line) || is_symbol_line(line) {
+            if mid_added < mid_cap && picked_idx.len() + 3 < budget_lines {
+                push_unique(pos, &mut picked_idx);
+                mid_added += 1;
+            } else {
+                extra_errors += 1;
+            }
+        }
+    }
+
+    // Tail (last 3 non-empty lines)
+    for pos in tail_start..lines.len() {
+        if picked_idx.len() < budget_lines {
+            push_unique(pos, &mut picked_idx);
+        }
+    }
+    picked_idx.sort_unstable();
+
+    let mut out: Vec<String> = picked_idx
+        .into_iter()
+        .map(|pos| {
+            let (lineno, text) = lines[pos];
+            let trimmed = text.trim();
+            let capped = cap_line(trimmed, 190);
+            format!("│ L{lineno}: {capped}")
+        })
+        .collect();
+
+    if extra_errors > 0 {
+        out.push(format!("│ … (+{extra_errors} more log/symbol lines)"));
+    }
+    out
+}
+
+fn cap_line(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{} …", &text[..cut])
+}
+
+fn is_log_anomaly_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    const NEEDLES: &[&str] = &[
+        "error",
+        "fatal",
+        "panic",
+        "traceback",
+        "exception",
+        "failed",
+        "enospc",
+        "no space left",
+        "oom",
+        "killed",
+        "status=signal",
+        "degraded",
+        "✗",
+    ];
+    if NEEDLES.iter().any(|n| lower.contains(n)) {
+        return true;
+    }
+    if let Some(pos) = lower.find("exit=") {
+        let after = &lower[pos + 5..];
+        let code: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !code.is_empty() && code != "0" {
+            return true;
+        }
+    }
+    false
 }
 
 /// Significant query terms: lowercased words of 3+ characters, minus English
@@ -457,17 +796,71 @@ fn kind_slot(kind: BlockKind) -> usize {
     }
 }
 
-/// Extract the first meaningful lines up to `budget` characters.
+/// Extract the first meaningful lines up to `budget` characters, collapsing an
+/// oversized leading module docstring (`"""..."""` / `'''...'''`) to its title
+/// line so boilerplate headers do not hide the module's actual constants/types.
 pub fn extract_summary(canonical: &str, budget: usize) -> String {
     let mut out = String::new();
-    for line in canonical.lines() {
-        if line.trim().is_empty() {
+    let trimmed_start = canonical.trim_start();
+    let body = if budget >= 80
+        && (trimmed_start.starts_with("\"\"\"") || trimmed_start.starts_with("'''"))
+    {
+        let quote = &trimmed_start[..3];
+        let after_open = &trimmed_start[3..];
+        if let Some(close_rel) = after_open.find(quote) {
+            if close_rel > budget / 3 && close_rel <= 1_600 {
+                let first_line = trimmed_start.lines().next().unwrap_or("");
+                if !first_line.trim().is_empty() {
+                    out.push_str(first_line.trim_end());
+                }
+                &after_open[close_rel + 3..]
+            } else {
+                canonical
+            }
+        } else {
+            canonical
+        }
+    } else {
+        canonical
+    };
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
+        // Skip pure ASCII/Unicode table border lines (`┌────┬────┐`, `+----+----+`)
+        // in summaries so `budget` captures table headers/cells rather than borders.
+        if trimmed.chars().count() >= 6
+            && trimmed.chars().all(|c| {
+                matches!(
+                    c,
+                    '─' | '━'
+                        | '═'
+                        | '┌'
+                        | '┐'
+                        | '└'
+                        | '┘'
+                        | '├'
+                        | '┤'
+                        | '┬'
+                        | '┴'
+                        | '┼'
+                        | '│'
+                        | '+'
+                        | '-'
+                        | '='
+                        | ' '
+                )
+            })
+        {
+            continue;
+        }
+        let compact_line = crate::contracts::collapse_box_runs(line);
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(line);
+        out.push_str(&compact_line);
         if out.len() >= budget {
             break;
         }
@@ -611,6 +1004,50 @@ fn is_symbol_line(line: &str) -> bool {
         return true;
     }
 
+    // Decorators / attributes (`@dataclass`, `#[derive(...)]`).
+    if (t.starts_with('@') && t.len() > 2 && t.as_bytes()[1].is_ascii_alphabetic())
+        || t.starts_with("#[")
+    {
+        return true;
+    }
+
+    // Module/class UPPER_SNAKE_CASE constants (`BATCH_SIZE = 258`, `MAX_LEN: int = 8`).
+    if is_upper_constant_assignment(t) {
+        return true;
+    }
+
+    // Explicit contract/invariant/safety annotations inside methods or structs.
+    if lower.contains("# invariant")
+        || lower.contains("# contract")
+        || lower.contains("contract invariant")
+        || lower.contains("// invariant")
+        || lower.contains("// contract")
+        || lower.contains("// safety:")
+    {
+        return true;
+    }
+
+    false
+}
+
+fn is_upper_constant_assignment(t: &str) -> bool {
+    let ident_end = t
+        .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .unwrap_or(0);
+    if ident_end < 3 || !t.as_bytes()[0].is_ascii_uppercase() {
+        return false;
+    }
+    let ident = &t[..ident_end];
+    if !ident.chars().any(|c| c.is_ascii_uppercase()) {
+        return false;
+    }
+    let rest = t[ident_end..].trim_start();
+    if let Some(after_eq) = rest.strip_prefix('=') {
+        return !after_eq.starts_with('=');
+    }
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        return after_colon.contains('=');
+    }
     false
 }
 
@@ -658,6 +1095,7 @@ mod tests {
     fn stride_one_folds_every_eligible_block() {
         let cfg = RefoldConfig {
             stride: 1,
+            admission_crush_chars: 0,
             ..Default::default()
         };
         let inputs: Vec<RefoldInput> = (0..5)
@@ -697,6 +1135,7 @@ mod tests {
             keep_recent: 0,
             stride: 3,
             pending_max_chars: 24_000,
+            admission_crush_chars: 0,
             ..Default::default()
         };
         let inputs: Vec<RefoldInput> = (0..5)
@@ -726,6 +1165,7 @@ mod tests {
             keep_recent: 0,
             stride: 3,
             pending_max_chars: 10_000,
+            admission_crush_chars: 0,
             ..Default::default()
         };
         let inputs: Vec<RefoldInput> = (0..5)
@@ -860,6 +1300,7 @@ mod tests {
             .collect();
         let cfg = RefoldConfig {
             stride: 1,
+            admission_crush_chars: 0,
             ..Default::default()
         };
         let inputs = vec![
@@ -960,7 +1401,10 @@ mod tests {
 
     #[test]
     fn stub_is_one_line_plus_preserved_symbols() {
-        let cfg = RefoldConfig::default();
+        let cfg = RefoldConfig {
+            admission_crush_chars: 0,
+            ..Default::default()
+        };
         let mut content = String::new();
         for i in 0..4 {
             content.push_str(&format!("[tool{i}]\n"));
@@ -1081,6 +1525,7 @@ mod tests {
             .collect();
         let cfg = RefoldConfig {
             stride: 1,
+            admission_crush_chars: 0,
             ..Default::default()
         };
         let inputs = vec![
@@ -1119,6 +1564,7 @@ mod tests {
             stride: 3,
             pending_max_chars: 50_000,
             coordinated_epoch: true,
+            admission_crush_chars: 0,
             ..Default::default()
         };
         // Think has 5 oversized blocks: newest 2 KeptRecent, 3 foldable -> folds by stride=3.
@@ -1182,6 +1628,7 @@ mod tests {
 
         let cfg_on = RefoldConfig {
             coordinated_epoch: true,
+            admission_crush_chars: 0,
             ..Default::default()
         };
         let plan_on = plan_refold_guarded(
@@ -1195,6 +1642,7 @@ mod tests {
 
         let cfg_off = RefoldConfig {
             coordinated_epoch: false,
+            admission_crush_chars: 0,
             ..Default::default()
         };
         let plan_off = plan_refold_guarded(
@@ -1214,6 +1662,7 @@ mod tests {
             stride: 3,
             pending_max_chars: 50_000,
             coordinated_epoch: true,
+            admission_crush_chars: 0,
             ..Default::default()
         };
         // Each kind has only 2 foldable blocks (< stride 3, under pending_max_chars).
@@ -1232,5 +1681,307 @@ mod tests {
         assert_eq!(plan[3].reason, FoldReason::PendingMilestone);
         assert_eq!(plan[4].reason, FoldReason::PendingMilestone);
         assert_eq!(plan[5].reason, FoldReason::KeptRecent);
+    }
+
+    #[test]
+    fn admission_crushing_crushes_noisy_bash_and_json_while_keeping_read_and_think() {
+        let mut log_lines = Vec::new();
+        for i in 1..=400 {
+            if i == 290 {
+                log_lines.push(
+                    r#"03:41:52.418Z ERROR w7 shard=shard-7b msg="flush failed" exc="OSError: [Errno 28] No space left on device""#
+                        .to_string(),
+                );
+            } else {
+                log_lines.push(format!(
+                    "03:14:{:02}.000Z INFO w1 batch flushed seg={}",
+                    i % 60,
+                    i
+                ));
+            }
+        }
+        let log_content = log_lines.join("\n");
+        let rows: Vec<String> = (0..200)
+            .map(|i| {
+                if i == 142 {
+                    r#"{"disk_free_mb":41,"latency_ms":9840,"node":"shard-7b","status":"degraded"}"#
+                        .to_string()
+                } else {
+                    format!(
+                        r#"{{"disk_free_mb":{},"latency_ms":{},"node":"shard-{i:03}","status":"healthy"}}"#,
+                        4000 + i * 10,
+                        20 + i
+                    )
+                }
+            })
+            .collect();
+        let json_content = format!("[{}]", rows.join(","));
+
+        let cfg = RefoldConfig {
+            max_ctx_tokens: 131_072,
+            activate_pct: 0.45,
+            admission_crush_chars: 4_000,
+            ..Default::default()
+        };
+        let inputs = vec![
+            RefoldInput {
+                kind: BlockKind::Bash,
+                content: log_content,
+                path: None,
+                symbol: None,
+                line_start: None,
+                line_end: None,
+            },
+            RefoldInput {
+                kind: BlockKind::Tool,
+                content: json_content,
+                path: None,
+                symbol: None,
+                line_start: None,
+                line_end: None,
+            },
+            big(BlockKind::Read, "limiter"),
+            big(BlockKind::Think, "thought0"),
+        ];
+        let plan = plan_refold(&inputs, &cfg);
+        // Even on Turn 1 well below 45% watermark, noisy bash + json_array crush at admission.
+        assert_eq!(plan[0].reason, FoldReason::FoldedAtAdmission);
+        let log_stub = plan[0].replacement.as_ref().unwrap();
+        assert!(log_stub.contains("L290:"), "stub: {log_stub}");
+        assert!(
+            log_stub.contains("No space left on device"),
+            "stub: {log_stub}"
+        );
+        assert!(log_stub.contains("L1:"), "stub: {log_stub}");
+        assert!(log_stub.contains("L400:"), "stub: {log_stub}");
+
+        assert_eq!(plan[1].reason, FoldReason::FoldedAtAdmission);
+        let json_stub = plan[1].replacement.as_ref().unwrap();
+        assert!(json_stub.contains("shard-7b"), "stub: {json_stub}");
+        assert!(json_stub.contains("9840"), "stub: {json_stub}");
+
+        // Clean read & think stay untouched!
+        assert_eq!(plan[2].reason, FoldReason::KeptRecent);
+        assert!(plan[2].replacement.is_none());
+        assert_eq!(plan[3].reason, FoldReason::KeptRecent);
+        assert!(plan[3].replacement.is_none());
+    }
+
+    #[test]
+    fn high_watermark_gates_mid_history_folding_until_activate_pct() {
+        let cfg = RefoldConfig {
+            keep_recent: 1,
+            stride: 1,
+            max_ctx_tokens: 20_000,
+            activate_pct: 0.45, // 9,000 tokens -> ~27,000 chars
+            admission_crush_chars: 4_000,
+            ..Default::default()
+        };
+        // 3 Think blocks of 4000 chars each = 12,000 chars (~4,000 tokens <= 9,000)
+        let small_history: Vec<RefoldInput> = (0..3)
+            .map(|i| big(BlockKind::Think, &format!("t{i}")))
+            .collect();
+        let plan_under = plan_refold(&small_history, &cfg);
+        assert!(plan_under.iter().all(|d| d.replacement.is_none()));
+
+        // 8 Think blocks of 4000 chars each = 32,000 chars (~10,667 tokens > 9,000)
+        let over_history: Vec<RefoldInput> = (0..8)
+            .map(|i| big(BlockKind::Think, &format!("t{i}")))
+            .collect();
+        let plan_over = plan_refold(&over_history, &cfg);
+        assert!(plan_over[..7]
+            .iter()
+            .all(|d| d.reason == FoldReason::Folded));
+        assert_eq!(plan_over[7].reason, FoldReason::KeptRecent);
+    }
+
+    #[test]
+    fn monotonic_prefix_folding_never_unfolds_committed_blocks() {
+        let cfg = RefoldConfig {
+            keep_recent: 3,
+            stride: 1,
+            max_ctx_tokens: 100_000,
+            activate_pct: 0.45,
+            ..Default::default()
+        };
+        let mut target = big(BlockKind::Read, "limiter");
+        target.content = format!(
+            "fn _require_queue_headroom() {{\n{}\n}}",
+            "let headroom = statvfs_free_mb();\n".repeat(300)
+        );
+        let canonical = canonicalize_terminal(&target.content);
+        let target_mem_id = FoldedBlock::mem_id_for_salted(&canonical, &cfg.salt);
+
+        let mut committed = std::collections::HashSet::new();
+        committed.insert(target_mem_id);
+
+        let inputs = vec![target, big(BlockKind::Read, "newest")];
+        let links = QueryLinks::default();
+        let plan = plan_refold_session(
+            &inputs,
+            &cfg,
+            &RefoldSessionOptions::basic(
+                Some("_require_queue_headroom statvfs_free_mb"),
+                &links,
+                &committed,
+                0,
+            ),
+        );
+        // Even though prompt is tiny (well under 45%) and query matches target,
+        // the committed block stays FoldedMonotonic and flags query_matched!
+        assert_eq!(plan[0].reason, FoldReason::FoldedMonotonic);
+        assert!(plan[0].replacement.is_some());
+        assert!(plan[0].query_matched);
+        assert_eq!(plan[1].reason, FoldReason::KeptRecent);
+    }
+
+    #[test]
+    fn duplicate_stub_is_well_formed_and_occurrence_commitment_spares_second_copy() {
+        let cfg = RefoldConfig {
+            keep_recent: 1,
+            stride: 1,
+            max_ctx_tokens: 100_000,
+            activate_pct: 0.45,
+            ..Default::default()
+        };
+        let repeated = RefoldInput {
+            kind: BlockKind::Prose,
+            content: format!("identical prose reply\n{}", "p".repeat(3_600)),
+            path: None,
+            symbol: None,
+            line_start: None,
+            line_end: None,
+        };
+        let canonical = canonicalize_terminal(&repeated.content);
+        let mem_id = FoldedBlock::mem_id_for_salted(&canonical, &cfg.salt);
+
+        // Only the 1st occurrence (occurrence 0 -> bare mem_id) was committed on Turn N-1.
+        let mut committed = std::collections::HashSet::new();
+        committed.insert(committed_occurrence_key(&mem_id, 0));
+
+        let inputs = vec![repeated.clone(), repeated];
+        let links = QueryLinks::default();
+        let plan = plan_refold_session(
+            &inputs,
+            &cfg,
+            &RefoldSessionOptions::basic(None, &links, &committed, 0),
+        );
+        assert_eq!(plan[0].reason, FoldReason::FoldedMonotonic);
+        // 2nd copy is at the tail below high-watermark: must NOT be folded early!
+        assert_eq!(plan[1].reason, FoldReason::KeptRecent);
+        assert!(plan[1].replacement.is_none());
+
+        // When both copies DO fold, the 2nd stub is single-line `[folded:dup NL -> mem:...]`.
+        let mut both_committed = committed;
+        both_committed.insert(committed_occurrence_key(&mem_id, 1));
+        let plan_both = plan_refold_session(
+            &inputs,
+            &cfg,
+            &RefoldSessionOptions::basic(None, &links, &both_committed, 0),
+        );
+        assert_eq!(plan_both[1].reason, FoldReason::FoldedDuplicate);
+        let dup_stub = plan_both[1].replacement.as_ref().unwrap();
+        assert_eq!(dup_stub.lines().count(), 1, "dup stub: {dup_stub}");
+        assert!(
+            dup_stub.ends_with(&format!("-> {mem_id}]")),
+            "dup stub: {dup_stub}"
+        );
+    }
+
+    #[test]
+    fn extracts_constants_invariants_and_skips_docstring_boilerplate() {
+        let module = format!(
+            "\"\"\"Repository module pkg/graph/sentinel.py.\n\n\
+             This module is part of the graph planner package. {}\n\"\"\"\n\n\
+             from __future__ import annotations\n\
+             LOG_PREFIX = \"graph.sentinel\"\n\
+             BATCH_SIZE = 258\n\n\
+             class CycleSentinel:\n\
+             \x20   def __init__(self, start: str) -> None:\n\
+             \x20       self.tag = \"zz-4417\"  # contract invariant, do not change\n",
+            "Boilerplate text repeated across every synthetic file. ".repeat(6)
+        );
+        let summary = extract_summary(&module, 400);
+        assert!(
+            summary.contains("sentinel.py"),
+            "summary lost header: {summary}"
+        );
+        assert!(
+            summary.contains("BATCH_SIZE = 258"),
+            "summary wasted on boilerplate: {summary}"
+        );
+
+        let symbols = extract_symbols(&module, 20).join("\n");
+        assert!(symbols.contains("BATCH_SIZE = 258"), "symbols: {symbols}");
+        assert!(symbols.contains("zz-4417"), "symbols: {symbols}");
+    }
+
+    #[test]
+    fn hysteresis_epoch_compacts_ancient_sparse_prose_and_freezes_next_turns() {
+        let cfg = RefoldConfig {
+            keep_recent: 2,
+            stride: 3,
+            max_ctx_tokens: 40_000,
+            activate_pct: 0.50,
+            target_low_pct: 0.25,
+            query_guard: false,
+            ..Default::default()
+        };
+        // Turn 1..12: 1 ancient prose block at index 0 followed by 11 read blocks (~7,000 chars each).
+        // With calibrated 4.00 chars/tok (`chars_per_token_x100 = 400`), 12 * 7,000 = 84,000 chars
+        // = 21,000 tokens > 20,000 high-watermark -> triggers consolidated compaction epoch!
+        let mut inputs = Vec::new();
+        let mut prose0 = big(BlockKind::Prose, "ancient_prose");
+        prose0.content = format!("ancient reply\n{}", "a".repeat(7_000));
+        inputs.push(prose0);
+        for i in 0..11 {
+            let mut r = big(BlockKind::Read, &format!("mod_{i:02}"));
+            r.content = format!("def f_{i}():\n{}", "    pass\n".repeat(780));
+            inputs.push(r);
+        }
+
+        let empty = std::collections::HashSet::new();
+        let links = QueryLinks::default();
+        let opts = RefoldSessionOptions {
+            query: None,
+            links: &links,
+            committed_mem_ids: &empty,
+            base_prompt_chars: 0,
+            chars_per_token_x100: 400,
+            reserve_output_tokens: 0,
+            cold_cache: false,
+        };
+        let epoch_plan = plan_refold_session(&inputs, &cfg, &opts);
+        // Ancient sparse prose at index 0 MUST fold in the same epoch (no hole left behind!),
+        // milestone stragglers flush (`stride = 1`), and only the tail `keep_recent = 2` stay raw.
+        assert!(epoch_plan[0].is_folded(), "ancient prose left unfolded!");
+        assert!(epoch_plan[1..10].iter().all(|d| d.is_folded()));
+        assert_eq!(epoch_plan[10].reason, FoldReason::KeptRecent);
+        assert_eq!(epoch_plan[11].reason, FoldReason::KeptRecent);
+
+        // Commit those folded blocks and add 2 new ~7,000-char read blocks on the next turn:
+        // Live tokens are now ~7,500 (< 20,000 watermark) -> ZERO new mid-history folds!
+        let mut committed = std::collections::HashSet::new();
+        for d in &epoch_plan {
+            if let Some(b) = &d.block {
+                committed.insert(b.mem_id.clone());
+            }
+        }
+        for i in 11..13 {
+            let mut r = big(BlockKind::Read, &format!("mod_{i:02}"));
+            r.content = format!("def f_{i}():\n{}", "    pass\n".repeat(780));
+            inputs.push(r);
+        }
+        let next_opts = RefoldSessionOptions {
+            committed_mem_ids: &committed,
+            ..opts
+        };
+        let next_plan = plan_refold_session(&inputs, &cfg, &next_opts);
+        assert!(next_plan[..10]
+            .iter()
+            .all(|d| d.reason == FoldReason::FoldedMonotonic));
+        assert!(next_plan[10..]
+            .iter()
+            .all(|d| d.reason == FoldReason::KeptRecent));
     }
 }

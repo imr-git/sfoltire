@@ -60,6 +60,9 @@ pub struct Config {
     pub thinking_toggle_mode: ThinkingToggleMode,
     /// OpenAI-compatible base URL *including* `/v1`.
     pub upstream_url: String,
+    /// Optional explicit upstream context ceiling override (`n_ctx` / `max_seq_len`).
+    /// When `None`, the gateway probes the upstream (`/v1/model`, `/props`, `/v1/models`).
+    pub upstream_max_ctx: Option<usize>,
     /// Embedding service base URL *including* `/v1`.
     pub embed_url: String,
     pub embed_model: String,
@@ -78,8 +81,15 @@ pub struct Config {
     pub strip_reasoning: bool,
     pub request_timeout: Duration,
     pub max_conns: u32,
+    pub mcp_max_conns: u32,
     pub hnsw_ef_search: i32,
     pub trgm_threshold: f32,
+    /// Inject matching live `VERIFIED_TRUE`/`FALSIFIED` facts and `pin`/`live_*`
+    /// fields at the tail of `/v1/chat/completions` without mutating prefix cache.
+    pub tail_truth: bool,
+    /// Bounded character budget for automatic tail snippet recall when a client
+    /// has no MCP `recall_memory` tool registered (`0` disables auto-recall).
+    pub tail_recall_chars: usize,
     /// Strip the `-clean` suffix from a model alias and, depending on whether
     /// reasoning is enabled, ban Hanzi tokens upstream or remove them from the
     /// visible answer.
@@ -98,20 +108,33 @@ pub struct Config {
     pub loop_break_lambda: f32,
     pub loop_break_keep: usize,
     pub loop_break_max_tokens: u32,
+    /// UI language preference (`auto` | `es` | `en` | `zh`), persisted via Settings.
+    pub ui_lang: String,
+    /// UI timestamp format (`24h` | `iso` | `us`), persisted via Settings.
+    pub date_format: String,
+    /// Maximum HTTP request body size in MiB (default 512 MiB, configurable up
+    /// to 4096 MiB) so large multimodal images, videos, and KB uploads never hit
+    /// `413 Payload Too Large` (prefer `file:///abs/path` for multi-GB videos).
+    pub max_body_mb: usize,
+    /// Run pure-Rust deterministic pre-flight syntax & identifier-drift guards
+    /// (`date_1` vs `date_01`, invalid JSON/Python/HTML, escaped newlines) and
+    /// cross-lingual semantic session recall hints at the prompt tail.
+    pub contract_guard: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             bind: "127.0.0.1:8083".parse().expect("valid default bind addr"),
-            database_url: "postgres://sfoltire:CHANGE_ME@127.0.0.1:5433/sfoltire".to_string(),
+            database_url: "postgres://sfoltire:CHANGE_ME@127.0.0.1:5434/sfoltire".to_string(),
             api_token: None,
             index_allowlist: Vec::new(),
             thinking_toggle_mode: ThinkingToggleMode::Auto,
             upstream_url: "http://127.0.0.1:8080/v1".to_string(),
+            upstream_max_ctx: None,
             embed_url: "http://127.0.0.1:8082/v1".to_string(),
             embed_model: "microsoft/harrier-oss-v1-0.6b".to_string(),
-            embed_dim: 512,
+            embed_dim: 1024,
             embed_batch: 32,
             embed_enabled: true,
             reasoning_adapter: "qwen".to_string(),
@@ -124,8 +147,11 @@ impl Default for Config {
             strip_reasoning: false,
             request_timeout: Duration::from_secs(600),
             max_conns: 16,
+            mcp_max_conns: 2,
             hnsw_ef_search: 100,
             trgm_threshold: 0.15,
+            tail_truth: true,
+            tail_recall_chars: 1_200,
             clean_alias: true,
             hanzi_ban_path: None,
             hanzi_ban_ids: Vec::new(),
@@ -137,6 +163,10 @@ impl Default for Config {
             loop_break_lambda: 0.7,
             loop_break_keep: 6,
             loop_break_max_tokens: 1_600,
+            ui_lang: "es".to_string(),
+            date_format: "24h".to_string(),
+            max_body_mb: 512,
+            contract_guard: true,
         }
     }
 }
@@ -158,12 +188,10 @@ impl Config {
             cfg.api_token = (!v.is_empty()).then_some(v);
         }
         if let Ok(v) = std::env::var("SFOLTIRE_INDEX_ALLOWLIST") {
-            cfg.index_allowlist = v
-                .split([',', ':'])
-                .map(str::trim)
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-                .collect();
+            cfg.index_allowlist = split_allowlist_paths(&v);
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_MCP_MAX_CONNS") {
+            cfg.mcp_max_conns = parse_env::<u32>("SFOLTIRE_MCP_MAX_CONNS", &v)?.clamp(1, 32);
         }
         if let Ok(v) = std::env::var("SFOLTIRE_THINKING_TOGGLE_MODE") {
             cfg.thinking_toggle_mode = ThinkingToggleMode::parse(&v).ok_or_else(|| {
@@ -173,10 +201,16 @@ impl Config {
             })?;
         }
         if let Ok(v) = std::env::var("SFOLTIRE_UPSTREAM") {
-            cfg.upstream_url = v.trim_end_matches('/').to_string();
+            cfg.upstream_url = normalize_v1_base_url(&v);
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_UPSTREAM_MAX_CTX") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.upstream_max_ctx = Some(parse_env("SFOLTIRE_UPSTREAM_MAX_CTX", trimmed)?);
+            }
         }
         if let Ok(v) = std::env::var("SFOLTIRE_EMBED_URL") {
-            cfg.embed_url = v.trim_end_matches('/').to_string();
+            cfg.embed_url = normalize_v1_base_url(&v);
         }
         if let Ok(v) = std::env::var("SFOLTIRE_EMBED_MODEL") {
             cfg.embed_model = v;
@@ -226,6 +260,23 @@ impl Config {
         if let Ok(v) = std::env::var("SFOLTIRE_REFOLD_COORDINATED_EPOCH") {
             cfg.refold.coordinated_epoch = truthy(&v);
         }
+        if let Ok(v) = std::env::var("SFOLTIRE_REFOLD_ACTIVATE_PCT") {
+            cfg.refold.activate_pct =
+                parse_env::<f32>("SFOLTIRE_REFOLD_ACTIVATE_PCT", &v)?.clamp(0.0, 1.0);
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_REFOLD_LOW_PCT") {
+            cfg.refold.target_low_pct =
+                parse_env::<f32>("SFOLTIRE_REFOLD_LOW_PCT", &v)?.clamp(0.0, 1.0);
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_ADMISSION_CRUSH_CHARS") {
+            cfg.refold.admission_crush_chars = parse_env("SFOLTIRE_ADMISSION_CRUSH_CHARS", &v)?;
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_TAIL_TRUTH") {
+            cfg.tail_truth = truthy(&v);
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_TAIL_RECALL_CHARS") {
+            cfg.tail_recall_chars = parse_env("SFOLTIRE_TAIL_RECALL_CHARS", &v)?;
+        }
         if let Ok(v) = std::env::var("SFOLTIRE_CLEAN_ALIAS") {
             cfg.clean_alias = truthy(&v);
         }
@@ -264,6 +315,12 @@ impl Config {
         }
         if let Ok(v) = std::env::var("SFOLTIRE_LOOP_BREAK_MAX_TOKENS") {
             cfg.loop_break_max_tokens = parse_env("SFOLTIRE_LOOP_BREAK_MAX_TOKENS", &v)?;
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_MAX_BODY_MB") {
+            cfg.max_body_mb = parse_env::<usize>("SFOLTIRE_MAX_BODY_MB", &v)?.clamp(2, 4096);
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_CONTRACT_GUARD") {
+            cfg.contract_guard = truthy(&v);
         }
         if let Ok(v) = std::env::var("SFOLTIRE_LOG") {
             // handled by main via tracing-subscriber; kept for completeness
@@ -309,8 +366,35 @@ impl Config {
     }
 
     pub fn embeddings_url(&self) -> String {
-        format!("{}/embeddings", self.embed_url)
+        format!("{}/embeddings", normalize_v1_base_url(&self.embed_url))
     }
+
+    pub fn embed_root(&self) -> String {
+        let base = normalize_v1_base_url(&self.embed_url);
+        base.strip_suffix("/v1")
+            .unwrap_or(&base)
+            .trim_end_matches('/')
+            .to_string()
+    }
+}
+
+/// Normalize an OpenAI-compatible base URL so both `http://host:8082` and
+/// `http://host:8082/v1` (or accidental `/v1/embeddings` suffixes pasted in UI)
+/// resolve cleanly to `<origin>/v1` (while preserving custom subpaths like
+/// `/api/v1` or `/openai/v1`).
+pub fn normalize_v1_base_url(raw: &str) -> String {
+    let mut s = raw.trim().trim_end_matches('/').to_string();
+    for suffix in ["/chat/completions", "/embeddings", "/models"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim_end_matches('/').to_string();
+        }
+    }
+    if let Ok(parsed) = reqwest::Url::parse(&s) {
+        if parsed.path().is_empty() || parsed.path() == "/" {
+            return format!("{s}/v1");
+        }
+    }
+    s
 }
 
 fn parse_env<T: std::str::FromStr>(name: &str, raw: &str) -> Result<T, GatewayError>
@@ -327,4 +411,42 @@ pub fn truthy(v: &str) -> bool {
         v.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+/// Split `SFOLTIRE_INDEX_ALLOWLIST` on `,`, `;`, or Unix `:` while preserving
+/// Windows drive prefixes (`C:\...` or `C:/...`).
+pub fn split_allowlist_paths(raw: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let is_sep = if b == b',' || b == b';' {
+            true
+        } else if b == b':' {
+            let seg_len = i - start;
+            let is_win_drive = seg_len == 1
+                && bytes[start].is_ascii_alphabetic()
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|&next| next == b'\\' || next == b'/');
+            !is_win_drive
+        } else {
+            false
+        };
+        if is_sep {
+            let piece = raw[start..i].trim();
+            if !piece.is_empty() {
+                out.push(PathBuf::from(piece));
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        out.push(PathBuf::from(tail));
+    }
+    out
 }

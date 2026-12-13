@@ -44,6 +44,9 @@ pub struct IndexRequest {
     /// Characters repeated at the start of the next chunk so a split expression
     /// is still visible to the embedder.
     pub chunk_overlap: usize,
+    /// Also index `.md`, `.txt`, and `.rst` prose documents and build narrative
+    /// graph edges (enabled for `docs`, `chat`, and `mixed` Knowledge Bases).
+    pub include_docs: bool,
 }
 
 impl IndexRequest {
@@ -58,11 +61,12 @@ impl IndexRequest {
             queue_embeddings: false,
             chunk_chars: 1_600,
             chunk_overlap: 260,
+            include_docs: false,
         }
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct IndexReport {
     pub files: usize,
     pub symbols: usize,
@@ -186,9 +190,11 @@ pub async fn index_project(
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let Some(language) = Language::from_path(path) else {
+        let code_lang = Language::from_path(path);
+        let is_doc = req.include_docs && code_lang.is_none() && is_doc_extension(path);
+        if code_lang.is_none() && !is_doc {
             continue;
-        };
+        }
         let Ok(meta) = entry.metadata() else {
             report.skipped += 1;
             continue;
@@ -243,15 +249,26 @@ pub async fn index_project(
             continue;
         };
         report.bytes += source.len() as u64;
-        let unit = parse_unit(
-            &rel,
-            &source,
-            language,
-            &req.project,
-            mtime_ns,
-            meta.len() as i64,
-            req,
-        );
+        let unit = if let Some(language) = code_lang {
+            parse_unit(
+                &rel,
+                &source,
+                language,
+                &req.project,
+                mtime_ns,
+                meta.len() as i64,
+                req,
+            )
+        } else {
+            parse_doc_unit(
+                &rel,
+                &source,
+                &req.project,
+                mtime_ns,
+                meta.len() as i64,
+                req,
+            )
+        };
         report.files += 1;
         report.symbols += unit.symbols.len();
         report.blocks += unit.blocks.len();
@@ -298,19 +315,35 @@ pub async fn index_project(
     // Two phases: every file's blocks must exist before any edge points at
     // them. A single interleaved pass violates `code_edges_dst_mem_id_fkey`
     // whenever a file imports a module that sorts later in the walk.
+    let job_id = gateway.activity.start_job(
+        &req.project,
+        "index",
+        "persisting blocks",
+        units.iter().map(|u| u.blocks.len()).sum(),
+    );
+
     let mut blocks: Vec<NewMemoryBlock> = Vec::new();
     for unit in &units {
         blocks.extend(persist_unit_blocks(gateway, req, unit).await?);
     }
+    gateway
+        .activity
+        .update_job(job_id, 0, blocks.len(), Some("building graph edges"));
     for unit in &units {
         report.edges += persist_unit_edges(gateway, req, unit, &ctx).await?;
     }
+    if req.include_docs {
+        report.edges += rebuild_document_edges(&gateway.pool, &req.project).await?;
+    }
 
     if req.embed {
+        gateway
+            .activity
+            .update_job(job_id, 0, blocks.len(), Some("embedding blocks"));
         report.embedded = if req.queue_embeddings {
             queue_embeddings(gateway, &blocks)
         } else {
-            embed_sync(gateway, &blocks).await
+            embed_sync_with_job(gateway, &blocks, Some(job_id)).await
         };
     }
 
@@ -324,6 +357,15 @@ pub async fn index_project(
     .await?;
 
     report.elapsed_ms = started.elapsed().as_millis();
+    gateway.activity.finish_job(
+        job_id,
+        true,
+        report.embedded.max(report.blocks),
+        Some(format!(
+            "{} files, {} blocks, {} edges",
+            report.files, report.blocks, report.edges
+        )),
+    );
     Ok(report)
 }
 
@@ -471,6 +513,7 @@ fn parse_unit(
         content_sha256: hex::decode(FoldedBlock::content_hash(source)).unwrap_or_default(),
         embedding: None,
         priority: 0.4,
+        session_id: None,
     });
 
     let mut symbols = Vec::new();
@@ -481,7 +524,9 @@ fn parse_unit(
         if start >= end {
             continue;
         }
-        let content = &source[start..end];
+        let Some(content) = source.get(start..end) else {
+            continue;
+        };
         if content.trim().is_empty() || content.len() > req.max_file_bytes as usize {
             continue;
         }
@@ -525,6 +570,7 @@ fn parse_unit(
                 content_sha256: hex::decode(FoldedBlock::content_hash(body)).unwrap_or_default(),
                 embedding: None,
                 priority: if chunk_idx == 0 { 1.0 } else { 0.8 },
+                session_id: None,
             });
         }
 
@@ -553,7 +599,11 @@ fn parse_unit(
 /// Split a symbol body into overlapping chunks, preferring line boundaries.
 /// Returns byte ranges that always fall on UTF-8 boundaries and never overlap
 /// themselves (the next chunk starts before the previous end).
-fn split_chunks(s: &str, max_chars: usize, overlap_chars: usize) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn split_chunks(
+    s: &str,
+    max_chars: usize,
+    overlap_chars: usize,
+) -> Vec<std::ops::Range<usize>> {
     let max_bytes = max_chars.max(400);
     if s.len() <= max_bytes {
         return std::iter::once(0..s.len()).collect();
@@ -592,9 +642,9 @@ fn split_chunks(s: &str, max_chars: usize, overlap_chars: usize) -> Vec<std::ops
 }
 
 fn line_at(s: &str, byte: usize) -> usize {
-    1 + s[..byte.min(s.len())]
-        .bytes()
-        .filter(|b| *b == b'\n')
+    1 + s.as_bytes()[..byte.min(s.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
         .count()
 }
 
@@ -726,35 +776,468 @@ fn queue_embeddings(gateway: &Gateway, blocks: &[NewMemoryBlock]) -> usize {
     queued
 }
 
-async fn embed_sync(gateway: &Gateway, blocks: &[NewMemoryBlock]) -> usize {
-    let Some(client) = &gateway.embed else {
+pub(crate) async fn embed_sync(gateway: &Gateway, blocks: &[NewMemoryBlock]) -> usize {
+    embed_sync_with_job(gateway, blocks, None).await
+}
+
+pub(crate) async fn embed_sync_with_job(
+    gateway: &Gateway,
+    blocks: &[NewMemoryBlock],
+    job_id: Option<u64>,
+) -> usize {
+    let Some(client) = gateway.embed_client() else {
         return 0;
     };
     let texts: Vec<(String, String)> = blocks
         .iter()
         .map(|b| (b.mem_id.clone(), b.text_for_embedding()))
         .collect();
+    let total = texts.len();
     let mut embedded = 0;
     for chunk in texts.chunks(32) {
         let inputs: Vec<String> = chunk.iter().map(|(_, t)| t.clone()).collect();
         match client.embed_documents(&inputs).await {
             Ok(vectors) => {
                 for ((mem_id, _), vector) in chunk.iter().zip(vectors.iter()) {
-                    let hv = pgvector::HalfVector::from_f32_slice(vector);
-                    if let Err(e) = store::set_embedding(&gateway.pool, mem_id, &hv).await {
+                    let (hv, raw_dim) = crate::embed::to_storage_halfvec(vector);
+                    if let Err(e) =
+                        store::set_embedding_with_dim(&gateway.pool, mem_id, &hv, raw_dim).await
+                    {
                         tracing::warn!(error = %e, mem_id = %mem_id, "failed to store embedding");
                     } else {
                         embedded += 1;
                     }
                 }
+                if let Some(jid) = job_id {
+                    gateway
+                        .activity
+                        .update_job(jid, embedded, total, Some("embedding"));
+                }
             }
             Err(e) => {
                 tracing::warn!(error = %e, "embedding batch failed during index");
+                if let Some(jid) = job_id {
+                    gateway.activity.finish_job(
+                        jid,
+                        false,
+                        embedded,
+                        Some(format!("embedding error: {e}")),
+                    );
+                }
                 break;
             }
         }
     }
     embedded
+}
+
+fn is_doc_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "txt" | "rst"))
+}
+
+fn parse_doc_unit(
+    rel: &str,
+    source: &str,
+    project: &str,
+    mtime_ns: i64,
+    size_bytes: i64,
+    req: &IndexRequest,
+) -> ParsedUnit {
+    let file_id = FoldedBlock::file_mem_id(project, rel);
+    let content_sha256 = hex::decode(FoldedBlock::content_hash(source)).unwrap_or_default();
+    let chunks = split_chunks(source, req.chunk_chars.max(400), req.chunk_overlap);
+    let total_chunks = chunks.len();
+    let mut blocks = Vec::with_capacity(total_chunks);
+    let title = Path::new(rel)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel);
+
+    for (idx, range) in chunks.iter().enumerate() {
+        let chunk_text = &source[range.clone()];
+        if chunk_text.trim().is_empty() {
+            continue;
+        }
+        let line_start = line_at(source, range.start);
+        let line_end = line_at(source, range.end.saturating_sub(1));
+        let symbol = if total_chunks > 1 {
+            format!("{title}#{}", idx + 1)
+        } else {
+            title.to_string()
+        };
+        let first_line = chunk_text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        let summary_head = sfoltire_core::truncate_chars(first_line, 120);
+        let summary = if total_chunks > 1 {
+            format!(
+                "{rel} [chunk {}/{}] ({} chars): {summary_head}",
+                idx + 1,
+                total_chunks,
+                chunk_text.len()
+            )
+        } else {
+            format!("{rel} ({} chars): {summary_head}", chunk_text.len())
+        };
+        let mem_id = FoldedBlock::symbol_chunk_mem_id(project, rel, title, 0, idx);
+        blocks.push(NewMemoryBlock {
+            mem_id,
+            project: project.to_string(),
+            source_kind: BlockKind::Prose.as_str().to_string(),
+            path: rel.to_string(),
+            symbol,
+            line_start: line_start as i32,
+            line_end: line_end as i32,
+            raw_content: chunk_text.to_string(),
+            folded_summary: summary,
+            content_sha256: hex::decode(FoldedBlock::content_hash(chunk_text)).unwrap_or_default(),
+            embedding: None,
+            priority: 0.6,
+            session_id: None,
+        });
+    }
+
+    ParsedUnit {
+        path: rel.to_string(),
+        mem_id: file_id,
+        // Placeholder; unused because `symbols`/`imports`/`calls` are empty and
+        // document edges are built by `rebuild_document_edges`.
+        language: Language::Rust,
+        symbols: Vec::new(),
+        calls: Vec::new(),
+        imports: Vec::new(),
+        blocks,
+        content_sha256,
+        mtime_ns,
+        size_bytes,
+    }
+}
+
+/// Build narrative and cross-reference graph edges (`doc_section`, `doc_next`,
+/// `doc_prev`, `doc_ref`) across `prose` blocks in a project so Personalized
+/// PageRank acts as a real 4th retrieval leg on chat & documentation KBs.
+pub async fn rebuild_document_edges(
+    pool: &sqlx::PgPool,
+    project: &str,
+) -> Result<usize, GatewayError> {
+    let mut rows = sqlx::query_as::<_, (String, String, i32, String)>(
+        r#"
+        SELECT mem_id, path, line_start, raw_content
+        FROM memory_blocks
+        WHERE project = $1
+          AND source_kind = 'prose'
+          AND path <> ''
+        ORDER BY path ASC, line_start ASC, created_at ASC, mem_id ASC
+        "#,
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await?;
+
+    if rows.len() < 2 {
+        rows = sqlx::query_as::<_, (String, String, i32, String)>(
+            r#"
+            SELECT mem_id,
+                   COALESCE(NULLIF(path, ''), source_kind || ':' || left(mem_id, 10)) AS path,
+                   line_start,
+                   raw_content
+            FROM memory_blocks
+            WHERE project = $1
+              AND char_length(raw_content) > 0
+            ORDER BY created_at ASC, line_start ASC, mem_id ASC
+            LIMIT 2500
+            "#,
+        )
+        .bind(project)
+        .fetch_all(pool)
+        .await?;
+    }
+
+    sqlx::query(
+        "DELETE FROM code_edges WHERE project = $1 AND edge_kind IN ('doc_next','doc_prev','doc_ref','doc_section')",
+    )
+    .bind(project)
+    .execute(pool)
+    .await?;
+
+    if rows.len() < 2 {
+        return Ok(0);
+    }
+
+    // Group chunks by document `path` in narrative order.
+    let mut doc_order: Vec<String> = Vec::new();
+    let mut by_doc: HashMap<String, Vec<(String, i32, String)>> = HashMap::new();
+    let mut all_ids: HashSet<String> = HashSet::with_capacity(rows.len());
+    for (mem_id, path, line_start, body) in rows {
+        all_ids.insert(mem_id.clone());
+        if !by_doc.contains_key(&path) {
+            doc_order.push(path.clone());
+        }
+        by_doc
+            .entry(path)
+            .or_default()
+            .push((mem_id, line_start, body));
+    }
+
+    // Map turn numbers (`47` -> first chunk mem_id of `turno_047.md` / `chunk_047`)
+    // and normalized file stems (`contexto.md` -> first chunk mem_id).
+    let turn_num_re = regex::Regex::new(r"(?i)(?:turno|turn|chunk)[_\-\s]*0*([1-9][0-9]{0,4})")
+        .expect("valid turn regex");
+    let mem_ref_re = regex::Regex::new(r"mem:[0-9a-f]{16}").expect("valid mem_id regex");
+    let arxiv_re =
+        regex::Regex::new(r"(?i)arxiv[:\s]+([0-9]{4}\.[0-9]{4,5})").expect("valid arxiv regex");
+
+    let mut turn_anchor: HashMap<u32, String> = HashMap::new();
+    let mut stem_anchor: HashMap<String, String> = HashMap::new();
+    for path in &doc_order {
+        let Some(first_id) = by_doc.get(path).and_then(|v| v.first()).map(|x| &x.0) else {
+            continue;
+        };
+        if let Some(cap) = turn_num_re.captures(path) {
+            if let Ok(num) = cap[1].parse::<u32>() {
+                turn_anchor.entry(num).or_insert_with(|| first_id.clone());
+            }
+        }
+        let base = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+        if base.len() >= 4 {
+            stem_anchor
+                .entry(base.clone())
+                .or_insert_with(|| first_id.clone());
+            if let Some((stem, _)) = base.rsplit_once('.') {
+                if stem.len() >= 5 {
+                    stem_anchor
+                        .entry(stem.to_string())
+                        .or_insert_with(|| first_id.clone());
+                }
+            }
+        }
+    }
+
+    let mut edge_map: HashMap<(String, String, &'static str), f32> = HashMap::new();
+    let mut add_edge = |src: &str, dst: &str, kind: &'static str, weight: f32| {
+        if src == dst {
+            return;
+        }
+        let entry = edge_map
+            .entry((src.to_string(), dst.to_string(), kind))
+            .or_insert(0.0);
+        if weight > *entry {
+            *entry = weight;
+        }
+    };
+
+    let mut arxiv_clusters: HashMap<String, Vec<String>> = HashMap::new();
+
+    for (doc_idx, path) in doc_order.iter().enumerate() {
+        let Some(chunks) = by_doc.get(path) else {
+            continue;
+        };
+        let first_id = &chunks[0].0;
+        for i in 0..chunks.len() {
+            let cur_id = &chunks[i].0;
+            let body = &chunks[i].2;
+            if i > 0 {
+                let prev_id = &chunks[i - 1].0;
+                add_edge(prev_id, cur_id, "doc_section", 1.6);
+                add_edge(cur_id, prev_id, "doc_section", 1.2);
+                if i > 1 {
+                    add_edge(cur_id, first_id, "doc_section", 1.0);
+                }
+            }
+
+            // Explicit `mem:<16hex>` references inside body.
+            for m in mem_ref_re.find_iter(body) {
+                let target = m.as_str();
+                if all_ids.contains(target) {
+                    add_edge(cur_id, target, "doc_ref", 1.8);
+                    add_edge(target, cur_id, "doc_ref", 1.1);
+                }
+            }
+            // Explicit `turno N` / `turn N` / `t47` references inside body.
+            for cap in turn_num_re.captures_iter(body) {
+                if let Ok(num) = cap[1].parse::<u32>() {
+                    if let Some(target) = turn_anchor.get(&num) {
+                        if target != first_id {
+                            add_edge(cur_id, target, "doc_ref", 1.6);
+                        }
+                    }
+                }
+            }
+            // Collect arXiv IDs for cross-document paper clustering.
+            for cap in arxiv_re.captures_iter(body) {
+                let aid = cap[1].to_ascii_lowercase();
+                let list = arxiv_clusters.entry(aid).or_default();
+                if !list.contains(cur_id) {
+                    list.push(cur_id.clone());
+                }
+            }
+        }
+
+        // Sequential narrative chain to next document (`turno_047 -> turno_048`).
+        if let Some(next_path) = doc_order.get(doc_idx + 1) {
+            if let Some(next_first) = by_doc.get(next_path).and_then(|c| c.first()) {
+                let last_id = &chunks.last().unwrap().0;
+                add_edge(last_id, &next_first.0, "doc_next", 0.85);
+                add_edge(first_id, &next_first.0, "doc_next", 0.65);
+                add_edge(&next_first.0, last_id, "doc_prev", 0.65);
+            }
+        }
+    }
+
+    for members in arxiv_clusters.values() {
+        if (2..=12).contains(&members.len()) {
+            let hub = &members[0];
+            for other in members.iter().skip(1) {
+                add_edge(hub, other, "doc_ref", 1.4);
+                add_edge(other, hub, "doc_ref", 1.4);
+            }
+        }
+    }
+
+    let edges: Vec<NewCodeEdge> = edge_map
+        .into_iter()
+        .map(|((src_mem_id, dst_mem_id, kind), weight)| NewCodeEdge {
+            project: project.to_string(),
+            src_mem_id,
+            dst_mem_id,
+            edge_kind: kind.to_string(),
+            weight,
+        })
+        .collect();
+
+    let total_edges = edges.len();
+    for batch in edges.chunks(500) {
+        store::insert_edges(pool, batch).await?;
+    }
+    Ok(total_edges)
+}
+
+/// Spawn an asynchronous background job to embed pending blocks (or re-embed
+/// legacy `<1024d` blocks when `upgrade_legacy` is true) for `project` (or all
+/// projects when `project` is `None`), reporting live batch progress in
+/// `gateway.activity`.
+pub fn spawn_reembed_job(gateway: Gateway, project: Option<String>, upgrade_legacy: bool) -> u64 {
+    let label = project.clone().unwrap_or_else(|| "*".to_string());
+    let job_id = gateway
+        .activity
+        .start_job(&label, "reembed_1024d", "scanning blocks", 0);
+
+    tokio::spawn(async move {
+        let Some(client) = gateway.embed_client() else {
+            gateway
+                .activity
+                .finish_job(job_id, false, 0, Some("embedder is disabled".to_string()));
+            return;
+        };
+        let target_dim = client.dimension().min(i16::MAX as usize) as i16;
+        let rows = sqlx::query_as::<_, crate::db::models::MemoryBlock>(
+            r#"
+            SELECT mem_id, project, source_kind, path, symbol, line_start, line_end,
+                   raw_content, folded_summary, content_sha256, embedding, priority,
+                   session_id, created_at
+            FROM memory_blocks
+            WHERE ($1::text IS NULL OR project = $1)
+              AND (
+                    embedding IS NULL
+                 OR ($2::bool AND COALESCE(embedding_dim, 512) < $3)
+              )
+            ORDER BY project ASC, created_at ASC
+            "#,
+        )
+        .bind(project.as_deref())
+        .bind(upgrade_legacy)
+        .bind(target_dim)
+        .fetch_all(&gateway.pool)
+        .await;
+
+        let blocks = match rows {
+            Ok(b) => b,
+            Err(e) => {
+                gateway
+                    .activity
+                    .finish_job(job_id, false, 0, Some(format!("query failed: {e}")));
+                return;
+            }
+        };
+
+        let total = blocks.len();
+        gateway
+            .activity
+            .update_job(job_id, 0, total, Some("embedding 1024d"));
+        if total == 0 {
+            gateway.activity.finish_job(
+                job_id,
+                true,
+                0,
+                Some("all blocks already at target dimension".to_string()),
+            );
+            return;
+        }
+
+        let mut done = 0usize;
+        for batch in blocks.chunks(32) {
+            let texts: Vec<String> = batch
+                .iter()
+                .map(|b| {
+                    let nb = NewMemoryBlock {
+                        mem_id: b.mem_id.clone(),
+                        project: b.project.clone(),
+                        source_kind: b.source_kind.clone(),
+                        path: b.path.clone(),
+                        symbol: b.symbol.clone(),
+                        line_start: b.line_start,
+                        line_end: b.line_end,
+                        raw_content: b.raw_content.clone(),
+                        folded_summary: b.folded_summary.clone(),
+                        content_sha256: b.content_sha256.clone(),
+                        embedding: None,
+                        priority: b.priority,
+                        session_id: b.session_id,
+                    };
+                    nb.text_for_embedding()
+                })
+                .collect();
+
+            match client.embed_documents(&texts).await {
+                Ok(vectors) => {
+                    for (b, vec) in batch.iter().zip(vectors.iter()) {
+                        let (hv, raw_dim) = crate::embed::to_storage_halfvec(vec);
+                        if store::set_embedding_with_dim(&gateway.pool, &b.mem_id, &hv, raw_dim)
+                            .await
+                            .is_ok()
+                        {
+                            done += 1;
+                        }
+                    }
+                    gateway
+                        .activity
+                        .update_job(job_id, done, total, Some("embedding 1024d"));
+                }
+                Err(e) => {
+                    gateway.activity.finish_job(
+                        job_id,
+                        false,
+                        done,
+                        Some(format!("embedder failed at {done}/{total}: {e}")),
+                    );
+                    return;
+                }
+            }
+        }
+
+        gateway.activity.finish_job(
+            job_id,
+            true,
+            done,
+            Some(format!("embedded {done}/{total} blocks ({target_dim}d)")),
+        );
+    });
+
+    job_id
 }
 
 // ── helpers ────────────────────────────────────────────────────────────────

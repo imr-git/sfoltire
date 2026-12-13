@@ -20,7 +20,11 @@ fn repo_root() -> PathBuf {
 }
 
 fn skip_dir(name: &str) -> bool {
-    matches!(name, "target" | ".git" | "node_modules")
+    matches!(name, "target" | ".git" | "node_modules" | "assets")
+}
+
+fn skip_file(name: &str) -> bool {
+    matches!(name, ".env" | ".env.local") || name.ends_with(".log") || name.ends_with(".bak")
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -39,7 +43,13 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
                 }
             }
         } else if meta.is_file() && meta.len() <= MAX_SCAN_BYTES {
-            out.push(path);
+            let ignored = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(skip_file);
+            if !ignored {
+                out.push(path);
+            }
         }
     }
 }

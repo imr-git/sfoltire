@@ -14,14 +14,13 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use pgvector::HalfVector;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tower_http::cors::{Any, CorsLayer};
@@ -41,11 +40,15 @@ use crate::web;
 use crate::Gateway;
 
 pub fn router(gateway: Gateway) -> Router {
-    let token = gateway
-        .cfg
+    let cfg = gateway.config();
+    let token = cfg
         .api_token
         .clone()
         .filter(|token| !token.trim().is_empty());
+    let max_body_bytes = cfg
+        .max_body_mb
+        .saturating_mul(1024 * 1024)
+        .max(16 * 1024 * 1024);
 
     let mut app = Router::new()
         .route("/", get(web::index))
@@ -56,7 +59,17 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/projects", get(list_projects))
+        .route("/v1/projects", get(list_projects).post(upsert_project))
+        .route("/v1/projects/{project}", delete(delete_project))
+        .route("/v1/projects/{project}/reembed", post(reembed_project))
+        .route(
+            "/v1/projects/{project}/graph",
+            get(project_graph_info).post(rebuild_project_graph),
+        )
+        .route("/v1/db/reset", post(reset_db))
+        .route("/v1/activity", get(activity_get))
+        .route("/v1/settings", get(settings_get).post(settings_post))
+        .route("/v1/settings/test", post(settings_test))
         .route("/v1/sessions", get(list_sessions).post(create_session))
         .route("/v1/sessions/clear", post(clear_sessions))
         .route("/v1/sessions/{id}", delete(delete_session))
@@ -67,7 +80,10 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/search", post(search))
         .route("/v1/memory/{mem_id}", get(recall))
         .route("/v1/truth", get(truth_get).post(truth_report))
+        .route("/v1/truth/{id}", delete(truth_delete))
+        .route("/v1/blackboard", get(blackboard_get))
         .route("/v1/index", post(index_project))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(TraceLayer::new_for_http())
         .layer(
             CorsLayer::new()
@@ -125,7 +141,8 @@ async fn health(State(gw): State<Gateway>) -> Response {
         .fetch_one(&gw.pool)
         .await
         .is_ok();
-    let project = gw.cfg.project.clone();
+    let cfg = gw.config();
+    let project = gw.active_default_project().await;
     let blocks = crate::db::store::count_memory_blocks(&gw.pool, &project)
         .await
         .unwrap_or(-1);
@@ -136,14 +153,42 @@ async fn health(State(gw): State<Gateway>) -> Response {
         .await
         .unwrap_or(-1);
 
-    let (pending, db_size, upstream_model, embed_ok) = tokio::join!(
+    let (
+        pending_project,
+        pending_global,
+        embed_queues,
+        db_live,
+        db_size,
+        upstream_model,
+        upstream_max_ctx,
+        embed_tel,
+    ) = tokio::join!(
         introspect::pending_embeddings(&gw.pool, &project),
+        introspect::pending_embeddings_global(&gw.pool),
+        introspect::embedding_queues_by_project(&gw.pool),
+        introspect::cross_process_db_activity(&gw.pool),
         introspect::db_size_bytes(&gw.pool),
         cached_upstream_model(&gw),
-        cached_embed_ok(&gw),
+        gw.upstream_max_ctx(),
+        gw.embed_telemetry(false),
     );
-    let pending = pending.unwrap_or(-1);
+    let pending_project = pending_project.unwrap_or(-1);
+    let pending_global = pending_global.unwrap_or(pending_project);
+    let embed_queues = embed_queues.unwrap_or_default();
+    let db_live = db_live.unwrap_or_default();
     let db_size = db_size.unwrap_or(-1);
+    let in_proc = gw.activity.snapshot();
+    let db_writes_60s =
+        db_live.messages_last_60s + db_live.blocks_last_60s + db_live.facts_last_60s;
+    let busy = !in_proc.active_requests.is_empty()
+        || !in_proc.active_jobs.is_empty()
+        || embed_tel.gateway_inflight_batches > 0
+        || pending_global > 0;
+
+    let url_port = reqwest::Url::parse(&cfg.database_url)
+        .ok()
+        .and_then(|u| u.port())
+        .unwrap_or(5433);
 
     let status = if db_ok {
         StatusCode::OK
@@ -155,37 +200,73 @@ async fn health(State(gw): State<Gateway>) -> Response {
         Json(json!({
             "status": if db_ok { "ok" } else { "degraded" },
             "version": env!("CARGO_PKG_VERSION"),
+            "ui_lang": cfg.ui_lang,
+            "date_format": cfg.date_format,
             "db": {
                 "ok": db_ok,
-                "url_port": 5433,
+                "url_port": url_port,
+                "url_masked": crate::settings::mask_database_url(&cfg.database_url),
                 "size_bytes": db_size,
+                "active_queries": db_live.active_pg_queries,
+                "connections": db_live.total_pg_connections,
+                "writes_60s": db_writes_60s,
             },
             "upstream": {
-                "url": gw.cfg.upstream_url,
+                "url": cfg.upstream_url,
                 "proxied": true,
                 "model": upstream_model,
+                "max_ctx": upstream_max_ctx,
             },
             "upstream_model": upstream_model,
             "embedding": {
-                "ok": embed_ok,
-                "enabled": gw.embed.is_some(),
-                "url": gw.cfg.embed_url,
-                "dim": gw.cfg.embed_dim,
+                "ok": embed_tel.ok,
+                "enabled": gw.embed_client().is_some(),
+                "url": cfg.embed_url,
+                "dim": cfg.embed_dim,
+                "storage_dim": crate::embed::PG_EMBED_DIM,
+                "model": embed_tel.model,
+                "runtime": embed_tel.runtime,
+                "device": embed_tel.device,
+                "threads": embed_tel.threads,
+                "rss_mb": embed_tel.rss_mb,
+                "native_dim": embed_tel.native_dim,
+                "max_tokens": embed_tel.max_tokens,
+                "cache_entries": embed_tel.cache_entries,
+                "cache_hits": embed_tel.cache_hits,
+                "inflight_batches": embed_tel.gateway_inflight_batches,
             },
-            "embedding_pending_blocks": pending,
+            "embedding_pending_blocks": pending_global,
+            "embedding_pending_project_blocks": pending_project,
+            "embedding_queues": embed_queues,
+            "activity_summary": {
+                "busy": busy,
+                "active_requests": in_proc.active_requests.len(),
+                "active_jobs": in_proc.active_jobs.len(),
+                "inflight_embed_batches": embed_tel.gateway_inflight_batches,
+                "db_writes_60s": db_writes_60s,
+                "last_write_project": db_live.last_write_project,
+                "last_write_agent": db_live.last_write_agent,
+            },
             "db_size_bytes": db_size,
             "reasoning_adapter": gw.adapter.name(),
-            "project": gw.cfg.project,
+            "project": cfg.project,
             "memory": { "blocks": blocks, "embeddings": embeddings, "edges": edges },
             "active_flags": {
-                "refold_stride": gw.cfg.refold.stride,
-                "pending_max_chars": gw.cfg.refold.pending_max_chars,
-                "query_guard": gw.cfg.refold.query_guard,
-                "query_guard_graph": gw.cfg.refold.query_guard_graph,
-                "coordinated_epoch": gw.cfg.refold.coordinated_epoch,
-                "loop_break": gw.cfg.loop_break,
-                "length_rescue": gw.cfg.length_rescue,
-                "clean_alias": gw.cfg.clean_alias,
+                "refold_stride": cfg.refold.stride,
+                "pending_max_chars": cfg.refold.pending_max_chars,
+                "refold_activate_pct": cfg.refold.activate_pct,
+                "refold_low_pct": cfg.refold.target_low_pct,
+                "admission_crush_chars": cfg.refold.admission_crush_chars,
+                "tail_truth": cfg.tail_truth,
+                "tail_recall_chars": cfg.tail_recall_chars,
+                "query_guard": cfg.refold.query_guard,
+                "query_guard_graph": cfg.refold.query_guard_graph,
+                "coordinated_epoch": cfg.refold.coordinated_epoch,
+                "loop_break": cfg.loop_break,
+                "length_rescue": cfg.length_rescue,
+                "clean_alias": cfg.clean_alias,
+                "contract_guard": cfg.contract_guard,
+                "max_body_mb": cfg.max_body_mb,
                 "watch_roots": gw.watch_roots(),
             },
         })),
@@ -200,7 +281,7 @@ async fn fetch_upstream_model(gw: &Gateway) -> Option<String> {
     let timeout = Duration::from_millis(1500);
     if let Ok(response) = gw
         .http
-        .get(format!("{}/model", gw.cfg.upstream_url))
+        .get(format!("{}/model", gw.config().upstream_url))
         .timeout(timeout)
         .send()
         .await
@@ -216,7 +297,7 @@ async fn fetch_upstream_model(gw: &Gateway) -> Option<String> {
 
     let response = gw
         .http
-        .get(format!("{}/models", gw.cfg.upstream_url))
+        .get(format!("{}/models", gw.config().upstream_url))
         .timeout(timeout)
         .send()
         .await
@@ -244,7 +325,6 @@ fn model_from_value(value: &Value) -> Option<String> {
 /// Health is polled continuously by the UI, so upstream metadata and embedder
 /// reachability are cached. Diagnostics bypass these and always probe live.
 const UPSTREAM_MODEL_TTL: Duration = Duration::from_secs(60);
-const EMBED_PING_TTL: Duration = Duration::from_secs(20);
 
 async fn cached_upstream_model(gw: &Gateway) -> Option<String> {
     if let Ok(guard) = gw.upstream_model_cache.lock() {
@@ -259,24 +339,6 @@ async fn cached_upstream_model(gw: &Gateway) -> Option<String> {
         *guard = Some((Instant::now(), value.clone()));
     }
     value
-}
-
-async fn cached_embed_ok(gw: &Gateway) -> bool {
-    if let Ok(guard) = gw.embed_ping_cache.lock() {
-        if let Some((at, ok)) = guard.as_ref() {
-            if at.elapsed() < EMBED_PING_TTL {
-                return *ok;
-            }
-        }
-    }
-    let ok = match &gw.embed {
-        Some(client) => client.ping().await,
-        None => false,
-    };
-    if let Ok(mut guard) = gw.embed_ping_cache.lock() {
-        *guard = Some((Instant::now(), ok));
-    }
-    ok
 }
 
 fn round2(value: f64) -> f64 {
@@ -322,13 +384,13 @@ async fn postgres_diagnostics(gw: &Gateway) -> (bool, Value) {
         .await
         .unwrap_or_default();
 
-    let mut probe = vec![0f32; gw.cfg.embed_dim.max(1)];
+    let mut probe = vec![0f32; crate::embed::PG_EMBED_DIM];
     if let Some(first) = probe.first_mut() {
         *first = 1.0;
     }
-    let probe = HalfVector::from_f32_slice(&probe);
+    let (probe, _) = crate::embed::to_storage_halfvec(&probe);
     let leg = Instant::now();
-    let rows = introspect::hnsw_probe(&gw.pool, &gw.cfg.project, &probe, 5).await;
+    let rows = introspect::hnsw_probe(&gw.pool, &gw.config().project, &probe, 5).await;
     let hnsw_ms = round2(leg.elapsed().as_secs_f64() * 1000.0);
 
     match (version, rows) {
@@ -354,7 +416,7 @@ async fn postgres_diagnostics(gw: &Gateway) -> (bool, Value) {
 }
 
 async fn harrier_diagnostics(gw: &Gateway) -> (bool, Value) {
-    let Some(client) = &gw.embed else {
+    let Some(client) = &gw.embed_client() else {
         return (
             false,
             json!({"ok": false, "enabled": false, "error": "embedding disabled"}),
@@ -366,14 +428,15 @@ async fn harrier_diagnostics(gw: &Gateway) -> (bool, Value) {
             let latency = round2(started.elapsed().as_secs_f64() * 1000.0);
             let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt() as f64;
             let dim = vector.len();
-            let ok = dim == gw.cfg.embed_dim && (norm - 1.0).abs() < 0.1;
+            let ok = dim > 0 && (norm - 1.0).abs() < 0.25;
             (
                 ok,
                 json!({
                     "ok": ok,
                     "enabled": true,
                     "dim": dim,
-                    "expected_dim": gw.cfg.embed_dim,
+                    "expected_dim": gw.config().embed_dim,
+                    "storage_dim": crate::embed::PG_EMBED_DIM,
                     "l2_norm": round4(norm),
                     "latency_ms": latency,
                 }),
@@ -406,11 +469,12 @@ async fn tabby_diagnostics(gw: &Gateway) -> (bool, Value) {
 async fn search_diagnostics(gw: &Gateway) -> (bool, Value) {
     let request = SearchRequest {
         query: "context gateway episodic memory".to_string(),
-        project: Some(gw.cfg.project.clone()),
+        project: Some(gw.config().project.clone()),
         top_k: Some(5),
         source_kinds: None,
         path_prefix: None,
         include_ppr: true,
+        exclude_session_folds: false,
     };
     match gw.search_timed(request).await {
         Ok((hits, timings)) => (
@@ -434,7 +498,7 @@ async fn search_diagnostics(gw: &Gateway) -> (bool, Value) {
 async fn list_models(State(gw): State<Gateway>) -> Result<Response, GatewayError> {
     let response = gw
         .http
-        .get(format!("{}/models", gw.cfg.upstream_url))
+        .get(format!("{}/models", gw.config().upstream_url))
         .send()
         .await?;
     forward_json(response).await
@@ -465,7 +529,7 @@ async fn create_session(
     State(gw): State<Gateway>,
     Json(body): Json<CreateSessionBody>,
 ) -> Result<Response, GatewayError> {
-    let project = body.project.unwrap_or_else(|| gw.cfg.project.clone());
+    let project = body.project.unwrap_or_else(|| gw.config().project.clone());
     let model = body.model.unwrap_or_else(|| "qwen4".to_string());
     let session = crate::db::store::create_session(&gw.pool, &project, &model).await?;
     Ok((StatusCode::CREATED, Json(session)).into_response())
@@ -517,7 +581,7 @@ async fn clear_sessions(
     State(gw): State<Gateway>,
     Json(body): Json<ClearSessionsBody>,
 ) -> Result<Response, GatewayError> {
-    let project = body.project.unwrap_or_else(|| gw.cfg.project.clone());
+    let project = body.project.unwrap_or_else(|| gw.config().project.clone());
     let older_than_days = if body.all {
         0
     } else {
@@ -565,21 +629,348 @@ async fn list_projects(State(gw): State<Gateway>) -> Result<Response, GatewayErr
     Ok(Json(json!({ "projects": projects })).into_response())
 }
 
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct IngestDocumentBody {
+    title: String,
+    content: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertProjectBody {
+    project: String,
+    title: Option<String>,
+    description: Option<String>,
+    source_kind: Option<String>,
+    root_path: Option<String>,
+    #[serde(default)]
+    index_root: bool,
+    #[serde(default)]
+    documents: Vec<IngestDocumentBody>,
+    #[serde(default = "default_true_flag")]
+    embed: bool,
+    /// When true (or omitted on large >64-chunk batches), run embedding in a
+    /// background job so the HTTP upload returns immediately and progress ticks
+    /// live in `/v1/activity`.
+    #[serde(default)]
+    async_embed: Option<bool>,
+    #[serde(default)]
+    activate: bool,
+}
+
+async fn upsert_project(
+    State(gw): State<Gateway>,
+    Json(body): Json<UpsertProjectBody>,
+) -> Result<Response, GatewayError> {
+    let documents = body
+        .documents
+        .into_iter()
+        .map(|d| crate::service::UpsertDocumentInput {
+            title: d.title,
+            content: d.content,
+            path: d.path,
+        })
+        .collect();
+    let input = crate::service::UpsertProjectInput {
+        project: body.project,
+        title: body.title,
+        description: body.description,
+        source_kind: body.source_kind,
+        root_path: body.root_path,
+        index_root: body.index_root,
+        documents,
+        embed: body.embed,
+        async_embed: body.async_embed,
+        activate: body.activate,
+    };
+    let outcome = gw
+        .upsert_project_kb(input, |root| gw.ensure_index_root_allowed(root))
+        .await?;
+    let indexed = outcome.indexed.map(|report| IndexResponse {
+        files: report.files,
+        symbols: report.symbols,
+        blocks: report.blocks,
+        edges: report.edges,
+        embedded: report.embedded,
+        skipped: report.skipped,
+        bytes: report.bytes,
+        elapsed_ms: report.elapsed_ms,
+    });
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "project": outcome.project,
+            "indexed": indexed,
+            "ingested_blocks": outcome.ingested_blocks,
+            "doc_edges": outcome.doc_edges,
+            "embedded": outcome.embedded,
+            "async_job_id": outcome.async_job_id,
+            "activated": outcome.activated,
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReembedBody {
+    #[serde(default = "default_true_flag")]
+    upgrade_legacy: bool,
+}
+
+async fn reembed_project(
+    State(gw): State<Gateway>,
+    Path(project): Path<String>,
+    body: Option<Json<ReembedBody>>,
+) -> Result<Response, GatewayError> {
+    let upgrade_legacy = body.map(|b| b.upgrade_legacy).unwrap_or(true);
+    let target = if project == "*" || project == "_all" {
+        None
+    } else {
+        Some(project.clone())
+    };
+    let job_id = crate::indexer::spawn_reembed_job(gw, target, upgrade_legacy);
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "accepted": true,
+            "project": project,
+            "job_id": job_id,
+            "upgrade_legacy": upgrade_legacy,
+        })),
+    )
+        .into_response())
+}
+
+async fn project_graph_info(
+    State(gw): State<Gateway>,
+    Path(project): Path<String>,
+) -> Result<Response, GatewayError> {
+    let overview = introspect::project_graph_overview(&gw.pool, &project).await?;
+    Ok(Json(overview).into_response())
+}
+
+async fn rebuild_project_graph(
+    State(gw): State<Gateway>,
+    Path(project): Path<String>,
+) -> Result<Response, GatewayError> {
+    let edges = crate::indexer::rebuild_document_edges(&gw.pool, &project).await?;
+    Ok(Json(json!({
+        "project": project,
+        "doc_edges": edges,
+    }))
+    .into_response())
+}
+
+async fn activity_get(State(gw): State<Gateway>) -> Result<Response, GatewayError> {
+    let cfg = gw.config();
+    let in_proc = gw.activity.snapshot();
+    let (queues, db_live, embed_tel, upstream_model, upstream_max_ctx, db_size) = tokio::join!(
+        introspect::embedding_queues_by_project(&gw.pool),
+        introspect::cross_process_db_activity(&gw.pool),
+        gw.embed_telemetry(false),
+        cached_upstream_model(&gw),
+        gw.upstream_max_ctx(),
+        introspect::db_size_bytes(&gw.pool),
+    );
+    let queues = queues.unwrap_or_default();
+    let db_live = db_live.unwrap_or_default();
+    let pending_global: i64 = queues.iter().map(|q| q.pending_blocks).sum();
+    let legacy_global: i64 = queues.iter().map(|q| q.legacy_dim_blocks).sum();
+    let db_writes_60s =
+        db_live.messages_last_60s + db_live.blocks_last_60s + db_live.facts_last_60s;
+    let busy = !in_proc.active_requests.is_empty()
+        || !in_proc.active_jobs.is_empty()
+        || embed_tel.gateway_inflight_batches > 0
+        || pending_global > 0;
+
+    Ok(Json(json!({
+        "busy": busy,
+        "gateway": in_proc,
+        "embedder": embed_tel,
+        "upstream": {
+            "url": cfg.upstream_url,
+            "model": upstream_model,
+            "max_ctx": upstream_max_ctx,
+            "activate_pct": cfg.refold.activate_pct,
+            "target_low_pct": cfg.refold.target_low_pct,
+            "watermark_tokens": upstream_max_ctx.map(|c| ((c as f64) * (cfg.refold.activate_pct as f64)).round() as usize),
+        },
+        "postgres": {
+            "url_masked": crate::settings::mask_database_url(&cfg.database_url),
+            "size_bytes": db_size.unwrap_or(-1),
+            "writes_60s": db_writes_60s,
+            "messages_last_60s": db_live.messages_last_60s,
+            "blocks_last_60s": db_live.blocks_last_60s,
+            "facts_last_60s": db_live.facts_last_60s,
+            "active_queries": db_live.active_pg_queries,
+            "total_connections": db_live.total_pg_connections,
+            "last_write_at": db_live.last_write_at,
+            "last_write_project": db_live.last_write_project,
+            "last_write_agent": db_live.last_write_agent,
+        },
+        "embedding_queues": {
+            "pending_total": pending_global,
+            "legacy_dim_total": legacy_global,
+            "by_project": queues,
+        },
+    }))
+    .into_response())
+}
+
+async fn settings_get(State(gw): State<Gateway>) -> Result<Response, GatewayError> {
+    let cfg = gw.config();
+    let detected_max_ctx = gw.upstream_max_ctx().await;
+    Ok(Json(crate::settings::view_from_config(&cfg, detected_max_ctx)).into_response())
+}
+
+async fn settings_post(
+    State(gw): State<Gateway>,
+    Json(patch): Json<crate::settings::SettingsPatch>,
+) -> Result<Response, GatewayError> {
+    let updated = crate::settings::persist_and_apply(&gw, patch).await?;
+    let detected_max_ctx = gw.upstream_max_ctx().await;
+    Ok(Json(json!({
+        "saved": true,
+        "settings": crate::settings::view_from_config(&updated, detected_max_ctx),
+    }))
+    .into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TestSettingsBody {
+    upstream_url: Option<String>,
+    embed_url: Option<String>,
+    embed_model: Option<String>,
+    embed_dim: Option<usize>,
+}
+
+async fn settings_test(
+    State(gw): State<Gateway>,
+    Json(body): Json<TestSettingsBody>,
+) -> Result<Response, GatewayError> {
+    let mut probe_cfg = (*gw.config()).clone();
+    if let Some(u) = body
+        .upstream_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        probe_cfg.upstream_url = crate::config::normalize_v1_base_url(u);
+    }
+    if let Some(u) = body.embed_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        probe_cfg.embed_url = crate::config::normalize_v1_base_url(u);
+    }
+    if let Some(m) = body.embed_model.as_deref().filter(|s| !s.trim().is_empty()) {
+        probe_cfg.embed_model = m.trim().to_string();
+    }
+    if let Some(d) = body.embed_dim {
+        probe_cfg.embed_dim = d.clamp(1, 4096);
+    }
+
+    let up_start = Instant::now();
+    let mut up_model: Option<String> = None;
+    for path in ["/model", "/models"] {
+        if let Ok(r) = gw
+            .http
+            .get(format!("{}{path}", probe_cfg.upstream_url))
+            .timeout(Duration::from_millis(2500))
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                if let Ok(v) = r.json::<Value>().await {
+                    up_model = model_from_value(&v).or_else(|| {
+                        v.get("data")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(model_from_value)
+                    });
+                    if up_model.is_none() {
+                        up_model = Some("(reachable)".to_string());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let upstream_ms = round2(up_start.elapsed().as_secs_f64() * 1000.0);
+
+    let em_start = Instant::now();
+    let embed_tel = match crate::embed::EmbedClient::from_config(&probe_cfg) {
+        Ok(c) => c.probe_telemetry().await,
+        Err(_) => crate::embed::EmbedderTelemetry::default(),
+    };
+    let embed_ms = round2(em_start.elapsed().as_secs_f64() * 1000.0);
+
+    Ok(Json(json!({
+        "upstream": {
+            "ok": up_model.is_some(),
+            "url": probe_cfg.upstream_url,
+            "model": up_model,
+            "latency_ms": upstream_ms,
+        },
+        "embedder": {
+            "ok": embed_tel.ok,
+            "url": probe_cfg.embed_url,
+            "model": embed_tel.model,
+            "device": embed_tel.device,
+            "rss_mb": embed_tel.rss_mb,
+            "native_dim": embed_tel.native_dim,
+            "latency_ms": embed_ms,
+        }
+    }))
+    .into_response())
+}
+
+async fn delete_project(
+    State(gw): State<Gateway>,
+    Path(project): Path<String>,
+) -> Result<Response, GatewayError> {
+    if crate::db::store::delete_project_cascade(&gw.pool, &project).await? {
+        Ok(Json(json!({ "deleted": true, "project": project })).into_response())
+    } else {
+        Err(GatewayError::NotFound(format!("project {project}")))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ResetDbBody {
+    confirm: String,
+}
+
+async fn reset_db(
+    State(gw): State<Gateway>,
+    Json(body): Json<ResetDbBody>,
+) -> Result<Response, GatewayError> {
+    if body.confirm != "RESET_ALL" {
+        return Err(GatewayError::bad_request(
+            "confirm must equal \"RESET_ALL\"",
+        ));
+    }
+    crate::db::store::reset_all_tables(&gw.pool).await?;
+    tracing::warn!("database truncated via POST /v1/db/reset");
+    Ok(Json(json!({ "reset": true })).into_response())
+}
+
 async fn list_blocks(
     State(gw): State<Gateway>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, GatewayError> {
-    let project = params
-        .get("project")
-        .map(String::as_str)
-        .unwrap_or(&gw.cfg.project);
+    let project = match params.get("project").map(String::as_str).map(str::trim) {
+        Some(p) if !p.is_empty() => p.to_string(),
+        _ => gw.active_default_project().await,
+    };
     let kind = params.get("kind").map(String::as_str);
     let limit = params
         .get("limit")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(50)
         .clamp(1, 500);
-    let blocks = introspect::list_blocks(&gw.pool, project, kind, limit).await?;
+    let blocks = introspect::list_blocks(&gw.pool, &project, kind, limit).await?;
     Ok(Json(json!({ "blocks": blocks })).into_response())
 }
 
@@ -601,15 +992,23 @@ async fn chat_completions(
     headers: HeaderMap,
     Json(mut body): Json<Value>,
 ) -> Result<Response, GatewayError> {
-    let project = header(&headers, "x-sfoltire-project").unwrap_or_else(|| gw.cfg.project.clone());
+    if body.get("messages").and_then(|m| m.as_array()).is_none() {
+        return Err(GatewayError::bad_request("messages must be an array"));
+    }
+    let explicit_project = header(&headers, "x-sfoltire-project");
+    let (project, project_explicit_or_matched) = gw
+        .resolve_request_project(
+            explicit_project.as_deref(),
+            body.get("messages")
+                .and_then(|m| m.as_array())
+                .map(Vec::as_slice),
+        )
+        .await;
     let mut model = body
         .get("model")
         .and_then(|m| m.as_str())
         .unwrap_or("qwen4")
         .to_string();
-    if body.get("messages").and_then(|m| m.as_array()).is_none() {
-        return Err(GatewayError::bad_request("messages must be an array"));
-    }
 
     // `-clean` is a per-request alias, never a real upstream model: strip it
     // before the session and the forwarded body see it. With reasoning off the
@@ -617,7 +1016,7 @@ async fn chat_completions(
     // visible answer is cleaned, because rewriting the reasoning would destroy
     // the answer that is still being formed.
     let mut clean = false;
-    if gw.cfg.clean_alias {
+    if gw.config().clean_alias {
         if let Some(stripped) = model.strip_suffix("-clean") {
             clean = true;
             model = stripped.to_string();
@@ -625,26 +1024,79 @@ async fn chat_completions(
         }
     }
     let reasoning_off = reasoning_off(&body);
-    if clean && reasoning_off && !gw.cfg.hanzi_ban_ids.is_empty() {
-        body["banned_tokens"] = json!(gw.cfg.hanzi_ban_ids);
+    if clean && reasoning_off && !gw.config().hanzi_ban_ids.is_empty() {
+        body["banned_tokens"] = json!(gw.config().hanzi_ban_ids);
     }
 
-    let session =
-        match header(&headers, "x-sfoltire-session").and_then(|s| Uuid::parse_str(&s).ok()) {
-            Some(id) => gw
-                .session(id)
-                .await?
-                .ok_or_else(|| GatewayError::NotFound(format!("session {id}")))?,
-            None => gw.ensure_session(&project, &model).await?,
-        };
+    let mut session = if let Some(id) =
+        header(&headers, "x-sfoltire-session").and_then(|s| Uuid::parse_str(&s).ok())
+    {
+        gw.session(id)
+            .await?
+            .ok_or_else(|| GatewayError::NotFound(format!("session {id}")))?
+    } else if let Some(affinity_id) = header(&headers, "x-session-id")
+        .or_else(|| header(&headers, "session-id"))
+        .or_else(|| header(&headers, "session_id"))
+        .and_then(|s| Uuid::parse_str(&s).ok())
+    {
+        gw.ensure_session_with_id(affinity_id, &project, &model)
+            .await?
+    } else {
+        gw.ensure_session(&project, &model).await?
+    };
+    if session.project != project
+        && (project_explicit_or_matched
+            || session.project == "sfoltire"
+            || session.project == "default")
+    {
+        let _ = crate::db::store::update_session_project(&gw.pool, session.id, &project).await;
+        session.project = project.clone();
+    }
+
+    let stream = body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let req_guard = gw
+        .activity
+        .begin_request(&project, &model, session.id.to_string(), stream);
+
+    let is_tool_continuation = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .and_then(|a| a.last())
+        .and_then(|m| m.get("role"))
+        .and_then(|r| r.as_str())
+        == Some("tool");
+
+    let allowed_media_roots: Vec<std::path::PathBuf> = if gw.config().index_allowlist.is_empty() {
+        gw.watch_roots()
+            .iter()
+            .map(|w| std::path::PathBuf::from(&w.root))
+            .collect()
+    } else {
+        gw.config().index_allowlist.clone()
+    };
+    if let Some(messages_mut) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
+        let converted =
+            crate::media::normalize_multimodal_messages(messages_mut, &allowed_media_roots).await?;
+        if converted > 0 {
+            tracing::info!(
+                session = %session.id,
+                videos = converted,
+                "transcoded video_url parts into image_url keyframes"
+            );
+        }
+    }
 
     // The query comes first: the guard must know what the user is asking before
     // it decides which old blocks may be folded.
     let user_text = last_user_text(&body);
     let prune = gw
-        .prune_chat_request_guarded(&mut body, &project, Some(&user_text))
+        .prune_chat_request_session(&mut body, &project, Some(&user_text), Some(&session))
         .await?;
-    gw.record_user_turn(session.id, &user_text, &prune).await?;
+    gw.record_user_turn_step(session.id, &user_text, &prune, is_tool_continuation)
+        .await?;
     if !prune.folded.is_empty() {
         tracing::info!(
             session = %session.id,
@@ -656,15 +1108,11 @@ async fn chat_completions(
 
     let upstream = gw
         .http
-        .post(gw.cfg.chat_completions_url())
+        .post(gw.config().chat_completions_url())
         .json(&body)
         .send()
         .await?;
     let status = upstream.status();
-    let stream = body
-        .get("stream")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
 
     if !status.is_success() {
         let text = upstream.text().await.unwrap_or_default();
@@ -675,10 +1123,11 @@ async fn chat_completions(
     }
 
     if stream {
-        stream_response(gw, upstream, session.id, body, user_text).await
+        stream_response(gw, upstream, session.id, body, user_text, req_guard).await
     } else {
         let mut value: Value = upstream.json().await?;
-        if gw.cfg.length_rescue {
+        if gw.config().length_rescue {
+            req_guard.set_phase("length_rescue");
             rescue_blank_length(&gw, &body, &mut value).await;
         }
         if clean && !reasoning_off {
@@ -687,7 +1136,7 @@ async fn chat_completions(
         let (content, reasoning) = crate::service::extract_assistant_message(
             &mut value,
             gw.adapter.as_ref(),
-            gw.cfg.strip_reasoning,
+            gw.config().strip_reasoning,
         );
         let usage = crate::service::usage_from_json(&value);
         if let Err(e) = gw
@@ -743,18 +1192,21 @@ async fn stream_response(
     session_id: Uuid,
     request: Value,
     user_text: String,
+    req_guard: crate::activity::RequestGuard,
 ) -> Result<Response, GatewayError> {
     let content_type = content_type(&upstream);
+    let cfg = gw.config();
 
-    // The loop breaker needs to inspect reasoning as it arrives; the plain path
-    // stays a pure byte-for-byte tee with telemetry on the side.
-    if gw.cfg.loop_break && gw.embed.is_some() {
-        return stream_with_loop_break(gw, upstream, session_id, request, user_text).await;
+    // Supervise SSE streams whenever semantic loop-break or streaming
+    // `length_rescue` is active; otherwise fall back to zero-overhead teeing.
+    if cfg.length_rescue || (cfg.loop_break && gw.embed_client().is_some()) {
+        return stream_supervised(gw, upstream, session_id, request, user_text, req_guard).await;
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
     let gateway = gw.clone();
     tokio::spawn(async move {
+        let _active = req_guard;
         let mut telemetry = SseTelemetry::new();
         while let Some(chunk) = rx.recv().await {
             telemetry.feed(&chunk);
@@ -772,31 +1224,100 @@ async fn stream_response(
     sse_response(content_type, body)
 }
 
-/// Streaming semantic loop break.
-///
-/// Bytes are forwarded as they arrive. In parallel the task segments reasoning
-/// paragraphs and embeds them; when two consecutive paragraphs are ~90% similar
-/// the upstream stream is dropped, the paragraphs are MMR-distilled and a new
-/// request (thinking disabled) is streamed to the same client. The client keeps
-/// the aborted reasoning and receives a real answer instead of a hang.
-async fn stream_with_loop_break(
+/// Filter SSE chunks to intercept a blank `finish_reason == "length"` event
+/// (before any visible `content` or `tool_calls` arrived) so streaming
+/// `length_rescue` can seamlessly continue instead of truncating the client.
+fn split_blank_length_sse(
+    pending: &mut Vec<u8>,
+    incoming: &[u8],
+    already_has_visible: bool,
+    already_intercepted: bool,
+) -> (Vec<u8>, bool, Vec<u8>) {
+    if already_has_visible && pending.is_empty() && !already_intercepted {
+        return (incoming.to_vec(), false, Vec::new());
+    }
+    pending.extend_from_slice(incoming);
+    let mut forward_now = Vec::new();
+    let mut held = Vec::new();
+    let mut intercepted = already_intercepted;
+
+    let mut start = 0usize;
+    while let Some(rel) = pending[start..].iter().position(|&b| b == b'\n') {
+        let end = start + rel + 1;
+        let slice = &pending[start..end];
+        start = end;
+
+        if intercepted {
+            held.extend_from_slice(slice);
+            continue;
+        }
+        let trimmed = String::from_utf8_lossy(slice);
+        let line = trimmed.trim_end_matches(&['\r', '\n'][..]).trim();
+        if let Some(payload) = line.strip_prefix("data:").map(str::trim) {
+            if !already_has_visible
+                && payload != "[DONE]"
+                && payload.contains("finish_reason")
+                && payload.contains("length")
+            {
+                if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                    if let Some(choice) = val.pointer("/choices/0") {
+                        let fr = choice.get("finish_reason").and_then(|v| v.as_str());
+                        let delta = choice
+                            .get("delta")
+                            .or_else(|| choice.get("message"))
+                            .unwrap_or(choice);
+                        let has_content = delta
+                            .get("content")
+                            .and_then(|c| c.as_str())
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let has_tools = delta
+                            .get("tool_calls")
+                            .and_then(|t| t.as_array())
+                            .is_some_and(|a| !a.is_empty());
+                        if fr == Some("length") && !has_content && !has_tools {
+                            intercepted = true;
+                            held.extend_from_slice(slice);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        forward_now.extend_from_slice(slice);
+    }
+    if start > 0 {
+        pending.drain(..start);
+    }
+    (forward_now, intercepted, held)
+}
+
+/// Unified streaming supervisor:
+/// 1. Streaming Semantic Loop Break (when `loop_break` + embedder enabled).
+/// 2. Streaming Length Rescue (when `length_rescue` enabled and upstream hits
+///    `finish_reason == "length"` inside `<think>` with 0 visible output).
+async fn stream_supervised(
     gw: Gateway,
     upstream: reqwest::Response,
     session_id: Uuid,
     request: Value,
     user_text: String,
+    req_guard: crate::activity::RequestGuard,
 ) -> Result<Response, GatewayError> {
     let content_type = content_type(&upstream);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
     tokio::spawn(async move {
-        let cfg = gw.cfg.clone();
-        let embed = gw.embed.clone();
+        let active_guard = req_guard;
+        let cfg = gw.config().clone();
+        let embed = gw.embed_client().clone();
         let mut telemetry = SseTelemetry::new();
         let mut tracker = ReasoningTracker::new(900);
         let mut detector = SemanticLoop::new(cfg.loop_break_cosine);
         let mut embeddings: Vec<Option<Vec<f32>>> = Vec::new();
         let mut failures = 0u32;
-        let mut triggered = false;
+        let mut loop_triggered = false;
+        let mut length_intercepted = false;
+        let mut sse_pending: Vec<u8> = Vec::new();
+        let mut held_length_lines: Vec<u8> = Vec::new();
         let mut client_gone = false;
         let mut stream = upstream.bytes_stream();
 
@@ -813,12 +1334,12 @@ async fn stream_with_loop_break(
                     chunk
                 }
             };
+            let had_visible = telemetry.has_visible_or_tool_output();
             telemetry.feed(&chunk);
 
             // Once visible content starts, or the embedder has failed twice,
-            // the detector can no longer fire: stop accumulating reasoning so a
-            // long answer does not grow the tracker without bound.
-            if !tracker.saw_content() && failures < 2 {
+            // the loop detector can no longer fire: skip embedding paragraphs.
+            if cfg.loop_break && !tracker.saw_content() && failures < 2 {
                 let paragraphs = tracker.feed(&chunk);
                 if let Some(embedder) = &embed {
                     for paragraph in paragraphs {
@@ -835,7 +1356,7 @@ async fn stream_with_loop_break(
                                     if tracker.think_tokens() >= cfg.loop_break_min_tokens
                                         && detector.push(vector.clone())
                                     {
-                                        triggered = true;
+                                        loop_triggered = true;
                                     }
                                 }
                                 embeddings.push(embedding);
@@ -855,16 +1376,51 @@ async fn stream_with_loop_break(
                 }
             }
 
-            if !send_or_closed(&tx, chunk).await {
+            let out_bytes = if cfg.length_rescue {
+                let (fwd, intercepted_now, held) = split_blank_length_sse(
+                    &mut sse_pending,
+                    &chunk,
+                    had_visible || telemetry.has_visible_or_tool_output(),
+                    length_intercepted,
+                );
+                if intercepted_now {
+                    length_intercepted = true;
+                }
+                if !held.is_empty() {
+                    held_length_lines.extend_from_slice(&held);
+                }
+                fwd
+            } else {
+                chunk.to_vec()
+            };
+
+            if !out_bytes.is_empty() && !send_or_closed(&tx, bytes::Bytes::from(out_bytes)).await {
                 client_gone = true;
                 break;
             }
-            if telemetry.saw_done() || triggered {
+            if telemetry.saw_done() || loop_triggered {
                 break;
             }
         }
 
-        if triggered && !client_gone && !telemetry.saw_done() && !tx.is_closed() {
+        if !sse_pending.is_empty() && !client_gone {
+            if length_intercepted {
+                held_length_lines.extend_from_slice(&sse_pending);
+            } else {
+                let _ =
+                    send_or_closed(&tx, bytes::Bytes::from(std::mem::take(&mut sse_pending))).await;
+            }
+        }
+
+        let need_length_rescue = !loop_triggered
+            && cfg.length_rescue
+            && !client_gone
+            && !telemetry.has_visible_or_tool_output()
+            && (length_intercepted || telemetry.finish_reason() == Some("length"))
+            && !telemetry.reasoning_text().trim().is_empty();
+
+        if loop_triggered && !client_gone && !telemetry.saw_done() && !tx.is_closed() {
+            active_guard.set_phase("loop_break");
             match distill_triggered(&mut tracker, &mut embeddings, &embed, &user_text, &cfg).await {
                 Some(plan) => {
                     tracing::info!(
@@ -874,8 +1430,6 @@ async fn stream_with_loop_break(
                         plan_chars = plan.len(),
                         "semantic loop detected; synthesising the final answer"
                     );
-                    // The aborted stream may have left a partial line behind;
-                    // the continuation must start on a clean boundary.
                     telemetry.reset_line_buffer();
                     match continue_after_loop(
                         &gw,
@@ -889,7 +1443,6 @@ async fn stream_with_loop_break(
                     {
                         Ok(()) if telemetry.saw_done() => {}
                         Ok(()) => {
-                            tracing::warn!("loop break continuation ended without [DONE]");
                             let _ = tx
                                 .send(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
                                 .await;
@@ -903,12 +1456,55 @@ async fn stream_with_loop_break(
                     }
                 }
                 None => {
-                    tracing::warn!("loop break triggered but distillation was empty");
                     let _ = tx
                         .send(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
                         .await;
                 }
             }
+        } else if need_length_rescue && !tx.is_closed() {
+            active_guard.set_phase("length_rescue");
+            let model = request
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("qwen4")
+                .to_string();
+            let plan = crate::proxy::rescue::compress_reasoning_for_stream(
+                &gw,
+                &model,
+                telemetry.reasoning_text(),
+            )
+            .await;
+            tracing::info!(
+                session = %session_id,
+                reasoning_chars = telemetry.reasoning_text().len(),
+                plan_chars = plan.len(),
+                "streaming length_rescue: recovering blank finish_reason=length"
+            );
+            telemetry.clear_finish_for_continuation();
+            gw.activity.record_rescue();
+            let rescue_budget = cfg.length_rescue_max_tokens.max(1_200);
+            match continue_after_loop(&gw, &request, &plan, &tx, &mut telemetry, rescue_budget)
+                .await
+            {
+                Ok(()) if telemetry.saw_done() => {}
+                Ok(()) => {
+                    let _ = tx
+                        .send(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
+                        .await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "streaming length rescue continuation failed");
+                    if !held_length_lines.is_empty() {
+                        let _ = tx.send(bytes::Bytes::from(held_length_lines)).await;
+                    } else {
+                        let _ = tx
+                            .send(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
+                            .await;
+                    }
+                }
+            }
+        } else if length_intercepted && !held_length_lines.is_empty() && !client_gone {
+            let _ = tx.send(bytes::Bytes::from(held_length_lines)).await;
         }
 
         record_stream(gw, session_id, telemetry).await;
@@ -982,19 +1578,19 @@ async fn continue_after_loop(
 ) -> Result<(), GatewayError> {
     let mut next = request.clone();
     next["stream"] = json!(true);
-    crate::proxy::thinking::apply_thinking_off(&gw.cfg, &mut next);
+    crate::proxy::thinking::apply_thinking_off(&gw.config(), &mut next);
     next["max_tokens"] = json!(max_tokens);
     if let Some(messages) = next.get_mut("messages").and_then(|m| m.as_array_mut()) {
         messages.push(json!({ "role": "assistant", "content": plan }));
         messages.push(json!({
             "role": "user",
-            "content": "Continue from the analysis above. Reply with the final answer                         (or the next tool call) directly, without repeating your reasoning."
+            "content": "Continue from the analysis above. Reply with the final answer (or the next tool call) directly, without repeating your reasoning."
         }));
     }
 
     let response = gw
         .http
-        .post(gw.cfg.chat_completions_url())
+        .post(gw.config().chat_completions_url())
         .json(&next)
         .send()
         .await?;
@@ -1117,8 +1713,13 @@ async fn search(
     State(gw): State<Gateway>,
     Json(req): Json<SearchRequest>,
 ) -> Result<Response, GatewayError> {
-    let hits = gw.search(req).await?;
-    Ok(Json(json!({ "hits": hits, "count": hits.len() })).into_response())
+    let (hits, truth_facts, _timings) = gw.search_full(req).await?;
+    Ok(Json(json!({
+        "hits": hits,
+        "count": hits.len(),
+        "truth_facts": truth_facts,
+    }))
+    .into_response())
 }
 
 async fn recall(
@@ -1151,7 +1752,10 @@ async fn truth_get(
         return Ok(Json(answer).into_response());
     }
 
-    let project = q.project.unwrap_or_else(|| gw.cfg.project.clone());
+    let project = match q.project {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => gw.active_default_project().await,
+    };
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     let statuses = q.status.map(|status| {
         status
@@ -1177,14 +1781,24 @@ struct ReportFactBody {
     depends_on_paths: Vec<String>,
     evidence_type: Option<String>,
     evidence_ref: Option<String>,
+    author_agent: Option<String>,
+    author_model: Option<String>,
+    session_id: Option<Uuid>,
+    confidence: Option<f32>,
 }
 
 async fn truth_report(
     State(gw): State<Gateway>,
+    headers: HeaderMap,
     Json(body): Json<ReportFactBody>,
 ) -> Result<Response, GatewayError> {
+    let header_agent = header(&headers, "x-sfoltire-agent");
+    let header_model = header(&headers, "x-sfoltire-model");
     let fact = NewFact {
-        project: body.project.unwrap_or_else(|| gw.cfg.project.clone()),
+        project: match body.project {
+            Some(p) if !p.trim().is_empty() => p,
+            _ => gw.active_default_project().await,
+        },
         subject: body.subject,
         predicate: body.predicate,
         value_json: body.value,
@@ -1192,9 +1806,33 @@ async fn truth_report(
         depends_on_paths: body.depends_on_paths,
         evidence_type: body.evidence_type.unwrap_or_else(|| "manual".to_string()),
         evidence_ref: body.evidence_ref.unwrap_or_default(),
+        author_agent: body.author_agent.or(header_agent).unwrap_or_default(),
+        author_model: body.author_model.or(header_model).unwrap_or_default(),
+        session_id: body.session_id,
+        confidence: body.confidence.unwrap_or(1.0),
     };
     let stored = gw.report_fact(fact).await?;
     Ok((StatusCode::CREATED, Json(stored)).into_response())
+}
+
+async fn truth_delete(
+    State(gw): State<Gateway>,
+    Path(id): Path<i64>,
+) -> Result<Response, GatewayError> {
+    if crate::db::store::delete_truth_fact(&gw.pool, id).await? {
+        Ok(Json(json!({ "deleted": true, "id": id })).into_response())
+    } else {
+        Err(GatewayError::NotFound(format!("truth fact #{id}")))
+    }
+}
+
+async fn blackboard_get(
+    State(gw): State<Gateway>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, GatewayError> {
+    let project = params.get("project").cloned();
+    let stats = gw.blackboard_stats(project).await?;
+    Ok(Json(stats).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1219,42 +1857,15 @@ struct IndexResponse {
     elapsed_ms: u128,
 }
 
-/// `POST /v1/index` must not turn a bearer token into read access to the whole
-/// filesystem. Configured allowlist wins; otherwise the roots registered by
-/// `serve --watch` are the boundary. With neither, keep the loopback default.
-fn ensure_index_allowed(gw: &Gateway, root: &str) -> Result<(), GatewayError> {
-    let allowed: Vec<std::path::PathBuf> = if gw.cfg.index_allowlist.is_empty() {
-        gw.watch_roots()
-            .iter()
-            .map(|w| std::path::PathBuf::from(&w.root))
-            .collect()
-    } else {
-        gw.cfg.index_allowlist.clone()
-    };
-    if allowed.is_empty() {
-        return Ok(());
-    }
-    let candidate = std::fs::canonicalize(root).map_err(|error| {
-        GatewayError::bad_request(format!("index root {root:?} is not accessible: {error}"))
-    })?;
-    for permit in allowed {
-        if let Ok(permit) = std::fs::canonicalize(&permit) {
-            if candidate.starts_with(&permit) {
-                return Ok(());
-            }
-        }
-    }
-    Err(GatewayError::bad_request(format!(
-        "index root {root:?} is outside SFOLTIRE_INDEX_ALLOWLIST / watched roots"
-    )))
-}
-
 async fn index_project(
     State(gw): State<Gateway>,
     Json(body): Json<IndexBody>,
 ) -> Result<Response, GatewayError> {
-    let project = body.project.unwrap_or_else(|| gw.cfg.project.clone());
-    ensure_index_allowed(&gw, &body.root)?;
+    let project = match body.project {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => gw.active_default_project().await,
+    };
+    gw.ensure_index_root_allowed(&body.root)?;
     let mut req = crate::indexer::IndexRequest::new(body.root, project);
     req.embed = body.embed;
     req.prune = body.prune;

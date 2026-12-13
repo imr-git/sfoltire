@@ -13,6 +13,7 @@
 //! Pure domain logic (ReFold, DeLoop, canonicalisation, adapters, PageRank,
 //! RRF) lives in `sfoltire-core` and is fully unit-tested without a database.
 
+pub mod activity;
 pub mod bench;
 pub mod config;
 pub mod db;
@@ -20,8 +21,10 @@ pub mod embed;
 pub mod error;
 pub mod indexer;
 pub mod mcp_server;
+pub mod media;
 pub mod proxy;
 pub mod service;
+pub mod settings;
 pub mod treesitter;
 pub mod watch;
 pub mod web;
