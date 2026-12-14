@@ -899,8 +899,8 @@ impl SfoltireMcp {
         description = "Write a fact to the Blackboard: CLAIMED=hypothesis, VERIFIED_TRUE=proven (supersedes old truth), FALSIFIED=refuted, predicate \"pin\"/\"live_*\"=tail-injected live context.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
+            destructive_hint = true,
+            idempotent_hint = false,
             open_world_hint = false
         )
     )]
@@ -959,7 +959,7 @@ impl SfoltireMcp {
         description = "Create/update a Knowledge Base (metadata, optional workspace root_path indexing, or raw documents[] ingestion with doc-graph + 1024d embeddings). Pass activate=true to switch the active default KB.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true,
             open_world_hint = false
         )
@@ -1126,5 +1126,30 @@ mod tests {
         assert!(ranged.contains("L12: line 03 healthy"));
         assert!(ranged.contains("L14: line 05 healthy"));
         assert_eq!(ranged.lines().count(), 3);
+    }
+
+    #[test]
+    fn every_mcp_tool_declares_all_annotation_hints() {
+        let router = SfoltireMcp::tool_router();
+        assert!(!router.map.is_empty(), "tools/list must expose tools");
+        for (name, route) in &router.map {
+            let tool = serde_json::to_value(&route.attr).expect("tool metadata serializes");
+            let annotations = tool
+                .get("annotations")
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| panic!("{name}: tools/list entry has no annotations object"));
+            for key in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(
+                    annotations.get(key).is_some_and(Value::is_boolean),
+                    "{name}: annotations.{key} must be an explicit boolean, got {:?}",
+                    annotations.get(key)
+                );
+            }
+        }
     }
 }
