@@ -22,6 +22,7 @@ pub mod error;
 pub mod indexer;
 pub mod mcp_server;
 pub mod media;
+pub mod onboarding;
 pub mod proxy;
 pub mod service;
 pub mod settings;

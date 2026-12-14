@@ -221,6 +221,32 @@ Docker Desktop now requires Windows 10 22H2 (build 19045) or Windows 11 23H2+, s
 
 `ffmpeg` on `PATH` is only needed for video inputs. If PostgreSQL, the LLM or the embedder live on another machine, point all three URLs at that host and open ports `5433`, `8080` and `8082` in its firewall.
 
+### Option D — Prebuilt Docker image (fastest)
+
+`docker compose up -d` pulls `ghcr.io/jonidimo/sfoltire:latest` (published on every `v*` release) instead of compiling Rust on your machine. To build from this checkout instead, comment `image:` and uncomment `build: .` in `docker-compose.yml`.
+
+### First-run setup: `sfoltire doctor` and `sfoltire init`
+
+```bash
+sfoltire doctor   # read-only: DB + pgvector/pg_trgm, embedder, upstream, docker/ffmpeg
+sfoltire init     # interactive wizard, writes .env (TTY only)
+```
+
+`doctor` exits `0` when ready, `1` with warnings (for example a missing `ffmpeg` or an optional embedder), and `2` when PostgreSQL is unreachable. It never prints passwords: the database URL is masked.
+
+`init` detects local Postgres, embedder and LLM ports, then offers four topologies:
+
+| # | Topology | What runs where |
+| --- | --- | --- |
+| 1 | All-in-One Local | Postgres + embedder + LLM on this machine |
+| 2 | Local Memory + LAN LLM | local Postgres + embedder, LLM on the LAN |
+| 3 | Thin LAN Client | Postgres + embedder + LLM all on a LAN host (zero-install client) |
+| 4 | Minimal / No-Embedder | local Postgres + LLM, `SFOLTIRE_EMBED_DISABLED=true` |
+
+Topology 3 is the zero-install path: a laptop can use a server on the LAN without installing PostgreSQL, an embedder or a model locally. `init` refuses to run without a TTY; `serve` and `mcp` never prompt.
+
+> **Windows 10 LTSC + Docker:** Docker Desktop does not install on LTSC 2021. Use WSL2 with Docker Engine inside the distro (run `docker compose up -d` from the mounted repo), or the native `.exe` path above.
+
 ---
 
 ## HTTP API & CLI
@@ -230,6 +256,8 @@ Docker Desktop now requires Windows 10 22H2 (build 19045) or Windows 11 23H2+, s
 ```text
 sfoltire serve    [--bind 127.0.0.1:8083] [--no-migrate] [--watch DIR[:PROJECT]]...
 sfoltire migrate
+sfoltire doctor
+sfoltire init     [--force]
 sfoltire index    <root> [--project P] [--no-embed] [--prune] [--force]
 sfoltire watch    <root> [--project P] [--no-embed] [--debounce-ms 300] [--no-initial]
 sfoltire mcp

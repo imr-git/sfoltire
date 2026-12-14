@@ -46,7 +46,11 @@ services:
     restart: unless-stopped
 
   sfoltire:
-    build: .
+    # Prebuilt image published by .github/workflows/release.yml on every v* tag.
+    # `docker compose up -d` pulls it in seconds instead of compiling Rust locally.
+    image: ghcr.io/jonidimo/sfoltire:latest
+    # To build from this checkout instead, comment `image:` and uncomment:
+    # build: .
     depends_on:
       postgres:
         condition: service_healthy

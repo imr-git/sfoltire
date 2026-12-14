@@ -41,7 +41,7 @@ fn probe_target(url: &str) -> Result<Option<(String, u16)>, String> {
 /// Best-effort TCP reachability check for the host:port in `DATABASE_URL`.
 /// Skipped when the URL has no host (e.g. a Unix socket path), so socket-only
 /// setups on Linux/macOS keep working untouched.
-async fn probe_database_host(url: &str) -> Result<(), String> {
+pub(crate) async fn probe_database_host(url: &str) -> Result<(), String> {
     let Some((host, port)) = probe_target(url)? else {
         return Ok(());
     };

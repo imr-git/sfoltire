@@ -4,6 +4,8 @@
 //! sfoltire serve    # axum proxy + memory API on 127.0.0.1:8083
 //! sfoltire mcp      # MCP server over stdio
 //! sfoltire migrate  # apply SQL migrations
+//! sfoltire doctor   # read-only environment diagnostics
+//! sfoltire init     # interactive .env setup wizard (TTY only)
 //! sfoltire index    # tree-sitter index of a project into memory
 //! sfoltire watch    # incremental reindex while you edit
 //! sfoltire query    # hybrid search from the terminal
@@ -62,6 +64,15 @@ enum Command {
     },
     /// Apply database migrations and exit.
     Migrate,
+    /// Read-only diagnostics: database, extensions, embedder, upstream, tools.
+    /// Exit codes: 0 ready, 1 warnings, 2 critical (database unreachable).
+    Doctor,
+    /// Interactive setup wizard that writes `.env` (requires a TTY).
+    Init {
+        /// Overwrite an existing `.env` without asking (it is still backed up).
+        #[arg(long)]
+        force: bool,
+    },
     /// Index a project with tree-sitter.
     Index {
         /// Project root to scan.
@@ -167,13 +178,16 @@ async fn main() {
     let is_mcp = matches!(cli.command, Command::Mcp);
     init_tracing(&cli.log, is_mcp);
 
-    if let Err(e) = run(cli).await {
-        tracing::error!(error = %e, "sfoltire failed");
-        eprintln!("sfoltire: {e}");
-        std::process::exit(1);
+    match run(cli).await {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            tracing::error!(error = %e, "sfoltire failed");
+            eprintln!("sfoltire: {e}");
+            std::process::exit(1);
+        }
     }
 }
-
 /// Explain what to do when the `.exe` was started by double-clicking it.
 fn print_windows_no_args_help() {
     eprintln!();
@@ -239,7 +253,7 @@ fn init_tracing(filter: &str, stderr_only: bool) {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), GatewayError> {
+async fn run(cli: Cli) -> Result<i32, GatewayError> {
     let mut cfg = Config::from_env()?;
 
     match cli.command {
@@ -247,6 +261,14 @@ async fn run(cli: Cli) -> Result<(), GatewayError> {
             let pool = store::connect(&cfg.database_url, 2).await?;
             store::migrate(&pool).await?;
             println!("migrations applied to {}", mask_url(&cfg.database_url));
+        }
+
+        Command::Doctor => {
+            return Ok(sfoltire_gateway::onboarding::run_doctor(&cfg).await);
+        }
+
+        Command::Init { force } => {
+            return Ok(sfoltire_gateway::onboarding::run_init(&cfg, force).await);
         }
 
         Command::Serve {
@@ -527,7 +549,7 @@ async fn run(cli: Cli) -> Result<(), GatewayError> {
         }
     }
 
-    Ok(())
+    Ok(0)
 }
 
 async fn shutdown_signal() {

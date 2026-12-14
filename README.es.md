@@ -100,6 +100,30 @@ Docker Desktop ahora exige Windows 10 22H2 (build 19045) o Windows 11 23H2+, as�
 
 `ffmpeg` en el `PATH` solo hace falta para entradas de video. Si PostgreSQL, el LLM o el embedder están en otra máquina, apuntá las tres URLs a ese host y abrí los puertos `5433`, `8080` y `8082` en su firewall.
 
+## Imagen Docker precompilada y primer arranque
+
+`docker compose up -d` baja `ghcr.io/jonidimo/sfoltire:latest` (publicada en cada release `v*`) en lugar de compilar Rust en tu máquina. Para compilar desde este checkout, comentá `image:` y descomentá `build: .` en `docker-compose.yml`.
+
+```bash
+sfoltire doctor   # solo lectura: DB + pgvector/pg_trgm, embedder, upstream, docker/ffmpeg
+sfoltire init     # asistente interactivo, escribe .env (solo con TTY)
+```
+
+`doctor` sale con `0` si está todo listo, `1` con advertencias (por ejemplo falta `ffmpeg` o el embedder es opcional) y `2` si PostgreSQL no es alcanzable. Nunca imprime claves: la URL de la base se muestra enmascarada.
+
+`init` detecta los puertos locales de Postgres, embedder y LLM, y ofrece cuatro topologías:
+
+| # | Topología | Qué corre dónde |
+| --- | --- | --- |
+| 1 | Todo local | Postgres + embedder + LLM en esta máquina |
+| 2 | Memoria local + LLM en LAN | Postgres y embedder locales, LLM en la LAN |
+| 3 | Cliente liviano LAN | Postgres + embedder + LLM en un host de la LAN (cliente sin instalación) |
+| 4 | Mínimo / sin embedder | Postgres y LLM locales, `SFOLTIRE_EMBED_DISABLED=true` |
+
+La topología 3 es el camino sin instalación: una laptop usa un servidor de la LAN sin instalar PostgreSQL, embedder ni modelo localmente. `init` se niega a correr sin TTY; `serve` y `mcp` nunca piden input.
+
+> **Windows 10 LTSC + Docker:** Docker Desktop no se instala en LTSC 2021. Usá WSL2 con Docker Engine dentro de la distro (corré `docker compose up -d` desde el repo montado), o el camino nativo `.exe` de arriba.
+
 ## Comparación con el ecosistema
 
 | Capa | Ejemplos | Cómo funciona | Relación |
