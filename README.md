@@ -1,34 +1,101 @@
+**English** | [Español](README.es.md) | [中文](README.zh.md)
+
 # sfoltire
 
-A local, OpenAI-compatible **Context Gateway**, **4-Leg Hybrid RAG**, and **Bi-Temporal Truth Ledger** built in Rust + PostgreSQL 17 (`pgvector`).
+[![CI](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml/badge.svg)](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/jonidimo/sfoltire)](https://github.com/jonidimo/sfoltire/releases) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![rustls, zero OpenSSL](https://img.shields.io/badge/Rust-rustls%20%C2%B7%20zero--OpenSSL-orange?logo=rust) [![Benchmark Dossier](https://img.shields.io/badge/Benchmark%20Dossier-interactive-blue)](https://jonidimo.github.io/sfoltire/)
 
-`sfoltire` keeps long autonomous coding and multimodal agent sessions alive on single consumer GPUs (e.g. RTX 3090 24 GB VRAM) where KV-cache limits (`106K–131K` tokens) and quadratic prefill latency otherwise trigger `HTTP 400 context_length_exceeded` crashes.
+A local, OpenAI-compatible **Context Gateway**, **4-Leg Hybrid RAG** and **Bi-Temporal Truth Ledger** built in Rust + PostgreSQL 17 (`pgvector`). It keeps long autonomous coding and multimodal agent sessions alive on a single consumer GPU (e.g. RTX 3090, 24 GB) where KV-cache limits (`106K–131K` tokens) otherwise end in `HTTP 400 context_length_exceeded`.
 
-> **Interactive Trilingual Benchmark Dossier (ES / EN / 中文 · Dark / Light):** open [`docs/index.html`](docs/index.html) (GitHub Pages ready, zero external CDNs).
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/ui-light.png">
+    <img alt="sfoltire web UI" src="docs/assets/ui-light.png" width="900">
+  </picture>
+</p>
 
----
+## Headline Benchmarks
+
+Measured on an RTX 3090 (24 GB) with Qwen4-35B-A3B (TabbyAPI EXL3, 131K ctx) and Qwen3.8-27B (llama.cpp, 106K ctx). Numbers come straight from the dossier.
+
+<p align="center"><img src="docs/assets/benchmarks-hero.svg" alt="B5 overflow 8/8 vs 0/8, B2 peak 29.8K vs 98.9K, B7 4/4 vs 0/4" width="900"></p>
+
+| Suite | Direct | Headroom | **sfoltire** |
+| --- | --- | --- | --- |
+| **B5** True overflow (185K raw > 131K) | `0/8` (HTTP 400) | `0/8` (HTTP 400) | **`8/8`** (41.4K peak) |
+| **B2** Peak context (~65K Python code) | `98.9K` | `97.8K` | **`29.8K`** (-69.8%) |
+| **B1** Sum tokens (deterministic code + fuzz + JSON, Qwen4) | `59.1K–66.5K` sum (`23.3K–26.5K` peak, `8/8`) | `39.3K–49.3K` sum (`-25.9%` to `-33.5%`, `14.9K–19.0K` peak, **`0/8 FAIL`** on `xhigh`) | **`4.0K–8.0K` sum** (`-87.7%` to `-93.8%`, `1.4K–3.6K` peak, `8/8` on low/xhigh and Qwen4 off) |
+| **B4** Real agent (Pi 1.10.0, `n=1`) | `9/9` | — | **`9/9`** (8/8 unittest + `EP-8841`) |
+| **B6** Hybrid search | FTS `R@1 0.20` | — | **`R@1 0.20 → 0.76` / MRR `0.813`** |
+| **B7** Stale-context contradiction | `0/4` | `0/4` | **`4/4`** |
+
+### 👉 [**Open the interactive benchmark dossier**](https://jonidimo.github.io/sfoltire/) — trilingual, dark/light, zero external CDNs
+
+## Architecture
+
+```mermaid
+flowchart LR
+  A["Coding Agent<br/>(Pi / OpenCode / Hermes)"] --> G["sfoltire Gateway<br/>:8083"]
+  subgraph S["sfoltire"]
+    direction TB
+    G --> R["Prefix-Safe ReFold"]
+    G --> T["Epistemic Truth Ledger"]
+    G --> H["4-Leg Hybrid Search<br/>PostgreSQL 17 + pgvector"]
+    G --> M["Media Normalizer"]
+  end
+  R --> L["Local LLM<br/>(TabbyAPI / llama.cpp / LM Studio / Ollama)"]
+  T --> L
+  H --> L
+  M --> L
+```
 
 ## 60-Second Quickstart (Windows / macOS / Linux via Docker)
 
-1. `cp .env.example .env` (PowerShell: `Copy-Item .env.example .env`)
-2. Set `SFOLTIRE_UPSTREAM` in `.env` to your local LLM: LM Studio `http://host.docker.internal:1234/v1`, `llama-server` `:8080`, Ollama `:11434`, TabbyAPI `:5000`.
-3. `docker compose up -d` (starts PostgreSQL 17 + pgvector, a CPU `BAAI/bge-m3` embedder and sfoltire; the first boot downloads ~2.3 GB of `bge-m3` weights, cached in a Docker volume so later starts are instant).
-4. Open `http://localhost:8083` (Web UI) and point your coding agent (`pi`, `opencode`, ...) to `http://localhost:8083/v1`.
+```bash
+git clone https://github.com/jonidimo/sfoltire.git
+cd sfoltire
+cp .env.example .env   # set SFOLTIRE_UPSTREAM to your local LLM
+docker compose up -d
+```
 
-Note: upstream TEI CPU images are `amd64` (Windows/Linux x86_64); on Apple Silicon they run under Rosetta emulation, or point `SFOLTIRE_EMBED_URL` at an external embedder.
+**PowerShell (Windows)**
 
-**Native binary:** download `sfoltire.exe` (Windows) or the Linux/macOS archive from GitHub Releases, run Postgres + embedder with `docker compose up -d postgres embedder`, then `sfoltire migrate && sfoltire serve` with `DATABASE_URL` (port 5433) and `SFOLTIRE_EMBED_URL=http://127.0.0.1:8082`. `ffmpeg` is optional (video only).
+```powershell
+git clone https://github.com/jonidimo/sfoltire.git
+cd sfoltire
+Copy-Item .env.example .env
+docker compose up -d
+```
 
-## How `sfoltire` Compares to the Ecosystem
+Then open `http://localhost:8083` (Web UI) and point your coding agent (`pi`, `opencode`, Hermes, ...) to `http://localhost:8083/v1`. The first boot downloads ~2.3 GB of `bge-m3` weights (cached in a Docker volume).
+
+> [!IMPORTANT]
+> **Windows + Docker Desktop host connectivity.** For `host.docker.internal` to reach your local LLM, enable **"Serve on Local Network"** in LM Studio, or run `llama-server` / TabbyAPI with `--host 0.0.0.0`, and allow the app on **private networks** in Windows Firewall.
+>
+> **Thin laptop?** Run the LLM on another machine: `SFOLTIRE_UPSTREAM=http://<LAN-LLM-IP>:8080/v1`.
+
+**Native binaries:** `.exe` (Windows), Linux and macOS archives are published in [GitHub Releases](https://github.com/jonidimo/sfoltire/releases). Run Postgres + embedder with `docker compose up -d postgres embedder`, then `sfoltire migrate && sfoltire serve`.
+
+## How sfoltire Compares to the Ecosystem
 
 | Layer | Examples | How it works | Relationship |
 | --- | --- | --- | --- |
-| CLI shell filters | `RTK` | Filters command stdout before it reaches the agent | Complementary |
-| MCP tool / sandbox plugins | `Context Mode`, `LeanCTX` | Agent-side MCP tools/hooks the agent must opt into | Different layer |
-| Transparent HTTP context gateways | `Headroom` | Zero-plugin OpenAI-compatible proxy | Same layer |
-| Transparent HTTP context gateway | `sfoltire` | Same proxy model, focused on single 24 GB local GPUs, KV-cache prefix preservation below the watermark, local multimedia rescue and a transactional PostgreSQL 17 epistemic blackboard | n/a |
+| CLI output filter | `RTK` | Filters command stdout before it reaches the agent | Complementary |
+| MCP plugins | `Context Mode`, `LeanCTX` | Agent-side tools/hooks the agent must opt into | Different layer |
+| Transparent HTTP gateway | `Headroom` | Zero-plugin OpenAI-compatible proxy | Same layer |
+| Transparent HTTP gateway | **`sfoltire`** | Same proxy model, tuned for single 24 GB local GPUs: KV-prefix preservation below the watermark, local media rescue, PostgreSQL 17 epistemic blackboard | — |
+
+## Honest Limitations & v0.2 Roadmap
+
+- **Top-K, not global counting:** hybrid search returns the most relevant chunks; exhaustive counting/aggregation (SQL / map-reduce tools) is planned for v0.2.
+- **Anti-loop event ledger** to detect and break agent loops.
+- **External benchmarks:** `LongMemEval`, `NoLiMa`, `RULER`.
+- **Optional audio folding.**
+- Requires PostgreSQL 17 + `pgvector` and an OpenAI-compatible embedding endpoint. The `B4` result is a single run (`n=1`).
 
 ---
+
+# Full reference
 
 ## 4-Layer Architecture (No Proxy Duplication with Pydantic / Zod)
 
@@ -220,7 +287,7 @@ cargo test --workspace -- --test-threads=8
 
 ---
 
-## Known Limitations & Roadmap (`v0.1 → v0.2`)
+## Detailed v0.1 Limitations
 
 - **No exhaustive global counting / aggregation (`v0.1 → v0.2`):** Top-K hybrid search retrieves the most relevant chunks (`k`) rather than scanning/counting every row across an entire workspace or dataset; dedicated SQL aggregation / map-reduce tools are planned for `v0.2`.
 - **PostgreSQL 17 + `pgvector` + embedding endpoint required (`v0.1`):** episodic memory, bi-temporal truth tracking, and 4-leg hybrid search require PostgreSQL 17 (`vector`, `pg_trgm`) and an OpenAI-compatible embedding server.
@@ -229,3 +296,4 @@ cargo test --workspace -- --test-threads=8
 - **Standalone `watch` CLI takes one root:** `sfoltire serve --watch` supports multiple `DIR:PROJECT` specs, whereas `sfoltire watch <root>` tracks one root.
 - **`tail_truth` matching scope:** global cross-lingual pins fire unconditionally via `pin:*`/`live_*`/`override_*` predicates, while unpinned facts rely on UTF-8 lexical overlap with the active user turn.
 - **Single static bearer token:** suitable for loopback and trusted LAN access, not multi-tenant RBAC.
+

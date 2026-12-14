@@ -1,0 +1,116 @@
+[English](README.md) | **Español** | [中文](README.zh.md)
+
+# sfoltire
+
+[![CI](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml/badge.svg)](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/jonidimo/sfoltire)](https://github.com/jonidimo/sfoltire/releases) [![Licencia](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![rustls, zero OpenSSL](https://img.shields.io/badge/Rust-rustls%20%C2%B7%20zero--OpenSSL-orange?logo=rust) [![Benchmark Dossier](https://img.shields.io/badge/Benchmark%20Dossier-interactive-blue)](https://jonidimo.github.io/sfoltire/)
+
+**Context Gateway** local y compatible con OpenAI, **RAG híbrido de 4 patas** y **Libro de Verdad Bitemporal**, escrito en Rust + PostgreSQL 17 (`pgvector`). Mantiene vivas las sesiones largas de agentes de código y multimodales en una sola GPU de consumo (p. ej. RTX 3090, 24 GB) donde los límites del KV-cache (`106K–131K` tokens) terminan en `HTTP 400 context_length_exceeded`.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/ui-light.png">
+    <img alt="Interfaz web de sfoltire" src="docs/assets/ui-light.png" width="900">
+  </picture>
+</p>
+
+## Benchmarks destacados
+
+Medido en una RTX 3090 (24 GB) con Qwen4-35B-A3B (TabbyAPI EXL3, 131K ctx) y Qwen3.8-27B (llama.cpp, 106K ctx). Las cifras provienen directamente del dossier.
+
+<p align="center"><img src="docs/assets/benchmarks-hero.svg" alt="B5 overflow 8/8 vs 0/8, B2 peak 29.8K vs 98.9K, B7 4/4 vs 0/4" width="900"></p>
+
+| Suite | Direct | Headroom | **sfoltire** |
+| --- | --- | --- | --- |
+| **B5** Desborde real (185K crudo > 131K) | `0/8` (HTTP 400) | `0/8` (HTTP 400) | **`8/8`** (pico 41.4K) |
+| **B2** Pico de contexto (~65K de código Python) | `98.9K` | `97.8K` | **`29.8K`** (-69.8%) |
+| **B1** Tokens totales (código determinista + fuzz + JSON, Qwen4) | suma `59.1K–66.5K` (pico `23.3K–26.5K`, `8/8`) | suma `39.3K–49.3K` (`-25.9%` a `-33.5%`, pico `14.9K–19.0K`, **`0/8 FALLA`** en `xhigh`) | **suma `4.0K–8.0K`** (`-87.7%` a `-93.8%`, pico `1.4K–3.6K`, `8/8` en low/xhigh y Qwen4 off) |
+| **B4** Agente real (Pi 1.10.0, `n=1`) | `9/9` | — | **`9/9`** (8/8 unittest + `EP-8841`) |
+| **B6** Búsqueda híbrida | FTS `R@1 0.20` | — | **`R@1 0.20 → 0.76` / MRR `0.813`** |
+| **B7** Contradicción de contexto obsoleto | `0/4` | `0/4` | **`4/4`** |
+
+### 👉 [**Abrir el dossier interactivo de benchmarks**](https://jonidimo.github.io/sfoltire/) — trilingüe, oscuro/claro, sin CDNs externos
+
+## Arquitectura
+
+```mermaid
+flowchart LR
+  A["Coding Agent<br/>(Pi / OpenCode / Hermes)"] --> G["sfoltire Gateway<br/>:8083"]
+  subgraph S["sfoltire"]
+    direction TB
+    G --> R["Prefix-Safe ReFold"]
+    G --> T["Epistemic Truth Ledger"]
+    G --> H["4-Leg Hybrid Search<br/>PostgreSQL 17 + pgvector"]
+    G --> M["Media Normalizer"]
+  end
+  R --> L["Local LLM<br/>(TabbyAPI / llama.cpp / LM Studio / Ollama)"]
+  T --> L
+  H --> L
+  M --> L
+```
+
+## Inicio rápido en 60 segundos (Windows / macOS / Linux con Docker)
+
+```bash
+git clone https://github.com/jonidimo/sfoltire.git
+cd sfoltire
+cp .env.example .env   # set SFOLTIRE_UPSTREAM to your local LLM
+docker compose up -d
+```
+
+**PowerShell (Windows)**
+
+```powershell
+git clone https://github.com/jonidimo/sfoltire.git
+cd sfoltire
+Copy-Item .env.example .env
+docker compose up -d
+```
+
+Luego abrí `http://localhost:8083` (interfaz web) y apuntá tu agente de código (`pi`, `opencode`, Hermes, ...) a `http://localhost:8083/v1`. El primer arranque descarga ~2.3 GB de pesos de `bge-m3` (quedan en un volumen de Docker).
+
+> [!IMPORTANT]
+> **Conectividad host en Windows + Docker Desktop.** Para que `host.docker.internal` llegue a tu LLM local, activá **"Serve on Local Network"** en LM Studio, o ejecutá `llama-server` / TabbyAPI con `--host 0.0.0.0`, y permití la app en **redes privadas** en el Firewall de Windows.
+>
+> **¿Laptop modesta?** Corré el LLM en otra máquina: `SFOLTIRE_UPSTREAM=http://<IP-LAN-DEL-LLM>:8080/v1`.
+
+**Binarios nativos:** `.exe` (Windows) y paquetes Linux y macOS en [GitHub Releases](https://github.com/jonidimo/sfoltire/releases). Levantá Postgres + embedder con `docker compose up -d postgres embedder` y luego `sfoltire migrate && sfoltire serve`.
+
+## Comparación con el ecosistema
+
+| Capa | Ejemplos | Cómo funciona | Relación |
+| --- | --- | --- | --- |
+| Filtro CLI | `RTK` | Filtra la salida de comandos antes de que llegue al agente | Complementario |
+| Plugins MCP | `Context Mode`, `LeanCTX` | Herramientas/hooks del lado del agente que este debe adoptar | Otra capa |
+| Gateway HTTP transparente | `Headroom` | Proxy compatible con OpenAI sin plugins | Misma capa |
+| Gateway HTTP transparente | **`sfoltire`** | Mismo modelo de proxy, afinado para GPUs locales de 24 GB: preservación del prefijo KV bajo el watermark, rescate multimedia local, pizarra epistémica en PostgreSQL 17 | — |
+
+## Limitaciones honestas y hoja de ruta v0.2
+
+- **Top-K, no conteo global:** la búsqueda híbrida devuelve los fragmentos más relevantes; el conteo/agregación exhaustivo (SQL / map-reduce) está previsto para v0.2.
+- **Registro de eventos anti-bucle** para detectar y cortar bucles de agentes.
+- **Benchmarks externos:** `LongMemEval`, `NoLiMa`, `RULER`.
+- **Plegado de audio opcional.**
+- Requiere PostgreSQL 17 + `pgvector` y un endpoint de embeddings compatible con OpenAI. El resultado `B4` es una sola corrida (`n=1`).
+
+## Capas de la arquitectura
+
+1. **Transporte y decodificación restringida:** passthrough HTTP/SSE byte a byte; respeta `response_format`, `tools` y gramáticas GBNF.
+2. **ReFold con estado y memoria:** plegado priorizado por errores sobre el watermark, normalización de imágenes 4K y keyframes de video, recuperación RRF de 4 patas + Personalized PageRank.
+3. **Validación de esquemas en la app:** Pydantic / Zod / Serde viven en tu aplicación; el proxy no inyecta rechazos 4xx.
+4. **Ejecución y verdad epistémica:** tests, diagnósticos `tree-sitter` y un libro bitemporal (`VERIFIED_TRUE` / `FALSIFIED` / `CLAIMED` / `STALE`).
+
+## Servidor MCP (8 herramientas)
+
+`sfoltire mcp` (stdio): `recall_memory`, `search_hybrid`, `list_projects`, `upsert_project`, `truth_query`, `report_fact`, `blackboard_stats`, `code_inspect`.
+
+## Pruebas
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace -- --test-threads=8
+```
+
+## Más información
+
+La referencia técnica completa (API, MCP, variables de entorno, tablas de benchmark detalladas) está en [README.md](README.md) (inglés) y en el [dossier interactivo](https://jonidimo.github.io/sfoltire/), que es trilingüe.

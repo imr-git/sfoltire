@@ -19,15 +19,27 @@ fn repo_root() -> PathBuf {
         .expect("repository root")
 }
 
-fn skip_dir(name: &str) -> bool {
-    matches!(name, "target" | ".git" | "node_modules" | "assets")
+fn skip_dir(root: &Path, path: &Path, name: &str) -> bool {
+    // The git-ignored top-level `assets/` holds local scratch material; the
+    // tracked `docs/assets/` (SVG/PNG) must still be scanned.
+    matches!(name, "target" | ".git" | "node_modules")
+        || (name == "assets" && path.parent() == Some(root))
+}
+
+/// Binary image formats are never scanned as text. Text assets (`.svg`, `.md`,
+/// `.html`, `.js`, `.css`, ...) are still scanned.
+fn is_binary_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp" | "ico"))
 }
 
 fn skip_file(name: &str) -> bool {
     matches!(name, ".env" | ".env.local") || name.ends_with(".log") || name.ends_with(".bak")
 }
 
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -38,8 +50,8 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
         };
         if meta.is_dir() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if !skip_dir(name) {
-                    collect_files(&path, out);
+                if !skip_dir(root, &path, name) {
+                    collect_files(root, &path, out);
                 }
             }
         } else if meta.is_file() && meta.len() <= MAX_SCAN_BYTES {
@@ -47,7 +59,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(skip_file);
-            if !ignored {
+            if !ignored && !is_binary_image(&path) {
                 out.push(path);
             }
         }
@@ -97,6 +109,7 @@ fn collect_git_tracked(root: &Path) -> Vec<PathBuf> {
         .filter(|s| !s.is_empty())
         .filter_map(|s| std::str::from_utf8(s).ok())
         .map(|rel| root.join(rel))
+        .filter(|p| !is_binary_image(p))
         .filter(|p| p.is_file() && fs::metadata(p).is_ok_and(|m| m.len() <= MAX_SCAN_BYTES))
         .collect()
 }
@@ -105,7 +118,7 @@ fn collect_git_tracked(root: &Path) -> Vec<PathBuf> {
 fn tracked_files_carry_no_private_paths_or_secrets() {
     let root = repo_root();
     let mut files = Vec::new();
-    collect_files(&root, &mut files);
+    collect_files(&root, &root, &mut files);
     let mut seen: std::collections::BTreeSet<PathBuf> = files.into_iter().collect();
     seen.extend(collect_git_tracked(&root));
     assert!(!seen.is_empty(), "no files found under {}", root.display());
