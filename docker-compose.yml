@@ -1,15 +1,22 @@
-# sfoltire with its own PostgreSQL 17 + pgvector (cross-platform bridge: Linux / Windows / macOS).
-# Expects your local inference server on host :8080 and optional embedder on :8082.
+# Self-contained sfoltire stack: PostgreSQL 17 + pgvector, a CPU embedder and the gateway.
+# Works identically on Windows (Docker Desktop), macOS and Linux (bridge networking only).
+#   cp .env.example .env   # set SFOLTIRE_UPSTREAM to your local LLM
+#   docker compose up -d
+#
+# Power users with an existing host embedder: set
+#   SFOLTIRE_EMBED_URL=http://host.docker.internal:8082
+# in .env and start without the bundled one:
+#   docker compose up -d --no-deps postgres sfoltire
 
 services:
-  db:
+  postgres:
     image: pgvector/pgvector:pg17
     environment:
       POSTGRES_USER: sfoltire
-      POSTGRES_PASSWORD: CHANGE_ME
+      POSTGRES_PASSWORD: ${SFOLTIRE_PG_PASSWORD:-CHANGE_ME}
       POSTGRES_DB: sfoltire
     ports:
-      - "127.0.0.1:5434:5432"
+      - "127.0.0.1:${SFOLTIRE_PG_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
@@ -18,30 +25,55 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+    restart: unless-stopped
+
+  # OpenAI-compatible CPU embeddings (/v1/embeddings, /health) via HF text-embeddings-inference.
+  # Image verified to ship bash + curl; first boot downloads ~2.3 GB (cached in embedder_data).
+  # BAAI/bge-m3 is multilingual and 1024-d (matches halfvec(1024)); smaller models are zero-padded.
+  embedder:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
+    command: ["--model-id", "${SFOLTIRE_EMBED_HF_MODEL:-BAAI/bge-m3}", "--port", "80", "--auto-truncate"]
+    ports:
+      - "127.0.0.1:${SFOLTIRE_EMBED_PORT:-8082}:80"
+    volumes:
+      - embedder_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:80/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 300s
+    restart: unless-stopped
 
   sfoltire:
     build: .
     depends_on:
-      db:
+      postgres:
+        condition: service_healthy
+      embedder:
         condition: service_healthy
     ports:
-      - "127.0.0.1:8083:8083"
+      - "127.0.0.1:${SFOLTIRE_PORT:-8083}:8083"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      DATABASE_URL: postgres://sfoltire:CHANGE_ME@db:5432/sfoltire
+      DATABASE_URL: postgres://sfoltire:${SFOLTIRE_PG_PASSWORD:-CHANGE_ME}@postgres:5432/sfoltire
       SFOLTIRE_BIND: 0.0.0.0:8083
-      SFOLTIRE_PROJECT: sfoltire
-      SFOLTIRE_UPSTREAM: http://host.docker.internal:8080/v1
-      SFOLTIRE_EMBED_URL: http://host.docker.internal:8082
-      SFOLTIRE_EMBED_MODEL: auto
+      SFOLTIRE_PROJECT: ${SFOLTIRE_PROJECT:-sfoltire}
+      SFOLTIRE_UPSTREAM: ${SFOLTIRE_UPSTREAM:-http://host.docker.internal:8080/v1}
+      SFOLTIRE_UPSTREAM_MAX_CTX: ${SFOLTIRE_UPSTREAM_MAX_CTX:-131072}
+      SFOLTIRE_EMBED_URL: ${SFOLTIRE_EMBED_URL:-http://embedder:80}
+      SFOLTIRE_EMBED_MODEL: ${SFOLTIRE_EMBED_MODEL:-auto}
+      SFOLTIRE_EMBED_DIM: "1024"
       SFOLTIRE_LENGTH_RESCUE_MAX_TOKENS: "1600"
       SFOLTIRE_LOOP_BREAK: "true"
       SFOLTIRE_LOG: info
-    volumes:
-      - ./:/repo:ro
-    command: ["serve", "--watch", "/repo"]
+    # Optional: index a workspace with --watch. Uncomment the volume and the command.
+    # volumes:
+    #   - ${SFOLTIRE_WORKSPACE:-./}:/workspace:ro
+    # command: ["serve", "--watch", "/workspace"]
     restart: unless-stopped
 
 volumes:
   pgdata:
+  embedder_data:

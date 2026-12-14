@@ -16,6 +16,33 @@ const I18N = {
     btn_report: "Informe",
     auto_label: "Auto",
     tab_sessions: "Sesiones",
+    nav_toggle: "Contraer / expandir barra lateral",
+    kb_picker_tip: "Base de conocimiento (proyecto) activa",
+    lang_tip: "Idioma de la interfaz",
+    btn_selfcheck_tip: "Auto-chequeo no destructivo de PostgreSQL HNSW, embedder CPU, LLM upstream y búsqueda RRF de 4 patas",
+    btn_report_tip: "Descargar un informe Markdown con estadísticas de la DB, flags activos, ahorro por sesión y Ledger de Verdad",
+    btn_settings_tip: "URLs de upstream/embedder, idioma, formato de fecha y parámetros de ReFold",
+    policies_label: "Políticas",
+    theme_to_light: "Claro",
+    theme_to_dark: "Oscuro",
+    kv_safe: "KV-safe (<{{pct}}%)",
+    kv_safe_tip: "Sin plegados y con contexto pico bajo la marca de agua ({{pct}}%): el prefijo (KV cache) se preserva intacto, por eso no hay ahorro que mostrar.",
+    about_title: "Acerca de sfoltire",
+    about_version: "Versión",
+    about_stack: "Stack en ejecución",
+    client_drop_tip: "Caída de prompt del lado del cliente (sfoltire no plegó nada en este turno)",
+    compaction_tip: "Compactación de sfoltire (caída ≥10% con plegado activo)",
+    col_updated_tip: "Fecha y hora de última actividad de la sesión (Clic para ordenar)",
+    col_model_tip: "Identificador del modelo LLM enviado por el cliente (Clic para ordenar)",
+    col_msgs_tip: "Cantidad total de mensajes registrados en la sesión (Clic para ordenar)",
+    col_ctx_tip: "Tokens de prompt activos frente al techo de contexto del backend y compactaciones reales de sfoltire (Clic para ordenar)",
+    col_cache_tip: "Porcentaje promedio de acierto de caché KV de prefijo — mayor valor implica prefill más rápido (Clic para ordenar)",
+    col_folded_tip: "Bloques grandes únicos plegados a memoria episódica en PostgreSQL por ReFold (Clic para ordenar)",
+    col_saved_tip: "Tokens de prompt estimados ahorrados mediante plegado/compresión (Clic para ordenar)",
+    col_toks_tip: "Velocidad promedio de generación en tokens de salida por segundo (Clic para ordenar)",
+    col_ttft_tip: "Time To First Token — latencia desde el inicio de la petición hasta el primer token generado (Clic para ordenar)",
+    job_open_session_tip: "Clic para abrir la sesión en vivo",
+    job_open_kb_tip: "Clic para abrir los bloques del proyecto",
     tab_search: "Búsqueda 4-Patas",
     tab_truth: "Pizarra y Pins",
     tab_kbs: "Knowledge Bases",
@@ -97,6 +124,33 @@ const I18N = {
     btn_report: "Report",
     auto_label: "Auto",
     tab_sessions: "Sessions",
+    nav_toggle: "Collapse / expand sidebar",
+    kb_picker_tip: "Active Knowledge Base (project namespace)",
+    lang_tip: "Interface language",
+    btn_selfcheck_tip: "Non-destructive live self-check of PostgreSQL HNSW, CPU embedder, upstream LLM and 4-way RRF search",
+    btn_report_tip: "Download a Markdown report with DB stats, active flags, per-session savings and the Truth Ledger",
+    btn_settings_tip: "Upstream/embedder URLs, language, date format and ReFold parameters",
+    policies_label: "Policies",
+    theme_to_light: "Light",
+    theme_to_dark: "Dark",
+    kv_safe: "KV-safe (<{{pct}}%)",
+    kv_safe_tip: "No folds and peak context below the {{pct}}% watermark: the prefix (KV cache) is preserved intact, so there are no savings to show.",
+    about_title: "About sfoltire",
+    about_version: "Version",
+    about_stack: "Runtime stack",
+    client_drop_tip: "Client-side prompt drop (sfoltire did not fold anything on this turn)",
+    compaction_tip: "sfoltire compaction (>=10% drop while folding was active)",
+    col_updated_tip: "Last activity timestamp of the session (Click to sort)",
+    col_model_tip: "LLM model identifier sent by the client (Click to sort)",
+    col_msgs_tip: "Total messages recorded in this session (Click to sort)",
+    col_ctx_tip: "Active prompt tokens vs backend context ceiling, plus real sfoltire compactions (Click to sort)",
+    col_cache_tip: "Average KV prefix cache hit percentage across turns — higher means faster prefill (Click to sort)",
+    col_folded_tip: "Unique large blocks folded into PostgreSQL episodic memory by ReFold (Click to sort)",
+    col_saved_tip: "Estimated prompt tokens saved via folding/compression (Click to sort)",
+    col_toks_tip: "Average generation speed in output tokens per second (Click to sort)",
+    col_ttft_tip: "Time To First Token — latency from request start until first generated token arrives (Click to sort)",
+    job_open_session_tip: "Click to jump to live session",
+    job_open_kb_tip: "Click to jump to project blocks",
     tab_search: "4-Leg Search",
     tab_truth: "Blackboard & Pins",
     tab_kbs: "Knowledge Bases",
@@ -177,7 +231,34 @@ const I18N = {
     btn_selfcheck: "实时自检",
     btn_report: "导出报告",
     auto_label: "自动",
-    tab_sessions: "会话与 ReFold",
+    tab_sessions: "会话",
+    nav_toggle: "折叠 / 展开侧边栏",
+    kb_picker_tip: "当前知识库（项目命名空间）",
+    lang_tip: "界面语言",
+    btn_selfcheck_tip: "对 PostgreSQL HNSW、CPU 嵌入器、上游 LLM 与四路 RRF 检索进行非破坏性实时自检",
+    btn_report_tip: "下载包含数据库统计、生效开关、会话节省与真值账本的 Markdown 报告",
+    btn_settings_tip: "上游/嵌入器地址、语言、日期格式与 ReFold 参数",
+    policies_label: "策略",
+    theme_to_light: "浅色",
+    theme_to_dark: "深色",
+    kv_safe: "KV 安全 (<{{pct}}%)",
+    kv_safe_tip: "无折叠且峰值上下文低于 {{pct}}% 水位线：前缀 (KV 缓存) 完整保留，因此没有可显示的节省。",
+    about_title: "关于 sfoltire",
+    about_version: "版本",
+    about_stack: "运行时技术栈",
+    client_drop_tip: "客户端侧的提示词缩减（本轮 sfoltire 未执行折叠）",
+    compaction_tip: "sfoltire 压缩（折叠生效期间下降 ≥10%）",
+    col_updated_tip: "会话最后活跃时间（点击排序）",
+    col_model_tip: "客户端发送的 LLM 模型标识（点击排序）",
+    col_msgs_tip: "该会话记录的消息总数（点击排序）",
+    col_ctx_tip: "当前提示词 Token 数与后端上限占比及 sfoltire 实际压缩次数（点击排序）",
+    col_cache_tip: "各轮次 KV 前缀缓存平均命中率 — 越高表示预填充越快（点击排序）",
+    col_folded_tip: "ReFold 折叠存入 PostgreSQL 情景记忆的唯一大块数量（点击排序）",
+    col_saved_tip: "通过折叠/压缩估算节省的提示词 Token（点击排序）",
+    col_toks_tip: "平均生成速度（输出 Token/秒，点击排序）",
+    col_ttft_tip: "首 Token 延迟 — 从请求开始到首个生成 Token 到达的时间（点击排序）",
+    job_open_session_tip: "点击跳转到实时会话",
+    job_open_kb_tip: "点击查看该知识块的最近记录",
     tab_search: "四路混合检索",
     tab_truth: "真值黑板与注入",
     tab_kbs: "知识库管理",
@@ -301,10 +382,19 @@ function applyI18n() {
     const key = el.getAttribute("data-i18n");
     if (key) el.textContent = t(key);
   });
+  $$("[data-i18n-title]").forEach((el) => {
+    const key = el.getAttribute("data-i18n-title");
+    if (key) el.title = t(key);
+  });
+  const themeLbl = $("#theme-label");
+  if (themeLbl) {
+    themeLbl.textContent = t(state.theme === "dark" ? "theme_to_light" : "theme_to_dark");
+  }
   state.sigs = {};
   if (state.health) {
     renderPills();
     renderActivityPill();
+    renderFlags();
   }
 }
 
@@ -423,7 +513,7 @@ function parseSortValue(raw) {
   return { kind: "str", num: 0, str: s.toLowerCase() };
 }
 
-function table(headers, rows, emptyText) {
+function table(headers, rows, emptyText, headerTitles) {
   const tbody = h("tbody");
   if (!rows.length) {
     tbody.append(
@@ -437,7 +527,10 @@ function table(headers, rows, emptyText) {
   let sortDir = 1;
   const ths = headers.map((label, colIdx) => {
     const isAction = !label;
-    const th = h("th", { class: isAction ? "" : "sortable", title: isAction ? "" : "Click to sort" }, label);
+    const isNum = Boolean(rows[0]?.children[colIdx]?.classList?.contains("num"));
+    const thCls = [isAction ? "" : "sortable", isNum ? "num" : ""].filter(Boolean).join(" ");
+    const tip = (headerTitles && headerTitles[colIdx]) || (isAction ? "" : "Click to sort");
+    const th = h("th", { class: thCls, title: tip }, label);
     if (!isAction && rows.length > 1) {
       th.addEventListener("click", () => {
         if (sortCol === colIdx) sortDir = -sortDir;
@@ -783,10 +876,19 @@ async function api(path, opts) {
 
 // ── status bar & live activity pulse ───────────────────────────────────────
 
-function pill(label, detail, ok, title) {
+function pill(label, detail, ok, title, onClick) {
+  const tag = onClick ? "button" : "span";
+  const props = {
+    class: "sb-cell " + (ok ? "ok" : "bad"),
+    title: title || "",
+  };
+  if (onClick) {
+    props.type = "button";
+    props.onclick = onClick;
+  }
   return h(
-    "span",
-    { class: "sb-cell " + (ok ? "ok" : "bad"), title: title || "" },
+    tag,
+    props,
     h("span", { class: "dot" }),
     h("b", {}, label),
     h("span", {}, detail)
@@ -871,29 +973,31 @@ function renderPills() {
 
   const model = health.upstream_model || health.upstream?.model || "";
   const maxCtx = health.upstream?.max_ctx;
-  const ctxLabel = maxCtx ? ` · ${Math.round(maxCtx / 1024)}K` : "";
+  const ctxLabel = maxCtx ? `${Math.round(maxCtx / 1024)}K` : "online";
   const upHost = shortEndpoint(health.upstream?.url, ":8080");
   host.append(
     pill(
       `LLM ${upHost}`,
-      model ? `${short(model, 22)}${ctxLabel}` : "offline",
+      model ? ctxLabel : "offline",
       Boolean(model),
-      model
+      (model
         ? `Upstream "${model}" at ${health.upstream?.url || ""}${maxCtx ? ` (max_ctx=${num(maxCtx)})` : ""}`
-        : `Upstream at ${health.upstream?.url || ""} is unreachable`
+        : `Upstream at ${health.upstream?.url || ""} is unreachable`) +
+        (model ? "\n(Click to open System & CPU)" : "\n(Click to configure in Settings)"),
+      () => (model ? activateTab("system") : openSettingsModal().catch(report))
     )
   );
 
   const emb = health.embedding || {};
   const embHost = shortEndpoint(emb.url, ":8082");
-  const thrLabel = emb.threads ? `/${emb.threads}t` : "";
   const embHealthy = Boolean(emb.ok) && !emb.last_error;
+  const pendGlobal = Number(health.embedding_pending_blocks || 0);
   host.append(
     pill(
       `Embed ${embHost}`,
       emb.last_error
-        ? `ERR · ${num(emb.failed_batches || 1)} fail`
-        : `${emb.dim || "?"}d${thrLabel} · ${num(health.embedding_pending_blocks)} pend`,
+        ? `ERR (${num(emb.failed_batches || 1)})`
+        : `${emb.dim || "?"}d${pendGlobal > 0 ? ` · ${num(pendGlobal)}p` : ""}`,
       embHealthy,
       [
         `Embedder at ${emb.url || ""} (${emb.device || "cpu"} / ${emb.runtime || "http"})`,
@@ -903,9 +1007,11 @@ function renderPills() {
         emb.cache_entries != null ? `Cache: ${num(emb.cache_entries)} entries, ${num(emb.cache_hits)} hits` : "",
         emb.last_error ? `LAST ERROR: ${emb.last_error}` : "",
         `Global pending blocks across all KBs: ${num(health.embedding_pending_blocks)}`,
+        "(Click to inspect CPU Embedder & Queues)",
       ]
         .filter(Boolean)
-        .join("\n")
+        .join("\n"),
+      () => activateTab("system")
     )
   );
 
@@ -914,41 +1020,51 @@ function renderPills() {
       "PG",
       `:${health.db?.url_port || 5433} · ${mb(health.db_size_bytes)}`,
       Boolean(health.db?.ok),
-      `PostgreSQL 17 + pgvector halfvec(1024) (${health.db?.url_masked || ""})\nConnections: ${num(health.db?.connections)} · Writes (60s): ${num(health.db?.writes_60s)}`
+      `PostgreSQL 17 + pgvector halfvec(1024) (${health.db?.url_masked || ""})\nConnections: ${num(health.db?.connections)} · Writes (60s): ${num(health.db?.writes_60s)}\n(Click to open Knowledge Bases)`,
+      () => activateTab("kbs")
     )
   );
 
   const roots = health.active_flags?.watch_roots || [];
   host.append(
     pill(
-      "Watcher",
-      `${roots.length} root${roots.length === 1 ? "" : "s"}`,
+      "Watch",
+      String(roots.length),
       roots.length > 0,
-      roots.length
+      (roots.length
         ? roots.map((r) => `${r.project} → ${r.root}`).join("\n")
-        : "No watch roots registered (--watch DIR)"
+        : "No watch roots registered (--watch DIR)") + "\n(Click to manage Knowledge Bases)",
+      () => activateTab("kbs")
     )
   );
 
   const wmPct = Number(health.active_flags?.refold_activate_pct ?? 0.45);
   const ctxRatio = effMaxCtx > 0 ? inUse / effMaxCtx : 0;
   const effCtxLabel = inUse > 0
-    ? `${compactTok(inUse)} / ${compactTok(effMaxCtx)} (${Math.round(ctxRatio * 100)}%)`
-    : `0 / ${compactTok(effMaxCtx)}`;
+    ? `${compactTok(inUse)}/${compactTok(effMaxCtx)} (${Math.round(ctxRatio * 100)}%)`
+    : `0/${compactTok(effMaxCtx)}`;
+  const realCompactions = Number(ctxSess?.folded_count || 0) > 0 ? Number(ctxSess?.compaction_count || 0) : 0;
   host.append(
     pill(
-      "Context",
+      "Ctx",
       effCtxLabel,
       ctxRatio < Math.max(wmPct, 0.85) || inUse === 0,
-      ctxSess
+      (ctxSess
         ? [
             `Live session: ${ctxSess.id}`,
             `In use (prompt): ${num(inUse)} / ${num(effMaxCtx)} tok (${pct(ctxRatio * 100)})`,
             `KV cached: ${num(ctxSess.last_cached_tokens || 0)} tok`,
             `Session peak: ${num(ctxSess.peak_prompt_tokens || inUse)} tok`,
-            `Compactions detected: ${num(ctxSess.compaction_count || 0)}`,
+            `sfoltire compactions: ${num(realCompactions)}`,
           ].join("\n")
-        : `Context ceiling: ${num(effMaxCtx)} tok`
+        : `Context ceiling: ${num(effMaxCtx)} tok`) + "\n(Click to view Live Context Trajectory)",
+      () => {
+        if (ctxSess?.id) {
+          jumpToSession(ctxSess.project || currentProject(), ctxSess.id).catch(report);
+        } else {
+          activateTab("sessions");
+        }
+      }
     )
   );
 
@@ -957,11 +1073,13 @@ function renderPills() {
   host.append(
     pill(
       "Syntax",
-      synFiles > 0 ? `${synFiles} file${synFiles === 1 ? "" : "s"} (${synTotal} err)` : "0 err",
+      synFiles > 0 ? `${synFiles} (${synTotal})` : "0",
       synFiles === 0,
-      synFiles > 0
-        ? `${num(synFiles)} indexed files currently carry tree-sitter syntax diagnostics (${num(synTotal)} errors total). Click Refresh in Graph/Outline or fix the source files.`
-        : "tree-sitter AST syntax checker active across indexed project files (0 syntax errors)."
+      (synFiles > 0
+        ? `${num(synFiles)} indexed files currently carry tree-sitter syntax diagnostics (${num(synTotal)} errors total). Click to inspect in Graph.`
+        : "tree-sitter AST syntax checker active across indexed project files (0 syntax errors).") +
+        "\n(Click to open Graph / AST Inspector)",
+      () => activateTab("graph")
     )
   );
 }
@@ -971,20 +1089,19 @@ function renderFlags() {
   const host = $("#sb-flags-btn");
   if (!health || !host) return;
   const flags = health.active_flags || {};
-  if (unchanged("flags", flags)) return;
+  if (unchanged("flags", { flags, lang: state.lang })) return;
   const wm = `${Math.round(Number(flags.refold_activate_pct ?? 0.45) * 100)}→${Math.round(Number(flags.refold_low_pct ?? 0.25) * 100)}%`;
   const onOff = (v) => (v ? "ON" : "OFF");
-  host.textContent =
-    `ReFold ${wm} · Crush ${num(flags.admission_crush_chars ?? 4000)}c · ` +
-    `Rescue ${onOff(flags.length_rescue)} · Contract ${onOff(flags.contract_guard !== false)} · Loop ${onOff(flags.loop_break)}`;
+  const label = $("#sb-flags-text");
+  if (label) label.textContent = t("policies_label");
   host.title = [
-    `Watermark: ${wm} (stride=${flags.refold_stride ?? "?"}, pending_max=${num(flags.pending_max_chars)}c, coordinated_epoch=${Boolean(flags.coordinated_epoch)})`,
+    `ReFold: ${wm} (stride=${flags.refold_stride ?? "?"}, pending_max=${num(flags.pending_max_chars)}c, coordinated_epoch=${onOff(flags.coordinated_epoch)})`,
     `Admission crush: ${num(flags.admission_crush_chars ?? 4000)}c`,
-    `Tail Truth & Live Pins: ${Boolean(flags.tail_truth)}`,
-    `Query + Graph guard: ${Boolean(flags.query_guard)} (graph=${Boolean(flags.query_guard_graph)})`,
-    `Length rescue (stream & non-stream): ${Boolean(flags.length_rescue)}`,
-    `Contract & Semantic guard: ${flags.contract_guard !== false}`,
-    `Loop Break: ${Boolean(flags.loop_break)}`,
+    `Tail Truth & Live Pins: ${onOff(flags.tail_truth)}`,
+    `Query + Graph guard: ${onOff(flags.query_guard)} (graph=${onOff(flags.query_guard_graph)})`,
+    `Length rescue (stream & non-stream): ${onOff(flags.length_rescue)}`,
+    `Contract & Semantic guard: ${onOff(flags.contract_guard !== false)}`,
+    `Loop Break: ${onOff(flags.loop_break)}`,
     `Max Body: ${flags.max_body_mb || 512} MiB`,
     "(Click to configure in Settings)",
   ].join("\n");
@@ -1061,7 +1178,19 @@ async function refreshStatus() {
 
 function renderSavedCell(session) {
   const savedChars = Number(session.saved_chars || 0);
-  if (savedChars <= 0) return cell("0", "num muted");
+  const folded = Number(session.folded_count || 0);
+  if (savedChars <= 0) {
+    const maxCtx = effectiveMaxCtx();
+    const peak = Number(session.peak_prompt_tokens || session.last_prompt_tokens || 0);
+    const wmFrac = Number(state.health?.active_flags?.refold_activate_pct ?? 0.45);
+    const wmPct = Math.round(wmFrac * 100);
+    if (folded === 0 && maxCtx > 0 && peak < maxCtx * wmFrac) {
+      const label = t("kv_safe").replace("{{pct}}", String(wmPct));
+      const tip = t("kv_safe_tip").replace("{{pct}}", String(wmPct));
+      return h("td", { class: "num", title: tip }, h("span", { class: "kv-pill" }, label));
+    }
+    return cell("0", "num muted");
+  }
   const tokEst = savedTokensFromChars(savedChars);
   const pctVal = Number(session.saved_pct || session.block_saved_pct || 0);
   const cumTok = savedTokensFromChars(session.cumulative_saved_chars || savedChars);
@@ -1083,24 +1212,30 @@ function renderContextCell(session) {
   const live = Number(session.last_prompt_tokens || 0);
   const peak = Number(session.peak_prompt_tokens || live);
   const cached = Number(session.last_cached_tokens || 0);
-  const compactions = Number(session.compaction_count || 0);
+  const folded = Number(session.folded_count || 0);
+  const rawDrops = Number(session.compaction_count || 0);
+  const compactions = folded > 0 ? rawDrops : 0;
+  const clientDrops = folded === 0 ? rawDrops : 0;
   if (live <= 0) return cell("—", "num muted");
   const ratio = maxCtx > 0 ? Math.min(1, live / maxCtx) : 0;
   const pctVal = Math.round(ratio * 100);
   const wmPct = Number(state.health?.active_flags?.refold_activate_pct ?? 0.45);
   const fillClass = ratio >= 0.8 ? "bad" : ratio >= wmPct ? "warn" : "";
-  const tip = [
+  const tipLines = [
     `In use (latest turn): ${num(live)} / ${num(maxCtx)} tok (${pctVal}%)`,
     `Latest KV cached: ${num(cached)} tok`,
     `Peak in session: ${num(peak)} tok`,
-    `Compactions (⚡ >=10% drop): ${num(compactions)}`,
-  ].join("\n");
+    `sfoltire compactions (⚡): ${num(compactions)}`,
+  ];
+  if (clientDrops > 0) {
+    tipLines.push(`Client-side prompt drops (no fold): ${num(clientDrops)}`);
+  }
   const line = h(
     "span",
     { class: "ctx-cell-line" },
     h("span", {}, `${compactTok(live)} (${pctVal}%)`),
     compactions > 0
-      ? h("span", { class: "compaction-chip" }, `⚡${num(compactions)}`)
+      ? h("span", { class: "compaction-chip", title: t("compaction_tip") }, `⚡${num(compactions)}`)
       : null
   );
   const bar = h(
@@ -1108,7 +1243,7 @@ function renderContextCell(session) {
     { class: "ctx-mini-bar" },
     h("i", { class: ("ctx-mini-fill " + fillClass).trim(), style: `width:${Math.max(3, pctVal)}%` })
   );
-  return h("td", { class: "num", title: tip }, h("div", { class: "ctx-cell-wrap" }, line, bar));
+  return h("td", { class: "num", title: tipLines.join("\n") }, h("div", { class: "ctx-cell-wrap" }, line, bar));
 }
 
 function renderSessions() {
@@ -1136,31 +1271,14 @@ function renderSessions() {
         title: `Session ${session.id} · Prompt Σ ${num(session.total_prompt_tokens)} tok · Cached ${num(session.total_cached_tokens)} tok (Right-click for actions)`,
       },
       cell(fmtTime(session.last_activity)),
-      cell(short(session.model, 24), "mono"),
+      h("td", { class: "mono model-cell", title: session.model || "" }, short(session.model, 24)),
       cell(num(session.message_count), "num"),
       renderContextCell(session),
       cell(pct(session.cache_hit_pct), "num"),
       cell(num(session.folded_count), "num"),
       renderSavedCell(session),
       cell(session.avg_tok_s == null ? "—" : Number(session.avg_tok_s).toFixed(1), "num"),
-      cell(session.avg_ttft_ms == null ? "—" : Number(session.avg_ttft_ms).toFixed(0) + " ms", "num"),
-      h(
-        "td",
-        { class: "num" },
-        h(
-          "button",
-          {
-            class: "icon danger",
-            title: "Delete this session",
-            "aria-label": "Delete session",
-            onclick: (event) => {
-              event.stopPropagation();
-              deleteSession(session.id).catch(report);
-            },
-          },
-          "×"
-        )
-      )
+      cell(session.avg_ttft_ms == null ? "—" : Number(session.avg_ttft_ms).toFixed(0) + " ms", "num")
     );
     row.addEventListener("click", () => {
       state.selectedSession = session.id;
@@ -1171,13 +1289,24 @@ function renderSessions() {
     });
     return row;
   });
-  host.replaceChildren(
-    table(
-      ["updated", "model", "msgs", "context (live)", "cache", "folded", "saved (%)", "tok/s", "ttft", ""],
-      rows,
-      t("no_sessions")
-    )
+  const tbl = table(
+    ["updated", "model", "msgs", "context (live)", "cache", "folded", "saved (%)", "tok/s", "ttft"],
+    rows,
+    t("no_sessions"),
+    [
+      t("col_updated_tip"),
+      t("col_model_tip"),
+      t("col_msgs_tip"),
+      t("col_ctx_tip"),
+      t("col_cache_tip"),
+      t("col_folded_tip"),
+      t("col_saved_tip"),
+      t("col_toks_tip"),
+      t("col_ttft_tip"),
+    ]
   );
+  tbl.classList.add("tbl-sessions");
+  host.replaceChildren(tbl);
   renderPills();
   renderSessionContextPanel();
 }
@@ -1342,9 +1471,28 @@ function ctxKpi(label, val, sub, cls) {
   );
 }
 
+let ctxChartResizeObs = null;
+let ctxChartLastW = 0;
+
+function ensureCtxChartObserver(host) {
+  if (ctxChartResizeObs || typeof ResizeObserver === "undefined" || !host) return;
+  let rafId = 0;
+  ctxChartResizeObs = new ResizeObserver(() => {
+    const w = Math.round(host.clientWidth || 0);
+    if (w <= 0 || Math.abs(w - ctxChartLastW) < 6) return;
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      if (!host.hidden && state.selectedSession) renderSessionContextPanel();
+    });
+  });
+  ctxChartResizeObs.observe(host);
+}
+
 function renderSessionContextPanel() {
   const host = $("#session-context-panel");
   if (!host) return;
+  ensureCtxChartObserver(host);
   if (!state.selectedSession) {
     host.hidden = true;
     host.replaceChildren();
@@ -1379,16 +1527,35 @@ function renderSessionContextPanel() {
 
   let compactionCount = 0;
   const compactionIndices = new Set();
+  const clientDropIndices = new Set();
+  const sessionFolded = Number(sessMeta?.folded_count || 0);
+  const allMsgsSorted = (state.messages || [])
+    .slice()
+    .sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+  const turnHadSfoltireFold = (prevTurn, curTurn) => {
+    if (sessionFolded <= 0) return false;
+    const lo = Number(prevTurn?.id || 0);
+    const hi = Number(curTurn?.id || 0);
+    return allMsgsSorted.some((m) => {
+      const mid = Number(m.id || 0);
+      if (mid <= lo || mid > hi) return false;
+      return Boolean(m.pruned) || (Array.isArray(m.folded_blocks) && m.folded_blocks.length > 0);
+    });
+  };
   for (let i = 1; i < turns.length; i++) {
     const prev = Number(turns[i - 1].prompt_tokens || 0);
     const cur = Number(turns[i].prompt_tokens || 0);
     if (prev - cur >= Math.max(2048, prev * 0.1)) {
-      compactionCount++;
-      compactionIndices.add(i);
+      if (turnHadSfoltireFold(turns[i - 1], turns[i])) {
+        compactionCount++;
+        compactionIndices.add(i);
+      } else {
+        clientDropIndices.add(i);
+      }
     }
   }
   if (!turns.length && sessMeta) {
-    compactionCount = Number(sessMeta.compaction_count || 0);
+    compactionCount = sessionFolded > 0 ? Number(sessMeta.compaction_count || 0) : 0;
   }
 
   const ratio = inUse / maxCtx;
@@ -1418,12 +1585,14 @@ function renderSessionContextPanel() {
   host.replaceChildren(head, kpis);
 
   if (turns.length >= 1) {
-    const W = 760;
-    const H = 158;
-    const padL = 48;
+    const hostW = Math.round(host.clientWidth || 0);
+    ctxChartLastW = hostW;
+    const W = Math.max(420, hostW > 40 ? hostW - 26 : 560);
+    const H = 175;
+    const padL = 50;
     const padR = 16;
-    const padT = 14;
-    const padB = 22;
+    const padT = 16;
+    const padB = 24;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const yCeil = Math.max(maxCtx, Math.round(peak * 1.05));
@@ -1435,7 +1604,6 @@ function renderSessionContextPanel() {
     const svg = svgEl("svg", {
       class: "ctx-chart",
       viewBox: `0 0 ${W} ${H}`,
-      preserveAspectRatio: "none",
       role: "img",
       "aria-label": "Context window usage trajectory across turns",
     });
@@ -1477,16 +1645,27 @@ function renderSessionContextPanel() {
 
     if (turns.length >= 2) {
       const areaPts = [`${xAt(0).toFixed(1)},${(padT + plotH).toFixed(1)}`];
+      const cacheLinePts = [];
       for (let i = 0; i < turns.length; i++) {
         const cTok = Number(turns[i].cached_tokens || 0);
-        areaPts.push(`${xAt(i).toFixed(1)},${yAt(cTok).toFixed(1)}`);
+        const ptStr = `${xAt(i).toFixed(1)},${yAt(cTok).toFixed(1)}`;
+        areaPts.push(ptStr);
+        cacheLinePts.push(ptStr);
       }
       areaPts.push(`${xAt(turns.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`);
       svg.append(
         svgEl("polygon", {
           points: areaPts.join(" "),
           fill: "var(--good)",
-          opacity: "0.22",
+          "fill-opacity": "0.30",
+        }),
+        svgEl("polyline", {
+          points: cacheLinePts.join(" "),
+          fill: "none",
+          stroke: "var(--good)",
+          "stroke-width": 1.6,
+          "stroke-dasharray": "4 2",
+          "stroke-linejoin": "round",
         })
       );
 
@@ -1511,6 +1690,7 @@ function renderSessionContextPanel() {
       const cx = xAt(i).toFixed(1);
       const cy = yAt(pt).toFixed(1);
       const isCompact = compactionIndices.has(i);
+      const isClientDrop = clientDropIndices.has(i);
       const prevPt = i > 0 ? Number(turns[i - 1].prompt_tokens || 0) : pt;
       const delta = i > 0 ? pt - prevPt : pt;
       const deltaLabel = i > 0 ? `${delta >= 0 ? "+" : ""}${num(delta)} tok` : "initial";
@@ -1554,7 +1734,7 @@ function renderSessionContextPanel() {
         svgEl(
           "title",
           {},
-          `Turn #${i + 1} (${fmtTime(m.created_at)})\nPrompt: ${num(pt)} / ${num(maxCtx)} tok (${((100 * pt) / maxCtx).toFixed(1)}%)\nCached: ${num(ct)} tok\nΔ vs prev: ${deltaLabel}${isCompact ? "\n⚡ Context compacted" : ""}`
+          `Turn #${i + 1} (${fmtTime(m.created_at)})\nPrompt: ${num(pt)} / ${num(maxCtx)} tok (${((100 * pt) / maxCtx).toFixed(1)}%)\nKV Cached: ${num(ct)} tok (${pt > 0 ? ((100 * ct) / pt).toFixed(1) : "0.0"}%)\nΔ vs prev: ${deltaLabel}${isCompact ? "\n⚡ sfoltire compaction" : isClientDrop ? `\n↓ client drop (${t("client_drop_tip")})` : ""}`
         )
       );
       if (m.id != null) {
@@ -1586,12 +1766,32 @@ function renderSessionContextPanel() {
       )
     );
 
+    const promptSwatch = svgEl(
+      "svg",
+      { width: 14, height: 10, viewBox: "0 0 14 10", "aria-hidden": "true" },
+      svgEl("line", { x1: 1, y1: 5, x2: 13, y2: 5, stroke: "var(--accent-2)", "stroke-width": 2.2 })
+    );
+    const cacheSwatch = svgEl(
+      "svg",
+      { width: 10, height: 10, viewBox: "0 0 10 10", "aria-hidden": "true" },
+      svgEl("rect", {
+        x: 0.75,
+        y: 0.75,
+        width: 8.5,
+        height: 8.5,
+        rx: 1.5,
+        fill: "var(--good)",
+        "fill-opacity": "0.35",
+        stroke: "var(--good)",
+        "stroke-width": 1.2,
+      })
+    );
     const legend = h(
       "div",
       { class: "ctx-legend" },
-      h("span", {}, "━ Prompt Tokens (In Use)"),
-      h("span", {}, "▓ KV Cached Tokens"),
-      h("span", {}, "⚡ Compaction Drop (click any dot to jump to message)")
+      h("span", { class: "ctx-legend-item" }, promptSwatch, "Prompt Tokens (In Use)"),
+      h("span", { class: "ctx-legend-item" }, cacheSwatch, "KV Cached Tokens"),
+      h("span", { class: "ctx-legend-item" }, "⚡ sfoltire Compaction (click dot to jump)")
     );
     host.append(h("div", { class: "ctx-chart-wrap" }, svg), legend);
   }
@@ -1894,6 +2094,7 @@ function renderBlocks() {
       `${block.mem_id} (${block.source_kind})`,
       `lines ${block.line_start}-${block.line_end} · ${num(block.char_len)} chars · emb: ${embLabel}`,
       summaryPreview || "(no summary)",
+      "(Right-click for actions / delete)",
     ].join("\n");
     const row = h(
       "tr",
@@ -1904,28 +2105,11 @@ function renderBlocks() {
         title: tip,
       },
       cell(block.source_kind, "mono"),
-      cell(short(where, 72), "mono"),
+      cell(short(where, 110), "mono"),
       cell(`${block.line_start}-${block.line_end}`, "num"),
       cell(num(block.char_len), "num"),
       cell(embLabel, "num mono"),
-      cell(fmtTime(block.created_at)),
-      h(
-        "td",
-        { class: "num" },
-        h(
-          "button",
-          {
-            class: "icon danger",
-            title: "Delete block",
-            "aria-label": "Delete block",
-            onclick: (event) => {
-              event.stopPropagation();
-              deleteBlock(block.mem_id, false).catch(report);
-            },
-          },
-          "×"
-        )
-      )
+      cell(fmtTime(block.created_at))
     );
     row.addEventListener("click", () => {
       openMemory(block.mem_id).catch(report);
@@ -1933,7 +2117,7 @@ function renderBlocks() {
     return row;
   });
   host.replaceChildren(
-    table(["kind", "path / symbol", "lines", "chars", "emb", "created", ""], rows, t("no_blocks"))
+    table(["kind", "path / symbol", "lines", "chars", "emb", "created"], rows, t("no_blocks"))
   );
 }
 
@@ -3044,6 +3228,39 @@ async function rebuildAstGraphForSelection() {
 
 // ── system & CPU embedder observability tab ────────────────────────────────
 
+async function jumpToSession(project, sessionId) {
+  if (project && project !== currentProject()) {
+    state.project = project;
+    localStorage.setItem("sfoltire.project", project);
+    const sel = $("#project-select");
+    if (sel) sel.value = project;
+  }
+  state.selectedSession = String(sessionId || "");
+  activateTab("sessions");
+  await refreshSessions();
+  if (state.selectedSession) {
+    await loadMessages(state.selectedSession);
+  }
+  const target = $("#session-context-panel");
+  if (target && !target.hidden) {
+    target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } else {
+    $("#messages")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+async function jumpToProjectBlocks(project) {
+  if (project && project !== "*" && project !== currentProject()) {
+    state.project = project;
+    localStorage.setItem("sfoltire.project", project);
+    const sel = $("#project-select");
+    if (sel) sel.value = project;
+  }
+  activateTab("sessions");
+  await refreshBlocks();
+  $("#blocks-table")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
 async function refreshSystem() {
   const data = await api("/v1/activity");
   state.activity = data;
@@ -3156,7 +3373,11 @@ function renderSystem() {
       items.push(
         h(
           "div",
-          { class: "msg" },
+          {
+            class: "msg job-card clickable",
+            title: t("job_open_session_tip"),
+            onclick: () => jumpToSession(r.project, r.session_id).catch(report),
+          },
           h(
             "div",
             { class: "msg-head" },
@@ -3174,7 +3395,11 @@ function renderSystem() {
       items.push(
         h(
           "div",
-          { class: "msg" },
+          {
+            class: "msg job-card clickable",
+            title: t("job_open_kb_tip"),
+            onclick: () => jumpToProjectBlocks(j.project).catch(report),
+          },
           h(
             "div",
             { class: "msg-head" },
@@ -3310,12 +3535,20 @@ async function openSettingsModal() {
         await refreshVisible();
       },
     },
-    metaList([
-      ["Gateway Bind", s.bind],
-      ["PostgreSQL (env/.env)", s.database_url_masked],
-      ["Detected Max Context", s.detected_max_ctx ? `${num(s.detected_max_ctx)} tok` : "auto"],
-      ["PG Vector Column", `halfvec(${s.storage_embed_dim || 1024}) (smaller models auto zero-padded)`],
-    ]),
+    h(
+      "div",
+      { class: "about-card" },
+      h("h3", {}, `sfoltire v${state.health?.version || "0.1.0"}`),
+      h("div", { class: "about-tagline" }, t("tagline")),
+      metaList([
+        [t("about_version"), `v${state.health?.version || "0.1.0"}`],
+        [t("about_stack"), `Rust / Axum · PostgreSQL 17 + pgvector · ${state.health?.embedding?.resolved_model || state.health?.embedding?.model || "OpenAI-compat embedder"}`],
+        ["Gateway Bind", s.bind],
+        ["PostgreSQL (env/.env)", s.database_url_masked],
+        ["Detected Max Context", s.detected_max_ctx ? `${num(s.detected_max_ctx)} tok` : "auto"],
+        ["PG Vector Column", `halfvec(${s.storage_embed_dim || 1024}) (smaller models auto zero-padded)`],
+      ])
+    ),
     probeBox,
     h(
       "div",
@@ -3329,7 +3562,7 @@ async function openSettingsModal() {
         h("label", { class: "field" }, "Embedder URL (Harrier / Qwen3 / Ollama, local or LAN)", inEmbedUrl),
         h("label", { class: "field" }, "Embedder Model ID", inEmbedModel),
         h("label", { class: "field" }, "Embedder Dimension (1024 native recommended)", inEmbedDim),
-        h("label", { class: "field" }, "Browser Bearer Token (SFOLTIRE_API_TOKEN for LAN)", inToken),
+        h("label", { class: "field" }, "Browser Bearer Token (SFOLTIRE_API_TOKEN / SFOLTIRE_API_KEY)", inToken),
         h("label", { class: "toggle inline" }, inEmbedEn, "Enable Vector Embedder"),
         testBtn
       )
@@ -3483,6 +3716,20 @@ function applyTheme(theme) {
   state.theme = theme;
   document.documentElement.dataset.theme = theme;
   localStorage.setItem("sfoltire.theme", theme);
+  const lbl = $("#theme-label");
+  if (lbl) lbl.textContent = t(theme === "dark" ? "theme_to_light" : "theme_to_dark");
+}
+
+function applySidebarLayout() {
+  const app = $("#app");
+  const toggle = $("#sidebar-toggle");
+  if (!app) return;
+  const narrow = window.matchMedia("(max-width: 1100px)").matches;
+  app.classList.toggle("is-narrow", narrow);
+  const stored = localStorage.getItem("sfoltire.sidebarCollapsed");
+  const collapsed = narrow ? state.sidebarCollapsed !== false : stored === "1";
+  app.classList.toggle("is-collapsed", collapsed);
+  if (toggle) toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
 }
 
 function activateTab(tabName) {
@@ -3550,9 +3797,8 @@ function scheduleRefresh(delay) {
 }
 
 async function tick() {
-  if (!state.auto) return;
-  if (document.hidden) {
-    scheduleRefresh(REFRESH_MS.base);
+  if (!state.auto || document.hidden) {
+    stopAutoRefresh();
     return;
   }
   if (refreshing) {
@@ -3584,9 +3830,25 @@ function stopAutoRefresh() {
 function wire() {
   applyTheme(state.theme);
   applyI18n();
+  applySidebarLayout();
   wireMiddleClickPan();
   wireContextMenu();
   $("#auto-refresh").checked = state.auto;
+
+  $("#sidebar-toggle")?.addEventListener("click", () => {
+    const app = $("#app");
+    if (!app) return;
+    const next = !app.classList.contains("is-collapsed");
+    state.sidebarCollapsed = next;
+    if (!window.matchMedia("(max-width: 1100px)").matches) {
+      localStorage.setItem("sfoltire.sidebarCollapsed", next ? "1" : "0");
+    }
+    applySidebarLayout();
+  });
+  window.matchMedia("(max-width: 1100px)").addEventListener("change", () => {
+    state.sidebarCollapsed = undefined;
+    applySidebarLayout();
+  });
 
   $("#toggle-theme").addEventListener("click", () => {
     applyTheme(state.theme === "dark" ? "light" : "dark");
@@ -3609,9 +3871,14 @@ function wire() {
   $("#open-settings").addEventListener("click", () => openSettingsModal().catch(report));
   $("#sb-flags-btn").addEventListener("click", () => openSettingsModal().catch(report));
   $("#activity-pill").addEventListener("click", () => activateTab("system"));
+  $("#live-status")?.addEventListener("click", () => refreshVisible().catch(report));
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state.auto) scheduleRefresh(0);
+    if (document.hidden) {
+      stopAutoRefresh();
+    } else if (state.auto) {
+      scheduleRefresh(0);
+    }
   });
 
   $("#auto-refresh").addEventListener("change", (event) => {
@@ -3626,7 +3893,13 @@ function wire() {
   });
 
   $$("#tabs button").forEach((button) => {
-    button.addEventListener("click", () => activateTab(button.dataset.tab));
+    button.addEventListener("click", () => {
+      activateTab(button.dataset.tab);
+      if (window.matchMedia("(max-width: 1100px)").matches) {
+        state.sidebarCollapsed = true;
+        applySidebarLayout();
+      }
+    });
   });
 
   $("#refresh-sessions").addEventListener("click", () => refreshSessions().catch(report));

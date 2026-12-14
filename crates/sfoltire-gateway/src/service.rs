@@ -1658,50 +1658,60 @@ impl Gateway {
         //    macros expand dynamically at the tail (`step_tail_notes`) when inside
         //    a tool loop so ticking timestamps never invalidate prefix KV cache.
         if active_cfg.tail_truth {
-            if let Ok(facts) =
-                search::matching_tail_truth_facts(&self.pool, project, query_text, 4).await
-            {
-                let now_utc = chrono::Utc::now();
-                let now_local = chrono::Local::now();
-                let now_utc_str = now_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                let now_local_str = now_local.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-                let unix_ts = now_utc.timestamp();
-                let session_elapsed_s = session
-                    .map(|s| (now_utc - s.created_at).num_seconds().max(0))
-                    .unwrap_or(0);
-                let last_turn_gap_s = session
-                    .map(|s| (now_utc - s.updated_at).num_seconds().max(0))
-                    .unwrap_or(0);
+            match search::matching_tail_truth_facts(&self.pool, project, query_text, 4).await {
+                Ok(facts) => {
+                    let now_utc = chrono::Utc::now();
+                    let now_local = chrono::Local::now();
+                    let now_utc_str = now_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    let now_local_str =
+                        now_local.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+                    let unix_ts = now_utc.timestamp();
+                    let session_elapsed_s = session
+                        .map(|s| (now_utc - s.created_at).num_seconds().max(0))
+                        .unwrap_or(0);
+                    let last_turn_gap_s = session
+                        .map(|s| (now_utc - s.updated_at).num_seconds().max(0))
+                        .unwrap_or(0);
+                    let mut static_truth_notes = Vec::new();
 
-                for fact in facts {
-                    let raw_val = match &fact.value_json {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    let has_macro = raw_val.contains("{{");
-                    let rendered = if has_macro {
-                        sfoltire_core::expand_live_macros(
-                            &raw_val,
-                            &now_utc_str,
-                            &now_local_str,
-                            unix_ts,
-                            session_elapsed_s,
-                            last_turn_gap_s,
-                            project,
-                        )
-                    } else {
-                        raw_val
-                    };
-                    let val = sfoltire_core::truncate_chars(&rendered, 180);
-                    let note = format!(
-                        "[truth_ledger ({}): {}.{} = {}]",
-                        fact.truth_status, fact.subject, fact.predicate, val
-                    );
-                    if has_macro && last_is_tool_step {
-                        step_tail_notes.push(note);
-                    } else {
-                        user_tail_notes.push(note);
+                    for fact in facts {
+                        let raw_val = match &fact.value_json {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        let has_macro = raw_val.contains("{{");
+                        let rendered = if has_macro {
+                            sfoltire_core::expand_live_macros(
+                                &raw_val,
+                                &now_utc_str,
+                                &now_local_str,
+                                unix_ts,
+                                session_elapsed_s,
+                                last_turn_gap_s,
+                                project,
+                            )
+                        } else {
+                            raw_val
+                        };
+                        let val = sfoltire_core::truncate_chars(&rendered, 180);
+                        let note = format!(
+                            "[truth_ledger ({}): {}.{} = {}]",
+                            fact.truth_status, fact.subject, fact.predicate, val
+                        );
+                        if has_macro && last_is_tool_step {
+                            step_tail_notes.push(note);
+                        } else {
+                            static_truth_notes.push(note);
+                        }
                     }
+
+                    if !static_truth_notes.is_empty() {
+                        user_tail_notes.push("Authoritative truth_ledger:".to_string());
+                        user_tail_notes.extend(static_truth_notes);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, project, "tail_truth lookup failed");
                 }
             }
         }

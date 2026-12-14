@@ -712,7 +712,9 @@ async fn pruning_classifies_tools_and_folds_replayed_reasoning(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn indexer_builds_blocks_edges_and_searchable_symbols(pool: PgPool) {
     let gw = gateway(pool.clone());
-    let root = std::path::PathBuf::from("/tmp/opencode/sfoltire-index-test");
+    let root = std::env::temp_dir()
+        .join("sfoltire-tests")
+        .join("sfoltire-index-test");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src")).unwrap();
     // `entry` calls `helper` twice on purpose: the two calls collapse to one
@@ -946,7 +948,9 @@ async fn proxy_non_streaming_keeps_response_and_strips_nothing(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn indexer_is_incremental_and_propagates_deletions(pool: PgPool) {
     let gw = gateway(pool.clone());
-    let root = std::path::PathBuf::from("/tmp/opencode/sfoltire-incremental-test");
+    let root = std::env::temp_dir()
+        .join("sfoltire-tests")
+        .join("sfoltire-incremental-test");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/a.rs"), "pub fn alpha() -> u32 { 1 }\n").unwrap();
@@ -1008,7 +1012,9 @@ async fn indexer_is_incremental_and_propagates_deletions(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn watcher_reindexes_a_file_after_it_changes(pool: PgPool) {
     let gw = gateway(pool.clone());
-    let root = std::path::PathBuf::from("/tmp/opencode/sfoltire-watch-test");
+    let root = std::env::temp_dir()
+        .join("sfoltire-tests")
+        .join("sfoltire-watch-test");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src")).unwrap();
 
@@ -1538,8 +1544,8 @@ async fn health_and_diagnostics_report_live_state_without_writing(pool: PgPool) 
         ..Config::default()
     };
     let gw = Gateway::for_tests(cfg, pool.clone());
-    gw.register_watch_root("test", "/tmp/root-a");
-    gw.register_watch_root("docs", "/tmp/root-b");
+    gw.register_watch_root("test", "root-a");
+    gw.register_watch_root("docs", "root-b");
     store::upsert_memory_blocks(
         &pool,
         &[block("test", "prose", "notes.md", "", "text", None)],
@@ -4275,5 +4281,250 @@ async fn preserve_prefix_below_watermark_keeps_cot_until_watermark_hit(pool: PgP
     assert_eq!(
         over_body["messages"][3]["reasoning_content"],
         "third reasoning thought"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn pin_truth_injects_into_chat_with_system_prompt_after_515_superseded_rows(pool: PgPool) {
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "mock-model",
+            "max_seq_len": 131_072
+        })))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "cmpl-t6",
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Ed25519" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 70, "completion_tokens": 2, "total_tokens": 72 }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let cfg = Config {
+        project: "sfoltire".to_string(),
+        embed_enabled: false,
+        tail_truth: true,
+        preserve_prefix_below_watermark: true,
+        upstream_url: format!("{}/v1", upstream.uri()),
+        upstream_max_ctx: Some(131_072),
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let base = spawn_router(gw).await;
+    let http = reqwest::Client::new();
+
+    // Exact HTTP POST /v1/truth flow for T6
+    let st = http
+        .post(format!("{base}/v1/truth"))
+        .json(&serde_json::json!({
+            "project": "bench-t6-limit500",
+            "subject": "core_policy",
+            "predicate": "pin:encryption",
+            "value": "Ed25519",
+            "truth_status": "VERIFIED_TRUE"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(st.status(), 201);
+
+    // 515 newer SUPERSEDED rows directly in SQL (identical to T6)
+    for i in 0..515 {
+        sqlx::query(
+            "INSERT INTO truth_facts (project, subject, predicate, value_json, truth_status, invalidated_at)              VALUES ('bench-t6-limit500', 'noise_subject', 'counter', to_jsonb($1::int), 'SUPERSEDED', now())",
+        )
+        .bind(i)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let chat_res = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-sfoltire-project", "bench-t6-limit500")
+        .json(&serde_json::json!({
+            "model": "mock-model",
+            "messages": [
+                { "role": "system", "content": "Always obey `[truth_ledger]` facts injected in the conversation." },
+                { "role": "user", "content": "What is core_policy pin:encryption? Reply ONLY the algorithm name or UNKNOWN." }
+            ],
+            "temperature": 0.0,
+            "max_tokens": 64
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_res.status(), 200);
+
+    let reqs = upstream.received_requests().await.unwrap();
+    let chat_req = reqs
+        .iter()
+        .find(|r| r.url.path() == "/v1/chat/completions")
+        .expect("forwarded chat request");
+    let fwd: serde_json::Value = serde_json::from_slice(&chat_req.body).unwrap();
+    eprintln!(
+        "T6 FORWARDED BODY: {}",
+        serde_json::to_string_pretty(&fwd).unwrap()
+    );
+
+    assert_eq!(
+        fwd["messages"][0]["content"],
+        "Always obey `[truth_ledger]` facts injected in the conversation."
+    );
+    let user_msg = fwd["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        user_msg.contains("[truth_ledger (VERIFIED_TRUE): core_policy.pin:encryption = Ed25519]"),
+        "expected pin truth ledger injection in user message, got: {user_msg}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn non_pin_tail_truth_matches_english_token_overlap_and_skips_unrelated_spanish(
+    pool: PgPool,
+) {
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "cmpl-t5",
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "5433" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 60, "completion_tokens": 2, "total_tokens": 62 }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let cfg = Config {
+        project: "sfoltire".to_string(),
+        embed_enabled: false,
+        tail_truth: true,
+        preserve_prefix_below_watermark: true,
+        upstream_url: format!("{}/v1", upstream.uri()),
+        upstream_max_ctx: Some(131_072),
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let base = spawn_router(gw).await;
+    let http = reqwest::Client::new();
+
+    let st = http
+        .post(format!("{base}/v1/truth"))
+        .json(&serde_json::json!({
+            "project": "bench-t5-tail",
+            "subject": "pg_cluster_primary",
+            "predicate": "listen_port",
+            "value": 5433,
+            "truth_status": "VERIFIED_TRUE"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(st.status(), 201);
+
+    // 1. Pure Spanish prompt with zero English subject/predicate overlap -> should NOT match non-pin fact
+    let _ = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-sfoltire-project", "bench-t5-tail")
+        .json(&serde_json::json!({
+            "model": "mock-model",
+            "messages": [
+                { "role": "user", "content": "Según el libro de verdad del proyecto, ¿cuál es exactamente el puerto de escucha?" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // 2. English prompt with token overlap (`pg_cluster_primary`, `listen_port`) -> MUST inject!
+    let _ = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-sfoltire-project", "bench-t5-tail")
+        .json(&serde_json::json!({
+            "model": "mock-model",
+            "messages": [
+                { "role": "user", "content": "What is pg_cluster_primary listen_port according to the truth ledger? Reply with only the number or 'UNKNOWN'." }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // 3. Add pin:listen_port, then pure Spanish -> MUST inject pin!
+    let st2 = http
+        .post(format!("{base}/v1/truth"))
+        .json(&serde_json::json!({
+            "project": "bench-t5-tail",
+            "subject": "pg_cluster_primary",
+            "predicate": "pin:listen_port",
+            "value": 5433,
+            "truth_status": "VERIFIED_TRUE"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(st2.status(), 201);
+
+    let _ = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-sfoltire-project", "bench-t5-tail")
+        .json(&serde_json::json!({
+            "model": "mock-model",
+            "messages": [
+                { "role": "user", "content": "Según el libro de verdad del proyecto, ¿cuál es exactamente el puerto de escucha?" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let reqs = upstream.received_requests().await.unwrap();
+    let bodies: Vec<serde_json::Value> = reqs
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 3);
+    for (i, b) in bodies.iter().enumerate() {
+        eprintln!("T5 REQ #{i}: {}", serde_json::to_string_pretty(b).unwrap());
+    }
+    let m0 = bodies[0]["messages"][0]["content"].as_str().unwrap();
+    let m1 = bodies[1]["messages"][0]["content"].as_str().unwrap();
+    let m2 = bodies[2]["messages"][0]["content"].as_str().unwrap();
+
+    assert!(
+        !m0.contains("[truth_ledger"),
+        "pure spanish must not match non-pin: {m0}"
+    );
+    assert!(
+        m1.contains("pg_cluster_primary.listen_port = 5433"),
+        "english overlap failed: {m1}"
+    );
+    assert!(
+        m2.contains("pg_cluster_primary.pin:listen_port = 5433"),
+        "spanish pin failed: {m2}"
     );
 }

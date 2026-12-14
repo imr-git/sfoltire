@@ -427,6 +427,19 @@ impl EmbedClient {
         body
     }
 
+    /// HuggingFace TEI has no `/v1/models`; it serves `GET /info` with `model_id`.
+    async fn probe_tei_info(&self) -> Option<String> {
+        let resp = self
+            .http
+            .get(format!("{}/info", self.root_url))
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+            .ok()?;
+        let v = resp.json::<Value>().await.ok()?;
+        v.get("model_id")?.as_str().map(str::to_string)
+    }
+
     async fn discover_remote_model(&self) -> Option<(String, Option<usize>)> {
         let health_url = format!("{}/health", self.root_url);
         if let Ok(resp) = self
@@ -483,7 +496,7 @@ impl EmbedClient {
                 }
             }
         }
-        None
+        self.probe_tei_info().await.map(|m| (m, None))
     }
 
     async fn embed_chunk(
@@ -680,6 +693,20 @@ impl EmbedClient {
                         tel.cache_entries = cache.get("entries").and_then(Value::as_u64);
                         tel.cache_hits = cache.get("hits").and_then(Value::as_u64);
                         tel.cache_memory_hits = cache.get("memory_hits").and_then(Value::as_u64);
+                    }
+                }
+                if tel.model.is_none() {
+                    if let Some(m) = self.probe_tei_info().await {
+                        if self.configured_model.eq_ignore_ascii_case("auto")
+                            || self.configured_model.is_empty()
+                        {
+                            self.set_resolved_model(&m);
+                        }
+                        tel.resolved_model = Some(m.clone());
+                        tel.model_family =
+                            Some(EmbedModelFamily::from_model_id(&m).as_str().to_string());
+                        tel.space_signature = Some(embed_space_signature(&m));
+                        tel.model = Some(m);
                     }
                 }
                 if tel.last_error.is_some() {

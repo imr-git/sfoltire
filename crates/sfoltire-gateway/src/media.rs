@@ -775,7 +775,11 @@ async fn extract_keyframes_ffmpeg(
                     .arg("-")
                     .output()
                     .await
-                    .map_err(|e| GatewayError::Config(format!("failed to invoke ffmpeg: {e}")))?;
+                    .map_err(|e| {
+                        GatewayError::bad_request(format!(
+                            "video payloads require `ffmpeg` on PATH (install it, e.g. `winget install ffmpeg`); text, code and image workflows are unaffected: {e}"
+                        ))
+                    })?;
 
                 if output.status.success() && !output.stdout.is_empty() {
                     Ok::<_, GatewayError>(Some((

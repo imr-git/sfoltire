@@ -8,6 +8,28 @@ A local, OpenAI-compatible **Context Gateway**, **4-Leg Hybrid RAG**, and **Bi-T
 
 ---
 
+## 60-Second Quickstart (Windows / macOS / Linux via Docker)
+
+1. `cp .env.example .env` (PowerShell: `Copy-Item .env.example .env`)
+2. Set `SFOLTIRE_UPSTREAM` in `.env` to your local LLM: LM Studio `http://host.docker.internal:1234/v1`, `llama-server` `:8080`, Ollama `:11434`, TabbyAPI `:5000`.
+3. `docker compose up -d` (starts PostgreSQL 17 + pgvector, a CPU `BAAI/bge-m3` embedder and sfoltire; the first boot downloads ~2.3 GB of `bge-m3` weights, cached in a Docker volume so later starts are instant).
+4. Open `http://localhost:8083` (Web UI) and point your coding agent (`pi`, `opencode`, ...) to `http://localhost:8083/v1`.
+
+Note: upstream TEI CPU images are `amd64` (Windows/Linux x86_64); on Apple Silicon they run under Rosetta emulation, or point `SFOLTIRE_EMBED_URL` at an external embedder.
+
+**Native binary:** download `sfoltire.exe` (Windows) or the Linux/macOS archive from GitHub Releases, run Postgres + embedder with `docker compose up -d postgres embedder`, then `sfoltire migrate && sfoltire serve` with `DATABASE_URL` (port 5433) and `SFOLTIRE_EMBED_URL=http://127.0.0.1:8082`. `ffmpeg` is optional (video only).
+
+## How `sfoltire` Compares to the Ecosystem
+
+| Layer | Examples | How it works | Relationship |
+| --- | --- | --- | --- |
+| CLI shell filters | `RTK` | Filters command stdout before it reaches the agent | Complementary |
+| MCP tool / sandbox plugins | `Context Mode`, `LeanCTX` | Agent-side MCP tools/hooks the agent must opt into | Different layer |
+| Transparent HTTP context gateways | `Headroom` | Zero-plugin OpenAI-compatible proxy | Same layer |
+| Transparent HTTP context gateway | `sfoltire` | Same proxy model, focused on single 24 GB local GPUs, KV-cache prefix preservation below the watermark, local multimedia rescue and a transactional PostgreSQL 17 epistemic blackboard | n/a |
+
+---
+
 ## 4-Layer Architecture (No Proxy Duplication with Pydantic / Zod)
 
 | Layer | Responsibility | Where it lives |
@@ -25,20 +47,22 @@ Verified on real hardware across **Qwen4-35B-A3B** (TabbyAPI EXL3, `131,072` ctx
 
 ### Context Overflow & Long-Horizon Code Compression
 
-| Suite | Direct Proxy | Headroom `0.46.0` | **sfoltire** |
+| Suite | Direct Proxy | Headroom `0.46.0` (`--mode cache`) | **sfoltire** |
 | --- | --- | --- | --- |
 | **B5 True Overflow (`185K+ > 131K`)** | `0/8` (`HTTP 400` at Turn 3, `185K`) | `0/8` (`HTTP 400` at Turn 3, `177K`) | **`8/8 PASS`** (`41.4K–42.5K` peak across 4 turns) |
-| **B2 Multi-Module Code (`~65K` + WAL + JSON)** | `96.4K–98.9K` peak (`31s–111s`) | `0/8` on Qwen3.8 `off` | **`29.8K–32.4K` peak** (`-66.8%` to `-69.8%`, `8/8` on `low`/`xhigh`, up to `3.9x` faster) |
-| **B4 Real Autonomous Agent (`Pi 1.10.0`)** | `9/9` (`81.8%–87.2%` KV cache) | — | **`9/9`** (`8/8 unittest` + `EP-8841`; **`83.7%` KV cache hit** on Qwen4 `xhigh` with `preserve_prefix_below_watermark=true`, peak `-20.1%` on Qwen4 `low`) |
-| **B3 Media (4K PNG + 3s MP4) & Grammar** | MP4 `HTTP 422` on TabbyAPI | MP4 `HTTP 422` | **MP4 rescued `HTTP 200` (`1,131` tok, `<=3` frames `<=4s`)**; 4K PNG `-83.6%` prompt tok; Pydantic strict `PASS` |
+| **B2 Multi-Module Code (`~65K` + WAL + JSON)** | `96.4K–98.9K` peak (`31s–111s`) | `0.0%` tok reduction on Qwen3.8 (`--mode cache` passthrough); `0/8` on Qwen4 B1 `xhigh` (`0/8` across all 3 arms on Qwen3.8 `off`) | **`29.8K–32.4K` peak** (`-66.8%` to `-69.8%`, `8 ReFolds / 0 LLM compactions` audited on Qwen4 `off`, `8/8` on `low`/`xhigh`, up to `3.9x` faster) |
+| **B4 Real Autonomous Agent (`Pi 1.10.0`, `n=1`)** | `9/9` (`81.8%` KV Qwen4 `low`, `83.6%` `xhigh`) | — | **`9/9`** (`8/8 unittest` + `EP-8841`; Qwen4 `xhigh`: **`83.7%` KV cache**, `+4.5%` sum, `+22.9%` peak, `23.99s`; Qwen4 `low`: `55.2%` KV, `+5.1%` sum, **`-20.1%` peak**, `16.29s`; pre-flag Qwen3.8: `12.0%`–`60.9%` KV, `-0.2%` to `-15.3%` sum) |
+| **B3 Media (4K PNG + 3s MP4) & Grammar** | MP4 `HTTP 422` on TabbyAPI; `2,692` tok Qwen3.8 | MP4 `HTTP 422` on TabbyAPI (`--no-cache` Qwen4 re-run: `1.473s` grammar, `6.058s` 4K PNG) | **MP4 rescued `HTTP 200` (`1,131` tok, `<=3` frames `<=4s`)**; Qwen3.8 MP4 `3,211` tok (`+19.3%` frame-normalization trade-off); 4K PNG `-83.6%` Qwen4; Pydantic strict `PASS` |
 
 ### 4-Leg Hybrid Search Ablation (B6) & Epistemic Truth Verifier (B7)
 
-| Benchmark | Isolated Baselines | **sfoltire Full Stack** |
+| Benchmark | Isolated / Baseline Arms | **sfoltire Full Stack** |
 | --- | --- | --- |
-| **B6 Ablation (`290` blocks, `25` hard queries)** | `fts_only` `R@1 0.200` · `trgm_only` `0.440` · `vector_only` `0.320` | **`hybrid_4leg_ppr`: `R@1 0.760`, `R@5 0.880`, `MRR 0.813`** (`7.68 ms` P50, `5/5` truth demotion) |
+| **B6 Ablation (`290` blocks, `25` hard queries, warm-cache parity)** | SQL `EXPLAIN ANALYZE`: `fts_only` `R@1 0.200` (`0.18 ms`) · `trgm_only` `0.440` (`1.33 ms`) · `vector_only` `0.320` (`0.63 ms` SQL; `1.59 ms` warm / `189.11 ms` cold +embed); `hybrid_3leg_noppr` `R@1 0.760`, `R@5 0.880`, `MRR 0.807` (`6.18 ms` warm E2E) | **`hybrid_4leg_ppr`: `R@1 0.760`, `R@5 0.880`, `MRR 0.813`** (`6.14 ms` warm E2E P50 / `~5.18 ms` est. SQL+GW; `5/5` truth demotion; PPR marginal gain `+0.006` MRR, `0.000` Δ R@1/R@5, `Graph 2-Hop 0.40@5` / `MRR 0.167`; standalone embed `188.48 ms` cold / `0.96 ms` warm P50) |
 | **B6 5,000-Row Synthetic Scale (`2,500` edges)** | `fts` `54.857 ms` · `trgm` `13.090 ms` · `hnsw` `11.961 ms` | **`hybrid_4way`: `78.396 ms` P50 / `80.263 ms` P95** (`3.016 ms` filtered HNSW) |
-| **B7 Stale-Context Contradiction (LLM JSON)** | Direct `0/4` · Headroom `0/4` (obeys stale read) | **`sfoltire 4/4`** (ledger overrides stale read); `24` concurrent writers `146 ms`, `4`-hop recursive `STALE`, `CLAIMED` isolation & live-pin retention `515+` rows `PASS` |
+| **B7 Stale-Context Contradiction & Probes (`T1–T6b`)** | Direct `0/4` · Headroom `0/4` (obeys stale read) | **`sfoltire 4/4` LLM contradiction**; `T1–T5 PASS` (`24` concurrent writers, `CLAIMED` isolation, `FALSIFIED` tombstone, `4`-hop recursive `STALE`, English UTF-8 `tail_truth` overlap); **`T6a PASS`** (live-first `LIMIT 1000` + `+30` pin tokens alongside client `system` prompt after `515+` superseded rows); **`T6b PARTIAL (low PASS / off FAIL)`** (Qwen4 `low` outputs `"Ed25519"`, `off` refuses `"Ed25519"` as encryption and answers `"UNKNOWN"`, identical on direct `:8080`) |
+
+> **Baseline Disclosure & Research Grounding:** `Headroom 0.46.0` ran on `:8084` with default proxy flags (`--mode cache`, `Optimization: ENABLED`, `Caching: ENABLED`, `Code-Aware: ENABLED`, `Memory: DISABLED`), explaining `0.0%` token reduction on B2 Qwen3.8 (`--mode cache` freezes prior plain-text turns) and was re-run with `--no-cache` for B3 Qwen4 (`Qwen3.8` B3 kept default caching). Design grounded in *LocAgent* (ACL 2025), *RepoGraph* (ICLR 2025, `+32.8% average relative improvement`), *CodexGraph* (NAACL 2025), and *The Complexity Trap* (DL4C Workshop @ NeurIPS 2025, JetBrains Research).
 
 ---
 
@@ -88,7 +112,7 @@ docs/index.html                  Single-file trilingual RTX 3090 benchmark dossi
 
 ```bash
 cp .env.example .env
-docker compose up --build      # PostgreSQL 17 (pgvector) on :5434 + sfoltire on :8083
+docker compose up --build      # PostgreSQL (:5433) + embedder (:8082) + sfoltire (:8083)
 ```
 
 ### Option B — Native Host Build
@@ -189,15 +213,17 @@ cargo test --workspace -- --test-threads=8
 ```text
 106 passed  sfoltire-core (unit, no DB)
  58 passed  sfoltire-gateway lib (unit)
- 52 passed  sfoltire-gateway tests/gateway.rs (#[sqlx::test] against PostgreSQL 17)
+ 54 passed  sfoltire-gateway tests/gateway.rs (#[sqlx::test] against PostgreSQL 17)
   2 passed  sfoltire-gateway tests/hygiene.rs (zero secrets/home paths/LAN IPs/innerHTML)
   5 passed  sfoltire-gateway tests/rescue.rs
 ```
 
 ---
 
-## Known Limitations
+## Known Limitations & Roadmap (`v0.1 → v0.2`)
 
+- **No exhaustive global counting / aggregation (`v0.1 → v0.2`):** Top-K hybrid search retrieves the most relevant chunks (`k`) rather than scanning/counting every row across an entire workspace or dataset; dedicated SQL aggregation / map-reduce tools are planned for `v0.2`.
+- **PostgreSQL 17 + `pgvector` + embedding endpoint required (`v0.1`):** episodic memory, bi-temporal truth tracking, and 4-leg hybrid search require PostgreSQL 17 (`vector`, `pg_trgm`) and an OpenAI-compatible embedding server.
 - **Single-process embedding queue:** background embedding jobs stay in-memory inside the `serve` process; multi-replica deployments require an external queue.
 - **1024d PostgreSQL ceiling:** `halfvec(1024)` transparently pads smaller vectors (`384/512/768d`) and truncates >1024d models; models wider than `1024d` without truncation require updating the column type.
 - **Standalone `watch` CLI takes one root:** `sfoltire serve --watch` supports multiple `DIR:PROJECT` specs, whereas `sfoltire watch <root>` tracks one root.

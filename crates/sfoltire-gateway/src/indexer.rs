@@ -1458,7 +1458,7 @@ mod tests {
             source.push_str(&format!("    let x_{i} = {i};\n"));
         }
         source.push_str("}\n");
-        let req = IndexRequest::new("/tmp", "proj");
+        let req = IndexRequest::new(std::env::temp_dir(), "proj");
         let unit = parse_unit(
             "src/big.rs",
             &source,
