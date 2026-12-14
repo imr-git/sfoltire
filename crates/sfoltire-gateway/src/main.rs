@@ -149,7 +149,21 @@ enum Command {
 #[tokio::main]
 async fn main() {
     load_dotenv_if_present();
-    let cli = Cli::parse();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let launched_without_args = args.len() <= 1;
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            // Double-clicking sfoltire.exe opens a console that closes instantly.
+            // Pause with instructions instead of flashing the usage text.
+            if cfg!(windows) && launched_without_args {
+                print_windows_no_args_help();
+                pause_if_terminal();
+            }
+            std::process::exit(err.exit_code());
+        }
+    };
     let is_mcp = matches!(cli.command, Command::Mcp);
     init_tracing(&cli.log, is_mcp);
 
@@ -157,6 +171,36 @@ async fn main() {
         tracing::error!(error = %e, "sfoltire failed");
         eprintln!("sfoltire: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Explain what to do when the `.exe` was started by double-clicking it.
+fn print_windows_no_args_help() {
+    eprintln!();
+    eprintln!("sfoltire.exe was started without arguments (for example by double-clicking it).");
+    eprintln!("It is a command-line daemon, so there is nothing to see in a bare window.");
+    eprintln!();
+    eprintln!("Open PowerShell in this folder and run one of:");
+    eprintln!("  .\\sfoltire.exe migrate   # create the database schema");
+    eprintln!(
+        "  .\\sfoltire.exe serve     # Web UI + OpenAI-compatible proxy on http://127.0.0.1:8083"
+    );
+    eprintln!();
+    eprintln!("Before the first run, copy .env.example to .env next to sfoltire.exe and set");
+    eprintln!("DATABASE_URL (PostgreSQL 17 + pgvector), SFOLTIRE_UPSTREAM and SFOLTIRE_EMBED_URL.");
+    eprintln!("See README.md, section \"Windows without Docker (Windows 10 LTSC / native .exe)\".");
+}
+
+/// Keep the console window open only when there is an interactive terminal,
+/// so scripted/CI invocations never block.
+fn pause_if_terminal() {
+    use std::io::IsTerminal;
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!();
+        eprint!("Press Enter to close...");
+        let mut line = String::new();
+        let _ = stdin.read_line(&mut line);
     }
 }
 

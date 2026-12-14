@@ -76,6 +76,30 @@ Luego abrí `http://localhost:8083` (interfaz web) y apuntá tu agente de códig
 
 **Binarios nativos:** `.exe` (Windows) y paquetes Linux y macOS en [GitHub Releases](https://github.com/jonidimo/sfoltire/releases). Levantá Postgres + embedder con `docker compose up -d postgres embedder` y luego `sfoltire migrate && sfoltire serve`.
 
+## Windows sin Docker (Windows 10 LTSC / `.exe` nativo)
+
+Docker Desktop ahora exige Windows 10 22H2 (build 19045) o Windows 11 23H2+, así que en **Windows 10 LTSC 2021** (`21H2`, build `19044`) el instalador muestra *"We've detected that you have an incompatible version of Windows"*, y LTSC no tiene actualización a 22H2. Alternativa nativa:
+
+1. Descargá `sfoltire-windows-x86_64.zip` de [Releases](https://github.com/jonidimo/sfoltire/releases) y descomprimilo, por ejemplo en `C:\sfoltire`.
+2. Copiá `.env.example` a `.env` junto a `sfoltire.exe` (se carga solo al arrancar; las variables de entorno reales tienen prioridad).
+3. Apuntá `DATABASE_URL` a PostgreSQL 17 con `pgvector` + `pg_trgm`:
+   - **Servidor en la LAN (sin instalar nada):** `DATABASE_URL=postgres://<usuario>:<clave>@<IP-LAN>:5433/sfoltire`
+   - **PostgreSQL 17 nativo:** instalador de EDB + compilar `pgvector` con Visual Studio C++ y `nmake` (ver el README de pgvector); las migraciones crean las extensiones (el usuario necesita permiso, o corré `CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;` como superusuario en la base y en `template1`).
+4. Configurá los endpoints compatibles con OpenAI:
+   - `SFOLTIRE_UPSTREAM=http://127.0.0.1:8080/v1` (llama.cpp, LM Studio, Ollama, TabbyAPI, ...)
+   - `SFOLTIRE_EMBED_URL=http://127.0.0.1:8082` (por ejemplo `llama-server --embedding`) o `SFOLTIRE_EMBED_DISABLED=true` para arrancar sin la pata vectorial.
+   - Sin Docker no existe `host.docker.internal`: usá `127.0.0.1` o la IP de LAN de la máquina.
+5. Desde PowerShell (no hagas doble clic en el `.exe`: ahora imprime los comandos y espera Enter):
+
+   ```powershell
+   .\sfoltire.exe migrate
+   .\sfoltire.exe serve
+   ```
+
+6. Abrí `http://127.0.0.1:8083`.
+
+`ffmpeg` en el `PATH` solo hace falta para entradas de video. Si PostgreSQL, el LLM o el embedder están en otra máquina, apuntá las tres URLs a ese host y abrí los puertos `5433`, `8080` y `8082` en su firewall.
+
 ## Comparación con el ecosistema
 
 | Capa | Ejemplos | Cómo funciona | Relación |

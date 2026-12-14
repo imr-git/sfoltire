@@ -197,6 +197,30 @@ cargo build --release --workspace
 ./target/release/sfoltire serve --watch . --project myproject
 ```
 
+### Option C — Windows without Docker (Windows 10 LTSC / native `.exe`)
+
+Docker Desktop now requires Windows 10 22H2 (build 19045) or Windows 11 23H2+, so on **Windows 10 LTSC 2021** (`21H2`, build `19044`) the installer stops with *"We've detected that you have an incompatible version of Windows"*. LTSC 2021 has no 22H2 feature update. You can still run everything natively:
+
+1. Download `sfoltire-windows-x86_64.zip` from [Releases](https://github.com/jonidimo/sfoltire/releases) and unzip it, e.g. to `C:\sfoltire`.
+2. Copy `.env.example` to `.env` next to `sfoltire.exe`. It is loaded automatically at startup (real environment variables always win); `DATABASE_URL` is the only value that must point somewhere real.
+3. Provide PostgreSQL 17 with `pgvector` + `pg_trgm` (pick one):
+   - **Server on your LAN (no local install):** `DATABASE_URL=postgres://<user>:<password>@<LAN-IP>:5433/sfoltire`
+   - **Native PostgreSQL 17 on Windows:** run the EDB installer, then build `pgvector` with the Visual Studio C++ tools and `nmake` (`set PGROOT=C:\Program Files\PostgreSQL\17`, `nmake /F Makefile.win`, `nmake /F Makefile.win install`). The migrations create the extensions, so the database user needs permission to `CREATE EXTENSION`, or run `CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;` once as the `postgres` superuser in the target database **and** in `template1`.
+4. Point the two OpenAI-compatible endpoints at your servers (local or LAN):
+   - `SFOLTIRE_UPSTREAM=http://127.0.0.1:8080/v1` (llama.cpp, LM Studio, Ollama, TabbyAPI, ...)
+   - `SFOLTIRE_EMBED_URL=http://127.0.0.1:8082` (for example `llama-server --embedding`) or `SFOLTIRE_EMBED_DISABLED=true` to start without the vector leg.
+   - `host.docker.internal` does not exist without Docker: use `127.0.0.1` or the machine's LAN IP.
+5. Run it from PowerShell (double-clicking the `.exe` now prints the commands and waits for Enter instead of closing instantly):
+
+   ```powershell
+   .\sfoltire.exe migrate
+   .\sfoltire.exe serve
+   ```
+
+6. Open `http://127.0.0.1:8083`.
+
+`ffmpeg` on `PATH` is only needed for video inputs. If PostgreSQL, the LLM or the embedder live on another machine, point all three URLs at that host and open ports `5433`, `8080` and `8082` in its firewall.
+
 ---
 
 ## HTTP API & CLI
@@ -279,7 +303,7 @@ cargo test --workspace -- --test-threads=8
 
 ```text
 106 passed  sfoltire-core (unit, no DB)
- 58 passed  sfoltire-gateway lib (unit)
+ 63 passed  sfoltire-gateway lib (unit)
  54 passed  sfoltire-gateway tests/gateway.rs (#[sqlx::test] against PostgreSQL 17)
   2 passed  sfoltire-gateway tests/hygiene.rs (zero secrets/home paths/LAN IPs/innerHTML)
   5 passed  sfoltire-gateway tests/rescue.rs

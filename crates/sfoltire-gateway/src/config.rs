@@ -139,7 +139,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             bind: "127.0.0.1:8083".parse().expect("valid default bind addr"),
-            database_url: "postgres://sfoltire:CHANGE_ME@127.0.0.1:5434/sfoltire".to_string(),
+            database_url: "postgres://sfoltire:CHANGE_ME@127.0.0.1:5433/sfoltire".to_string(),
             api_token: None,
             index_allowlist: Vec::new(),
             thinking_toggle_mode: ThinkingToggleMode::Auto,

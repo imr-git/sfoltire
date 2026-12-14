@@ -7,12 +7,120 @@ use crate::db::models::*;
 use crate::error::GatewayError;
 
 pub async fn connect(url: &str, max_conns: u32) -> Result<PgPool, GatewayError> {
+    // Cheap TCP pre-check: a wrong host/port must fail in ~3 s with an
+    // actionable message instead of a raw `pool timed out` after 10 s.
+    probe_database_host(url)
+        .await
+        .map_err(|reason| database_connect_help(url, &reason))?;
     let pool = PgPoolOptions::new()
         .max_connections(max_conns)
         .acquire_timeout(std::time::Duration::from_secs(10))
         .connect(url)
-        .await?;
+        .await
+        .map_err(|e| database_connect_help(url, &e.to_string()))?;
     Ok(pool)
+}
+
+/// Host and port to probe, or `None` when the URL has no host (e.g. a Unix
+/// socket path). `Url::host_str` keeps the brackets around IPv6 literals
+/// (`[::1]`), which `TcpStream::connect` cannot resolve, so they are stripped.
+fn probe_target(url: &str) -> Result<Option<(String, u16)>, String> {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return Err(
+            "DATABASE_URL is not a valid URL (expected postgres://user:password@host:port/database)"
+                .to_string(),
+        );
+    };
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Ok(None);
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    Ok(Some((host.to_string(), parsed.port().unwrap_or(5432))))
+}
+
+/// Best-effort TCP reachability check for the host:port in `DATABASE_URL`.
+/// Skipped when the URL has no host (e.g. a Unix socket path), so socket-only
+/// setups on Linux/macOS keep working untouched.
+async fn probe_database_host(url: &str) -> Result<(), String> {
+    let Some((host, port)) = probe_target(url)? else {
+        return Ok(());
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(format!("cannot reach {host}:{port}: {e}")),
+        Err(_) => Err(format!("timed out after 3 s connecting to {host}:{port}")),
+    }
+}
+
+/// Turn a raw connection failure into a guided, copy-pasteable message.
+fn database_connect_help(url: &str, cause: &str) -> GatewayError {
+    let masked = crate::settings::mask_database_url(url);
+    let source = if std::env::var_os("DATABASE_URL").is_some() {
+        format!("DATABASE_URL={masked}")
+    } else {
+        format!("DATABASE_URL is not set, so the built-in default is used: {masked}")
+    };
+    let msg = format!(
+        "cannot reach PostgreSQL ({cause}).\n  {source}\n\n\
+         Pick one option and set DATABASE_URL accordingly:\n\
+         \x20 1. Local PostgreSQL 17 + pgvector:\n\
+         \x20      DATABASE_URL=postgres://sfoltire:CHANGE_ME@127.0.0.1:5433/sfoltire\n\
+         \x20 2. PostgreSQL 17 + pgvector on your LAN:\n\
+         \x20      DATABASE_URL=postgres://<user>:<password>@<LAN-IP>:5433/sfoltire\n\
+         \x20 3. Docker Compose (Docker Desktop does not install on Windows 10 LTSC):\n\
+         \x20      docker compose up -d postgres embedder\n\
+         \x20      DATABASE_URL=postgres://sfoltire:CHANGE_ME@127.0.0.1:5433/sfoltire\n\n\
+         Put DATABASE_URL in `.env` next to sfoltire.exe (or in the current folder); it is loaded automatically."
+    );
+    GatewayError::Config(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_help_mentions_options_and_masks_password() {
+        let err = database_connect_help(
+            "postgres://sfoltire:hunter2@127.0.0.1:59999/sfoltire",
+            "connection refused",
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("cannot reach PostgreSQL"));
+        assert!(msg.contains("127.0.0.1:59999"));
+        assert!(!msg.contains("hunter2"), "password must be masked: {msg}");
+        assert!(msg.contains("LAN-IP"));
+        assert!(msg.contains("docker compose"));
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_invalid_url() {
+        let err = probe_database_host("this-is-not-a-url").await.unwrap_err();
+        assert!(err.contains("not a valid URL"), "{err}");
+    }
+
+    #[test]
+    fn probe_target_strips_ipv6_brackets() {
+        let (host, port) = probe_target("postgres://u:p@[::1]:59999/sfoltire")
+            .unwrap()
+            .unwrap();
+        assert_eq!(host, "::1", "IPv6 host must be bracket-free for TcpStream");
+        assert_eq!(port, 59999);
+    }
+
+    #[tokio::test]
+    async fn probe_skips_socket_only_urls() {
+        assert!(
+            probe_database_host("postgres:///sfoltire?host=/var/run/postgresql")
+                .await
+                .is_ok()
+        );
+    }
 }
 
 pub async fn migrate(pool: &PgPool) -> Result<(), GatewayError> {

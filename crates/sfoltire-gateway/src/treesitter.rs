@@ -563,6 +563,17 @@ fn clean_rust_use(raw: &str) -> Option<String> {
 
 // ── module resolution (imports → file paths) ────────────────────────────────
 
+/// Convert native Windows separators to `/` so path matching behaves the same
+/// on every platform. No-op elsewhere: a literal `\` is a valid file-name
+/// character on Linux/macOS and must be preserved.
+fn to_slash(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
+}
+
 /// Resolve an import module string to a project-relative file path.
 ///
 /// Only matches paths that already exist in `all_paths`, so the result is
@@ -589,6 +600,8 @@ pub fn resolve_module(
 }
 
 fn resolve_rust(from_path: &str, module: &str, all_paths: &[String]) -> Option<String> {
+    let from_path = to_slash(from_path);
+    let from_path = from_path.as_str();
     let mut parts: Vec<&str> = module.split("::").collect();
     // Drop leading crate::/self::
     while matches!(parts.first(), Some(&"crate") | Some(&"self")) {
@@ -628,8 +641,9 @@ fn resolve_rust(from_path: &str, module: &str, all_paths: &[String]) -> Option<S
         let base = slice.join("/");
         let mut candidates = Vec::new();
         let relative = dir.join(&base);
-        candidates.push(format!("{}.rs", relative.to_string_lossy()));
-        candidates.push(format!("{}/mod.rs", relative.to_string_lossy()));
+        let relative = to_slash(&relative.to_string_lossy());
+        candidates.push(format!("{relative}.rs"));
+        candidates.push(format!("{relative}/mod.rs"));
         candidates.push(format!("{crate_src_prefix}/{base}.rs"));
         candidates.push(format!("{crate_src_prefix}/{base}/mod.rs"));
         candidates.push(format!("src/{base}.rs"));
@@ -660,7 +674,7 @@ fn resolve_python(from_path: &str, module: &str, all_paths: &[String]) -> Option
     } else {
         dir = PathBuf::from(module.replace('.', "/"));
     }
-    let base = normalize_rel(&dir.to_string_lossy());
+    let base = normalize_rel(&to_slash(&dir.to_string_lossy()));
     let candidates = [
         format!("{base}.py"),
         format!("{base}/__init__.py"),
@@ -677,7 +691,7 @@ fn resolve_web(from_path: &str, module: &str, all_paths: &[String]) -> Option<St
     }
     let mut dir = PathBuf::from(from_path);
     dir.pop();
-    let joined = normalize_rel(&format!("{}/{}", dir.to_string_lossy(), module));
+    let joined = normalize_rel(&to_slash(&format!("{}/{}", dir.to_string_lossy(), module)));
 
     let mut candidates = vec![joined.clone()];
     for ext in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
@@ -894,6 +908,12 @@ export interface Hit { id: string }
         assert_eq!(normalize_rel("a/b/../c/./d"), "a/c/d");
         assert_eq!(normalize_rel("./a//b"), "a/b");
         assert_eq!(normalize_rel("../../x"), "x");
+    }
+
+    #[test]
+    fn native_separators_are_normalized_for_matching() {
+        let native = ["pkg", "context", "embed_backend.py"].join(std::path::MAIN_SEPARATOR_STR);
+        assert_eq!(to_slash(&native), "pkg/context/embed_backend.py");
     }
 
     #[test]
