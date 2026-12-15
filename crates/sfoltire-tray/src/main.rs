@@ -11,6 +11,7 @@ mod config;
 mod health;
 mod icons;
 mod logging;
+mod managed;
 mod shortcuts;
 
 #[cfg(windows)]

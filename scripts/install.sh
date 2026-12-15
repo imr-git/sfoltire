@@ -302,7 +302,7 @@ postgres_hints() {
 
   case "$OS" in
     macos)
-      info "native path: brew install postgresql@17 pgvector (or menu option [5])"
+      info "native path: brew install postgresql@17 + pgvector v0.8.7 built from source (or menu option [5])"
       ;;
     linux)
       case "$DISTRO" in
@@ -605,11 +605,43 @@ install_embedder() {
 }
 
 # -- PostgreSQL install ---------------------------------------------------
+install_macos_pgvector() { # build pgvector v0.8.7 against Homebrew postgresql@17
+  # The Homebrew pgvector formula only builds for the newest PostgreSQL
+  # majors (currently @18/@19), so `brew install pgvector` never lands a
+  # vector extension a PG17 server can load. Build the same v0.8.7 pin the
+  # Windows release uses, against the PG17 pg_config instead.
+  local pg_prefix pg_config share_dir lib_dir src rc=0
+  pg_prefix="$(brew --prefix postgresql@17 2>/dev/null || true)"
+  pg_config="$pg_prefix/bin/pg_config"
+  if [ -z "$pg_prefix" ] || [ ! -x "$pg_config" ]; then
+    warn "pg_config not found under ${pg_prefix:-<unknown>} (install postgresql@17 first)"
+    return 1
+  fi
+  share_dir="$("$pg_config" --sharedir 2>/dev/null || true)"
+  lib_dir="$("$pg_config" --pkglibdir 2>/dev/null || true)"
+  if [ -n "$share_dir" ] && [ -f "$share_dir/extension/vector.control" ] \
+    && [ -n "$lib_dir" ] && [ -f "$lib_dir/vector.so" ]; then
+    info "pgvector already installed for PostgreSQL 17 ($lib_dir/vector.so)"
+    return 0
+  fi
+  have git || { warn "git is required to build pgvector from source"; return 1; }
+  have make || { warn "make is required to build pgvector (xcode-select --install)"; return 1; }
+  src="$(mktemp -d "${TMPDIR:-/tmp}/sfoltire-pgvector.XXXXXX")" || return 1
+  info "building pgvector v0.8.7 against PostgreSQL 17 from source"
+  git clone --depth 1 --branch v0.8.7 https://github.com/pgvector/pgvector.git "$src/pgvector" || rc=$?
+  if [ "$rc" -eq 0 ]; then make -C "$src/pgvector" PG_CONFIG="$pg_config" || rc=$?; fi
+  if [ "$rc" -eq 0 ]; then make -C "$src/pgvector" install PG_CONFIG="$pg_config" || rc=$?; fi
+  rm -rf "$src"
+  if [ "$rc" -ne 0 ]; then warn "pgvector build failed (exit $rc)"; return 1; fi
+  ok "pgvector installed for PostgreSQL 17"
+}
+
 install_postgres() {
   case "$OS" in
     macos)
       confirm "install PostgreSQL 17 + pgvector with Homebrew now?" || return 1
-      brew_install postgresql@17 pgvector
+      brew_install postgresql@17 || return 1
+      install_macos_pgvector
       ;;
     linux)
       case "$DISTRO" in
@@ -629,7 +661,7 @@ install_postgres() {
 }
 
 install_postgres_apt() {
-  local codename rc=0
+  local codename rc=0 repo_line=""
   confirm "add the PGDG repository and install PostgreSQL 17 + pgvector now?" || rc=$?
   case "$rc" in
     0) ;;
@@ -641,10 +673,263 @@ install_postgres_apt() {
   [ -n "$codename" ] || { warn "could not read VERSION_CODENAME from /etc/os-release"; return 1; }
   sudo_run install -d /usr/share/postgresql-common/pgdg || return 1
   sudo_run curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc || return 1
-  printf 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' "$codename" |
+  repo_line="$(pgdg_repo_line "$codename")"
+  [ -n "$repo_line" ] || { warn "no PGDG repository mapping for codename $codename; add https://apt.postgresql.org/pub/repos/apt manually"; return 1; }
+  printf '%s\n' "$repo_line" |
     sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null || return 1
   sudo_run apt-get update || return 1
   sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql-17 postgresql-17-pgvector
+}
+
+# -- native PostgreSQL 17 setup (pure helpers first) ----------------------
+pg_major_of() { # pg_major_of VERSION_OUTPUT -> major version or empty
+  printf '%s' "$1" | sed -n 's/.*PostgreSQL) \([0-9][0-9]*\)\..*/\1/p' | head -1
+}
+
+pg_is_17() { # pg_is_17 VERSION_OUTPUT
+  [ "$(pg_major_of "$1")" = "17" ]
+}
+
+pgdg_repo_line() { # pgdg_repo_line CODENAME -> apt source line, empty if unknown
+  case "$1" in
+    noble|jammy|bookworm|trixie)
+      printf 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' "$1"
+      ;;
+  esac
+}
+
+generate_pg_password() { # crypto-random 24-char alphanumeric, or empty+rc1
+  local pw=""
+  if have openssl; then
+    pw="$(openssl rand -base64 24 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c 24)" || pw=""
+  fi
+  if [ "${#pw}" -ne 24 ]; then
+    pw="$(head -c 512 /dev/urandom 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c 24)" || pw=""
+  fi
+  [ "${#pw}" -eq 24 ] || return 1
+  printf '%s' "$pw"
+}
+
+env_value_of() { # env_value_of FILE KEY -> last value, quotes stripped
+  local file=$1 key=$2 line value
+  [ -f "$file" ] || return 0
+  line="$(grep "^${key}=" "$file" 2>/dev/null | tail -1 || true)"
+  [ -n "$line" ] || return 0
+  value="$(trim "${line#*=}")"
+  case "$value" in
+    \"*\") value="${value#\"}"; value="${value%\"}" ;;
+    \'*\') value="${value#\'}"; value="${value%\'}" ;;
+  esac
+  printf '%s' "$value"
+}
+
+pg_port_from_url() { # pg_port_from_url URL DEFAULT_PORT
+  local rest="${1#*://}" hostport p
+  case "$rest" in
+    *@*) hostport="${rest##*@}" ;;
+    *) hostport="$rest" ;;
+  esac
+  hostport="${hostport%%/*}"
+  p=""
+  case "$hostport" in
+    \[*\]:*) p="${hostport##*:}" ;;
+    *:*)
+      p="${hostport##*:}"
+      case "$p" in *[!0-9]*) p="" ;; esac
+      ;;
+  esac
+  case "$p" in
+    ""|*[!0-9]*) printf '%s' "$2" ;;
+    *) printf '%s' "$p" ;;
+  esac
+}
+
+pg_password_from_url() { # pg_password_from_url URL -> decoded password or empty
+  local rest="${1#*://}" userinfo pw decoded
+  case "$rest" in *@*) ;; *) return 0 ;; esac
+  userinfo="${rest%@*}"
+  case "$userinfo" in
+    *:*)
+      pw="${userinfo#*:}"
+      decoded="$(printf '%s' "$pw" | sed 's/%/\\x/g')"
+      printf '%b' "$decoded"
+      ;;
+  esac
+}
+
+urlencode_component() { # urlencode_component VALUE -> percent-encoded
+  printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/@/%40/g' -e 's/:/%3A/g' -e 's|/|%2F|g' \
+    -e 's/?/%3F/g' -e 's/#/%23/g' -e 's/ /%20/g'
+}
+
+sql_literal() { # sql_literal VALUE -> single-quoted SQL literal
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"
+}
+
+pg_admin_psql() { # pg_admin_psql PORT [psql args...] (local socket, admin auth)
+  local port=$1
+  shift
+  if [ "$OS" = "linux" ]; then
+    sudo_run -u postgres psql -p "$port" -v ON_ERROR_STOP=1 "$@"
+  else
+    psql -p "$port" -v ON_ERROR_STOP=1 "$@"
+  fi
+}
+
+pg_admin_createdb() { # pg_admin_createdb PORT DBNAME OWNER
+  local port=$1 db=$2 owner=$3
+  if [ "$OS" = "linux" ]; then
+    sudo_run -u postgres createdb -p "$port" -O "$owner" "$db"
+  else
+    createdb -p "$port" -O "$owner" "$db"
+  fi
+}
+
+setup_native_postgres() {
+  step "Native PostgreSQL 17 + pgvector"
+  local env_file url pw port rc=0
+  env_file="$(env_path)"
+  url="$(env_value_of "$env_file" DATABASE_URL)"
+  pw="$(pg_password_from_url "$url")"
+  port="$(pg_port_from_url "$url" 5433)"
+  case "$pw" in
+    ""|CHANGE_ME) pw=""; url="" ;;
+  esac
+
+  # postgresql@17 is keg-only in Homebrew: its bin/ is not on PATH, so
+  # psql/createdb stay invisible until the prefix is prepended explicitly.
+  if [ "$OS" = "macos" ] && have brew; then
+    local brew_prefix=""
+    brew_prefix="$(brew --prefix postgresql@17 2>/dev/null || true)"
+    if [ -n "$brew_prefix" ] && [ -d "$brew_prefix/bin" ]; then
+      PATH="$brew_prefix/bin:$PATH"
+      export PATH
+    fi
+  fi
+
+  if have psql && pg_is_17 "$(psql --version 2>/dev/null)"; then
+    ok "PostgreSQL 17 client found: $(psql --version 2>/dev/null | head -1)"
+  else
+    rc=0
+    confirm "install PostgreSQL 17 + pgvector locally now (no Docker)?" || rc=$?
+    case "$rc" in
+      2) return 1 ;;
+      0) install_postgres || { warn "PostgreSQL install did not finish"; return 1; } ;;
+      *) warn "skipping local PostgreSQL; the gateway stays red until a database is reachable"; return 1 ;;
+    esac
+  fi
+
+  if ! port_open 127.0.0.1 "$port"; then
+    info "starting the local PostgreSQL server..."
+    if [ "$OS" = "macos" ]; then
+      brew services start postgresql@17 >/dev/null 2>&1 || true
+    elif have pg_ctlcluster; then
+      sudo_run pg_ctlcluster 17 main start || true
+    else
+      sudo_run service postgresql start || true
+    fi
+    if ! wait_for_port 127.0.0.1 "$port" 30; then
+      if [ "$port" != "5432" ] && port_open 127.0.0.1 5432; then
+        port=5432
+        info "PostgreSQL is listening on :5432; using that port"
+      else
+        warn "PostgreSQL did not start listening on :$port"
+        info "manual commands: start your PostgreSQL 17 server, then re-run menu option [2]"
+        return 1
+      fi
+    fi
+  fi
+  ok "PostgreSQL server reachable on :$port"
+
+  if [ -z "$pw" ]; then
+    pw="$(generate_pg_password)" || { warn "could not generate a database password"; return 1; }
+  fi
+  local role_now db_now ext_now=""
+  role_now="$(pg_admin_psql "$port" -d postgres -Atqc "SELECT 1 FROM pg_roles WHERE rolname='sfoltire'" 2>/dev/null | trim || true)"
+  if [ "$role_now" != "1" ]; then
+    pg_admin_psql "$port" -d postgres -c "CREATE ROLE sfoltire LOGIN PASSWORD $(sql_literal "$pw")" \
+      || { warn "could not create the sfoltire role"; return 1; }
+    ok "created role sfoltire"
+  else
+    info "role sfoltire already exists; keeping its password"
+  fi
+  db_now="$(pg_admin_psql "$port" -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname='sfoltire'" 2>/dev/null | trim || true)"
+  if [ "$db_now" != "1" ]; then
+    pg_admin_createdb "$port" sfoltire sfoltire \
+      || { warn "could not create database sfoltire"; return 1; }
+    ok "created database sfoltire"
+  fi
+  local db=""
+  for db in sfoltire template1; do
+    PGPASSWORD="$pw" psql -h 127.0.0.1 -p "$port" -U sfoltire -d "$db" -v ON_ERROR_STOP=1 \
+      -c "CREATE EXTENSION IF NOT EXISTS vector;" \
+      -c "CREATE EXTENSION IF NOT EXISTS pg_trgm;" >/dev/null \
+      || { warn "could not create extensions in $db (pgvector package missing?)"; return 1; }
+  done
+  ext_now="$(PGPASSWORD="$pw" psql -h 127.0.0.1 -p "$port" -U sfoltire -d sfoltire -Atqc "SELECT 1 FROM pg_available_extensions WHERE name='vector'" 2>/dev/null | trim || true)"
+  if [ "$ext_now" != "1" ]; then
+    warn "pgvector extension is not available on this server (no pgvector package for PostgreSQL 17 installed)"
+    return 1
+  fi
+  ok "extensions vector + pg_trgm ready in sfoltire and template1"
+
+  if [ -z "$url" ]; then
+    url="postgres://sfoltire:$(urlencode_component "$pw")@127.0.0.1:${port}/sfoltire"
+    ensure_env_file "$env_file"
+    set_env_value "$env_file" DATABASE_URL "$url" || { warn "could not write DATABASE_URL to $env_file"; return 1; }
+    ok "DATABASE_URL written to $env_file"
+  else
+    info "keeping the existing DATABASE_URL in $env_file"
+  fi
+  if [ -x "$BIN_DIR/sfoltire" ]; then
+    ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" migrate <"$INPUT" ) \
+      || { warn "sfoltire migrate failed; check DATABASE_URL in $env_file"; return 1; }
+    ok "sfoltire migrate finished"
+  fi
+  return 0
+}
+
+inline_uninstall_fallback() {
+  warn "running the minimal inline cleanup instead of uninstall.sh"
+  local exe pid=""
+  for exe in sfoltire-tray sfoltire; do
+    for pid in $(pgrep -f "${BIN_DIR}/${exe}" 2>/dev/null || true); do
+      kill "$pid" 2>/dev/null || true
+    done
+  done
+  if [ -x "$BIN_DIR/sfoltire" ]; then
+    "$BIN_DIR/sfoltire" integrate --uninstall --all || warn "integrate --uninstall did not finish"
+  fi
+  rm -f "$BIN_DIR/sfoltire" "$BIN_DIR/sfoltire-tray" "$BIN_DIR/sfoltire-embedder"
+  rm -f "$HOME"/.local/share/applications/sfoltire*.desktop
+  ok "removed sfoltire binaries and desktop entries"
+  local rc=0
+  confirm "also delete user data in $DATA_DIR (pgdata, .env, models)?" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    rm -rf "$DATA_DIR"
+    ok "deleted $DATA_DIR"
+  else
+    info "kept user data: $DATA_DIR"
+  fi
+}
+
+uninstall_sfoltire() {
+  step "Uninstall sfoltire"
+  local script_dir="" local_uninstall="" tmp=""
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-install.sh}")" 2>/dev/null && pwd || true)"
+  if [ -n "$script_dir" ]; then local_uninstall="$script_dir/uninstall.sh"; fi
+  if [ -n "$local_uninstall" ] && [ -f "$local_uninstall" ]; then
+    bash "$local_uninstall" || warn "uninstall.sh exited non-zero"
+    return 0
+  fi
+  tmp="$(mktemp)" || { inline_uninstall_fallback; return 0; }
+  if fetch "$RAW/scripts/uninstall.sh" "$tmp" && head -1 "$tmp" | grep -q '^#!.*\(bash\|sh\)'; then
+    bash "$tmp" || warn "uninstall.sh exited non-zero"
+  else
+    warn "could not download a valid uninstall.sh from $RAW/scripts/uninstall.sh"
+    inline_uninstall_fallback
+  fi
+  rm -f "$tmp"
 }
 
 # -- Docker ---------------------------------------------------------------
@@ -813,6 +1098,11 @@ install_binary() {
     fi
   else
     info "no terminal available: run '$BIN_DIR/sfoltire init' when you have one"
+  fi
+
+  if ! db_ready "$BIN_DIR"; then
+    info "no reachable PostgreSQL yet: setting up a local PostgreSQL 17 + pgvector (native)"
+    setup_native_postgres || warn "local PostgreSQL setup did not finish; the Docker stack (menu [1]) or tools (menu [5]) can retry"
   fi
 
   local step_no=0 rc=0
@@ -1143,8 +1433,9 @@ main() {
     say "  3) Connect coding harnesses only (MCP + Agent Skill)"
     say "  4) Local embedder (llama.cpp + embedding model picker)"
     say "  5) Install missing tools (Docker, llama.cpp, FFmpeg, Ollama, LM Studio, PostgreSQL)"
+    say "  u) Uninstall sfoltire"
     say "  0) Exit"
-    ask "choose [0-5, b]: " "0"
+    ask "choose [0-5, u, b]: " "0"
     case "$NAV" in
       quit) return 0 ;;
       back) info "already at the main menu"; continue ;;
@@ -1155,11 +1446,14 @@ main() {
       3) integrate_only || warn "option 3 did not finish" ;;
       4) install_embedder || warn "option 4 did not finish" ;;
       5) install_missing_tools || warn "option 5 did not finish" ;;
+      u|U) uninstall_sfoltire || warn "uninstall did not finish" ;;
       0|q|Q) return 0 ;;
-      *) warn "choose 0-5" ;;
+      *) warn "choose 0-5 or u" ;;
     esac
     pause || return 0
   done
 }
 
-main "$@"
+if [ "${SFOLTIRE_NO_MAIN:-0}" != "1" ]; then
+  main "$@"
+fi

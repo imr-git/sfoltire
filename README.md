@@ -33,7 +33,7 @@ Measured on an RTX 3090 (24 GB) with Qwen4-35B-A3B (TabbyAPI EXL3, 131K ctx) and
 
 ## Quickstart (installer, Docker, or native binary)
 
-**Windows 10 / 11 / LTSC (PowerShell)** - the installer detects Docker/WSL, PostgreSQL, local LLM ports and coding harnesses, verifies the release SHA-256, and offers a numbered menu (Docker stack first on builds that can run Docker Desktop - it includes PostgreSQL 17 + pgvector; native binary + tray only where Docker is unavailable or a database already exists, harness integration, local embedder picker, install-missing-tools, and the WSL2 + Docker Engine helper on builds that cannot run Docker Desktop). Every menu and prompt accepts `b` to go back:
+**Windows 10 / 11 / LTSC (PowerShell)** - the installer detects Docker/WSL, PostgreSQL, local LLM ports and coding harnesses, verifies the release SHA-256, and offers a numbered menu (**[1] Full Native Install** — portable PostgreSQL 17 + pgvector under `%LOCALAPPDATA%\Programs\sfoltire`, no Docker and no Administrator rights; **[2] Full Docker Stack**; native binary + tray only, harness integration, local embedder picker, install-missing-tools, the WSL2 + Docker Engine helper on builds that cannot run Docker Desktop, and **[u] Uninstall**). Every menu and prompt accepts `b` to go back:
 
 ```powershell
 irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex
@@ -55,6 +55,10 @@ curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/inst
 curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh -o install.sh
 less install.sh && bash install.sh
 ```
+
+**Full Native mode (zero Docker, zero admin).** On Windows run the installer from a normal, non-elevated PowerShell (`initdb.exe` refuses Administrator tokens) and choose `[1]`: it downloads SHA-256-verified release binaries plus the pinned EDB PostgreSQL 17.12 portable zip, extracts pgvector built by our own release workflow (never a third-party `vector.dll`), initializes a cluster in `%LOCALAPPDATA%\sfoltire\pgdata` with `--encoding=UTF8 --locale=C` and a randomly generated password (re-running never wipes existing data or the `.env` password), optionally configures a local `llama-server` embedder, runs `sfoltire migrate`, installs Start Menu shortcuts and launches the tray — which then supervises the portable PostgreSQL and embedder and stops PostgreSQL only via `pg_ctl stop -m fast`. On Linux/macOS the native path installs PostgreSQL 17 + pgvector through the PGDG apt repository (Debian/Ubuntu) or Homebrew for PostgreSQL with pgvector v0.8.7 built from source against it (macOS; the Homebrew pgvector formula only targets newer PostgreSQL majors).
+
+**Uninstall (1 command).** Windows: menu `[u]` in `install.ps1`, the Start Menu **Uninstall sfoltire** shortcut, or `irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/uninstall.ps1 | iex` (`-Purge` also deletes user data). Linux/macOS: menu `[u]`, or `curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/uninstall.sh | bash` (`--purge` deletes `~/.sfoltire`). Both stop only the processes sfoltire itself started, run `sfoltire integrate --uninstall --all`, remove shortcuts and PATH entries, and keep user data unless you confirm `[y/N]` (default No) or pass `-Purge`/`--purge`.
 
 **Docker Compose (any OS)**
 
@@ -176,6 +180,8 @@ crates/sfoltire-gateway/         Pure-Rust TLS (rustls, zero OpenSSL) gateway + 
   integrate.rs                   Harness auto-detection + MCP/Agent Skill merge (JSON/JSONC)
 scripts/install.sh               Interactive Linux/macOS installer (binary, Docker, harnesses)
 scripts/install.ps1              Interactive Windows 10/11 LTSC installer (+ WSL2 helper)
+scripts/uninstall.sh             Linux/macOS uninstaller (--purge removes ~/.sfoltire data)
+scripts/uninstall.ps1            Windows uninstaller (-Purge removes LOCALAPPDATA data)
 docs/index.html                  Single-file trilingual RTX 3090 benchmark dossier
 ```
 

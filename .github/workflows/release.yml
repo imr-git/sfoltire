@@ -50,8 +50,51 @@ jobs:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
 
+  build-pgvector-win64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Fetch portable PostgreSQL 17 (pinned, SHA-256 verified)
+        shell: pwsh
+        run: ./scripts/ci-fetch-pg17.ps1 -Destination C:\pg17 -CacheFile "${{ runner.temp }}\postgresql-17.12-1-windows-x64-binaries.zip"
+      - name: Clone pgvector v0.8.7
+        shell: pwsh
+        run: git clone --depth 1 --branch v0.8.7 https://github.com/pgvector/pgvector.git pgvector-src
+      - name: Build and install pgvector
+        shell: pwsh
+        env:
+          PGROOT: C:\pg17\pgsql
+        run: |
+          Set-Location pgvector-src
+          nmake /F Makefile.win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          nmake /F Makefile.win install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package pgvector artifact
+        shell: pwsh
+        run: |
+          $stage = 'dist/stage-pgvector'
+          New-Item -ItemType Directory -Force "$stage/lib" | Out-Null
+          New-Item -ItemType Directory -Force "$stage/share/extension" | Out-Null
+          Copy-Item C:\pg17\pgsql\lib\vector.dll "$stage/lib/vector.dll"
+          Copy-Item C:\pg17\pgsql\share\extension\vector.control "$stage/share/extension/vector.control"
+          Copy-Item C:\pg17\pgsql\share\extension\vector--*.sql "$stage/share/extension/"
+          "pg_version=17.12`npgvector_tag=v0.8.7" | Set-Content -Encoding ascii "$stage/PGVECTOR_MANIFEST.txt"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path "$stage/*" -DestinationPath dist/sfoltire-pgvector-pg17-win64.zip
+      - name: Smoke-test pgvector (live cluster or static DLL validation)
+        shell: pwsh
+        run: ./scripts/ci-pgvector-smoke.ps1 -PgRoot C:\pg17\pgsql -AllowStaticFallback
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sfoltire-pgvector-pg17-win64.zip
+          path: dist/sfoltire-pgvector-pg17-win64.zip
+
   publish:
-    needs: build
+    needs: [build, build-pgvector-win64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

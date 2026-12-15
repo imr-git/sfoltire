@@ -51,7 +51,7 @@ flowchart LR
 
 ## Inicio rápido (instalador, Docker o binario nativo)
 
-**Windows 10 / 11 / LTSC (PowerShell)** - el instalador detecta Docker/WSL, PostgreSQL, puertos de LLM locales y harnesses de código, verifica el SHA-256 del release y ofrece un menú numerado (binario nativo + bandeja, stack Docker, integración de harnesses, helper WSL2 para LTSC):
+**Windows 10 / 11 / LTSC (PowerShell)** - el instalador detecta Docker/WSL, PostgreSQL, puertos de LLM locales y harnesses de código, verifica el SHA-256 del release y ofrece un menú numerado (**[1] Instalación Nativa Completa** — PostgreSQL 17 portable + pgvector en `%LOCALAPPDATA%\Programs\sfoltire`, sin Docker y sin privilegios de Administrador; **[2] Stack Docker completo**; binario nativo + bandeja, integración de harnesses, helper WSL2 para LTSC y **[u] Desinstalar**):
 
 ```powershell
 irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex
@@ -73,6 +73,10 @@ curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/inst
 curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh -o install.sh
 less install.sh && bash install.sh
 ```
+
+**Modo Nativo Completo (cero Docker, cero admin).** En Windows corré el instalador desde un PowerShell normal, sin elevar ( `initdb.exe` rechaza tokens de Administrador) y elegí `[1]`: descarga binarios del release verificados por SHA-256 más el zip portable oficial de PostgreSQL 17.12 de EDB, extrae el pgvector compilado por nuestro propio workflow de release (nunca un `vector.dll` de terceros), inicializa un cluster en `%LOCALAPPDATA%\sfoltire\pgdata` con `--encoding=UTF8 --locale=C` y contraseña generada al azar (re-ejecutar nunca borra datos existentes ni la contraseña del `.env`), configura opcionalmente un embedder local `llama-server`, corre `sfoltire migrate`, instala los accesos del Menú Inicio y lanza la bandeja — que después supervisa el PostgreSQL portable y el embedder y siempre apaga PostgreSQL con `pg_ctl stop -m fast`. En Linux/macOS la ruta nativa instala PostgreSQL 17 + pgvector vía el repositorio apt de PGDG (Debian/Ubuntu) o Homebrew para PostgreSQL con pgvector v0.8.7 compilado desde fuente contra él (macOS; el formula pgvector de Homebrew solo apunta a majors de PostgreSQL más nuevos).
+
+**Desinstalación (1 comando).** Windows: menú `[u]` en `install.ps1`, el acceso **Uninstall sfoltire** del Menú Inicio, o `irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/uninstall.ps1 | iex` (`-Purge` también borra los datos del usuario). Linux/macOS: menú `[u]`, o `curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/uninstall.sh | bash` (`--purge` borra `~/.sfoltire`). Ambos detienen solo los procesos que inició sfoltire, corren `sfoltire integrate --uninstall --all`, quitan accesos y entradas del PATH, y conservan los datos salvo que confirmes `[y/N]` (default No) o pases `-Purge`/`--purge`.
 
 **Docker Compose (cualquier OS)**
 

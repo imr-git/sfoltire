@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -33,7 +33,11 @@ use crate::config::{load_bind_from_file, BindAddr};
 use crate::health::{classify, Health, HealthReport};
 use crate::icons::{badge_rgba, ICON_SIZE};
 use crate::logging::{log_file, rotate_if_needed, MAX_LOG_BYTES};
-use crate::shortcuts::{shortcut_paths, url_file_contents};
+use crate::managed::{
+    data_dir, database_port, is_managed_pg, load_embedder_config, pg_runtime,
+    resolve_embedder_paths, status_line, PgRuntime,
+};
+use crate::shortcuts::{powershell_path, shortcut_paths, uninstall_arguments, url_file_contents};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -82,6 +86,7 @@ fn run_tray(exe_dir: &Path, appdata: &Path, bind: BindAddr) -> Result<(), String
     let stop_item = MenuItem::new("Stop Gateway", false, None);
     let doctor_item = MenuItem::new("Run Doctor", true, None);
     let logs_item = MenuItem::new("Open Logs Folder", true, None);
+    let pg_log_item = MenuItem::new("Open PostgreSQL Log", true, None);
     let env_item = MenuItem::new("Edit .env", true, None);
     let install_item = MenuItem::new("Install Start Menu Shortcuts", true, None);
     let uninstall_item = MenuItem::new("Remove Start Menu Shortcuts", true, None);
@@ -96,6 +101,7 @@ fn run_tray(exe_dir: &Path, appdata: &Path, bind: BindAddr) -> Result<(), String
         &stop_item,
         &doctor_item,
         &logs_item,
+        &pg_log_item,
         &env_item,
         &PredefinedMenuItem::separator(),
         &install_item,
@@ -134,6 +140,7 @@ fn run_tray(exe_dir: &Path, appdata: &Path, bind: BindAddr) -> Result<(), String
         stop: stop_item.id().clone(),
         doctor: doctor_item.id().clone(),
         logs: logs_item.id().clone(),
+        pg_log: pg_log_item.id().clone(),
         env: env_item.id().clone(),
         install: install_item.id().clone(),
         uninstall: uninstall_item.id().clone(),
@@ -142,6 +149,7 @@ fn run_tray(exe_dir: &Path, appdata: &Path, bind: BindAddr) -> Result<(), String
     };
     let receiver = MenuEvent::receiver();
     let mut last_health: Option<Health> = None;
+    let mut force_status = false;
     let mut msg: MSG = unsafe { std::mem::zeroed() };
 
     loop {
@@ -169,12 +177,24 @@ fn run_tray(exe_dir: &Path, appdata: &Path, bind: BindAddr) -> Result<(), String
                     append_tray_log(&e);
                     error_box(&e);
                 }
+                force_status = true;
             } else if id == &ids.stop {
                 supervisor.stop();
+                force_status = true;
             } else if id == &ids.doctor {
                 open_doctor_terminal(exe_dir);
             } else if id == &ids.logs {
                 open_path(&logs_dir());
+            } else if id == &ids.pg_log {
+                let log = pg_runtime(exe_dir, &data_dir(&local_appdata())).log;
+                if log.exists() {
+                    open_path(&log);
+                } else {
+                    error_box(&format!(
+                        "No PostgreSQL log yet (managed PostgreSQL not started by the tray): {}",
+                        log.display()
+                    ));
+                }
             } else if id == &ids.env {
                 open_path(&exe_dir.join(".env"));
             } else if id == &ids.install {
@@ -217,12 +237,23 @@ fn run_tray(exe_dir: &Path, appdata: &Path, bind: BindAddr) -> Result<(), String
             stop_item.set_enabled(want_stop);
         }
         let report = shared.lock().map(|guard| guard.clone()).unwrap_or_default();
-        if last_health != Some(report.health) {
+        if force_status || last_health != Some(report.health) {
+            force_status = false;
             let _ = tray.set_icon(Some(icon(report.health)));
-            let _ = tray.set_tooltip(Some(report.tooltip(external, bind.port)));
+            let (pg_local, embed_local) =
+                supervisor.managed_markers(exe_dir, &data_dir(&local_appdata()), external);
+            let base = report.status_label(external, bind.port);
+            let tooltip_full = report.tooltip(external, bind.port);
+            let tooltip_base = tooltip_full
+                .strip_prefix("sfoltire — ")
+                .unwrap_or(&tooltip_full);
+            let _ = tray.set_tooltip(Some(format!(
+                "sfoltire — {}",
+                status_line(tooltip_base, pg_local, embed_local)
+            )));
             status_item.set_text(format!(
                 "Status: {}",
-                report.status_label(external, bind.port)
+                status_line(&base, pg_local, embed_local)
             ));
             last_health = Some(report.health);
         }
@@ -237,6 +268,7 @@ struct Ids {
     stop: MenuId,
     doctor: MenuId,
     logs: MenuId,
+    pg_log: MenuId,
     env: MenuId,
     install: MenuId,
     uninstall: MenuId,
@@ -329,10 +361,136 @@ impl Drop for Job {
     }
 }
 
+fn port_listening(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
+
+fn database_port_from_env(exe_dir: &Path) -> u16 {
+    let text = fs::read_to_string(exe_dir.join(".env")).unwrap_or_default();
+    database_port(&text)
+}
+
+/// Start the installer-managed portable PostgreSQL when it is installed, the
+/// configured database port is free, and nothing else is already serving it.
+/// Returns Ok(true) only when this call started the server (so `stop` later
+/// knows it may — and must — shut exactly that server down). The server is
+/// NEVER attached to a job object: it always stops via `pg_ctl stop -m fast`.
+fn start_managed_pg(exe_dir: &Path, data_dir: &Path) -> Result<bool, String> {
+    if !is_managed_pg(exe_dir, data_dir) {
+        return Ok(false);
+    }
+    let port = database_port_from_env(exe_dir);
+    if port_listening(port) {
+        append_tray_log(&format!(
+            "managed PostgreSQL port {port} already listening; not starting another"
+        ));
+        return Ok(false);
+    }
+    let runtime = pg_runtime(exe_dir, data_dir);
+    if let Some(dir) = runtime.log.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    let output = Command::new(&runtime.pg_ctl)
+        .arg("start")
+        .arg("-D")
+        .arg(&runtime.pgdata)
+        .arg("-l")
+        .arg(&runtime.log)
+        .arg("-w")
+        .arg("-t")
+        .arg("20")
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("spawn {}: {e}", runtime.pg_ctl.display()))?;
+    if output.status.success() {
+        append_tray_log(&format!("managed PostgreSQL started on port {port}"));
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let last_line = stderr.lines().last().unwrap_or("").trim();
+    Err(format!(
+        "pg_ctl start failed (exit {}): {} — see {}",
+        output.status.code().unwrap_or(-1),
+        last_line,
+        runtime.log.display()
+    ))
+}
+
+/// Spawn the tray-managed embedder described by `<exe_dir>/embedder.json`
+/// when its port is free. Assigned to its own job so tray exit takes it down;
+/// failure is a warning (the gateway starts without the vector leg degraded,
+/// exactly as before), never fatal.
+fn start_managed_embedder(exe_dir: &Path, data_dir: &Path, job: &Job) -> Option<Child> {
+    let config = load_embedder_config(exe_dir)?;
+    if port_listening(config.port) {
+        append_tray_log(&format!(
+            "embedder port {} already listening; not starting llama-server",
+            config.port
+        ));
+        return None;
+    }
+    let argv = resolve_embedder_paths(&config, exe_dir);
+    let (command, args) = argv.split_first()?;
+    let logs = data_dir.join("logs");
+    if let Err(e) = fs::create_dir_all(&logs) {
+        append_tray_log(&format!("create {}: {e}", logs.display()));
+        return None;
+    }
+    let log_path = logs.join("embedder.log");
+    let stdout = match fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            append_tray_log(&format!("open {}: {e}", log_path.display()));
+            return None;
+        }
+    };
+    let stderr = match stdout.try_clone() {
+        Ok(file) => file,
+        Err(e) => {
+            append_tray_log(&format!("clone embedder log handle: {e}"));
+            return None;
+        }
+    };
+    match Command::new(command)
+        .args(args)
+        .current_dir(exe_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(child) => {
+            if !job.assign(&child) {
+                append_tray_log("warning: could not attach embedder to its job object");
+            }
+            append_tray_log(&format!("managed embedder started ({command})"));
+            Some(child)
+        }
+        Err(e) => {
+            append_tray_log(&format!(
+                "warning: could not start embedder {command}: {e} (see {})",
+                log_path.display()
+            ));
+            None
+        }
+    }
+}
+
 #[derive(Default)]
 struct Supervisor {
     job: Option<Job>,
     child: Option<Child>,
+    embed_job: Option<Job>,
+    embedder: Option<Child>,
+    pg_started: bool,
+    pg_runtime: Option<PgRuntime>,
 }
 
 impl Supervisor {
@@ -360,6 +518,18 @@ impl Supervisor {
         let stderr = stdout
             .try_clone()
             .map_err(|e| format!("clone log handle: {e}"))?;
+        // Managed portable PostgreSQL first: the gateway must never start
+        // against a database port whose server is not up yet. A start
+        // failure aborts the gateway start so the caller can show the error.
+        let data = data_dir(&local_appdata());
+        match start_managed_pg(exe_dir, &data) {
+            Ok(true) => {
+                self.pg_started = true;
+                self.pg_runtime = Some(pg_runtime(exe_dir, &data));
+            }
+            Ok(false) => {}
+            Err(e) => return Err(e),
+        }
         let job = Job::new();
         let child = Command::new(&gateway)
             .arg("serve")
@@ -377,6 +547,13 @@ impl Supervisor {
         }
         self.job = job;
         self.child = Some(child);
+        // Embedder last and best-effort: its absence only degrades search.
+        let embed_job = Job::new();
+        let embedder = embed_job
+            .as_ref()
+            .and_then(|job| start_managed_embedder(exe_dir, &data, job));
+        self.embed_job = embed_job;
+        self.embedder = embedder;
         Ok(())
     }
 
@@ -386,6 +563,41 @@ impl Supervisor {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        // The embedder lives in its own job; closing it ends that tree.
+        self.embed_job = None;
+        if let Some(mut child) = self.embedder.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // Only a PostgreSQL this tray session started is stopped, and only
+        // cleanly via pg_ctl (never by job close / hard kill) so WAL flushes.
+        if self.pg_started {
+            self.pg_started = false;
+            if let Some(runtime) = self.pg_runtime.take() {
+                let output = Command::new(&runtime.pg_ctl)
+                    .arg("stop")
+                    .arg("-D")
+                    .arg(&runtime.pgdata)
+                    .arg("-m")
+                    .arg("fast")
+                    .arg("-w")
+                    .arg("-t")
+                    .arg("15")
+                    .stdin(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                match output {
+                    Ok(out) if out.status.success() => {
+                        append_tray_log("managed PostgreSQL stopped cleanly (pg_ctl stop -m fast)")
+                    }
+                    Ok(out) => append_tray_log(&format!(
+                        "warning: pg_ctl stop exited {}",
+                        out.status.code().unwrap_or(-1)
+                    )),
+                    Err(e) => append_tray_log(&format!("warning: pg_ctl stop failed: {e}")),
+                }
+            }
         }
     }
 
@@ -398,6 +610,26 @@ impl Supervisor {
             self.child = None;
             self.job = None;
         }
+        let embedder_exited = self
+            .embedder
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+        if embedder_exited {
+            self.embedder = None;
+            self.embed_job = None;
+        }
+    }
+
+    /// (pg_local, embed_local) for the status line. In external-monitor mode
+    /// (Docker/WSL2 already serving :8083) neither marker is shown: the tray
+    /// did not start those services, so claiming them would be dishonest.
+    fn managed_markers(&self, exe_dir: &Path, data_dir: &Path, external: bool) -> (bool, bool) {
+        if external {
+            return (false, false);
+        }
+        let pg_local = self.pg_started || is_managed_pg(exe_dir, data_dir);
+        let embed_local = self.embedder.is_some() || load_embedder_config(exe_dir).is_some();
+        (pg_local, embed_local)
     }
 
     fn running(&self) -> bool {
@@ -455,6 +687,18 @@ fn install_shortcuts(exe_dir: &Path, appdata: &Path, port: u16) -> Result<(), St
     )?;
     fs::write(&paths.web_ui, url_file_contents(port))
         .map_err(|e| format!("write {}: {e}", paths.web_ui.display()))?;
+    // Uninstall shortcut: runs the published uninstaller in its own console
+    // so users never have to locate scripts/uninstall.ps1 themselves.
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+    let powershell = powershell_path(&system_root);
+    create_lnk(
+        &paths.uninstall,
+        &powershell,
+        Some(&uninstall_arguments()),
+        exe_dir,
+    )?;
     Ok(())
 }
 

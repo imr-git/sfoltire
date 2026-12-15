@@ -1,0 +1,66 @@
+#Requires -Version 5.1
+# Safety unit tests for scripts/uninstall.ps1 (no Pester dependency).
+# Dot-sources the uninstaller with SFOLTIRE_NO_MAIN=1 and exercises the pure
+# path helpers against a throw-away LOCALAPPDATA. Exit 1 on any failure.
+$ErrorActionPreference = 'Continue'
+$script:Failures = 0
+
+function Check {
+    param([string]$Name, [bool]$Condition)
+    if ($Condition) {
+        Write-Host "[ok] $Name"
+    } else {
+        Write-Host "[fail] $Name"
+        $script:Failures++
+    }
+}
+
+$tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("sfoltire-uninstall-tests-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+$env:LOCALAPPDATA = $tmpRoot
+$env:USERPROFILE = $tmpRoot
+$env:SystemRoot = Join-Path $tmpRoot 'Windows'
+$env:SFOLTIRE_NO_MAIN = '1'
+
+try {
+    $uninstallPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'uninstall.ps1'
+    . $uninstallPath
+    if (-not (Get-Command Resolve-UninstallPaths -ErrorAction SilentlyContinue)) {
+        Write-Host '[fail] dot-source defines Resolve-UninstallPaths'
+        exit 1
+    }
+
+    $paths = Resolve-UninstallPaths
+    Check 'install dir lives under LOCALAPPDATA Programs' ($paths.InstallDir -like "$tmpRoot*Programs*sfoltire")
+    Check 'data dir lives under LOCALAPPDATA sfoltire' ($paths.DataDir -like "$tmpRoot*sfoltire")
+    Check 'pgdata path resolved' ($paths.PgDataDir -like '*pgdata')
+    Check 'pg_ctl path resolved' ($paths.PgCtl -like '*pgsql*pg_ctl.exe')
+
+    $without = Get-UserPathWithout -PathValue 'C:\Tools;C:\Windows\;C:\Tools;;D:\Apps' -Entries @('C:\Tools')
+    Check 'PATH removal keeps order and drops duplicates/blanks' ($without -eq 'C:\Windows;D:\Apps')
+
+    $withoutNone = Get-UserPathWithout -PathValue 'C:\Tools;C:\Windows' -Entries @('C:\Missing')
+    Check 'PATH without our entry is unchanged' ($withoutNone -eq 'C:\Tools;C:\Windows')
+
+    Check 'safe delete: install dir allowed' (Test-SafeDeletePath -Path $paths.InstallDir)
+    Check 'safe delete: data dir allowed' (Test-SafeDeletePath -Path $paths.DataDir)
+    Check 'safe delete: pgdata child allowed' (Test-SafeDeletePath -Path $paths.PgDataDir)
+    Check 'safe delete: empty denied' (-not (Test-SafeDeletePath -Path ''))
+    Check 'safe delete: home denied' (-not (Test-SafeDeletePath -Path $env:USERPROFILE))
+    Check 'safe delete: drive root denied' (-not (Test-SafeDeletePath -Path ([System.IO.Path]::GetPathRoot($tmpRoot))))
+    Check 'safe delete: System32 denied' (-not (Test-SafeDeletePath -Path (Join-Path $env:SystemRoot 'System32')))
+    Check 'safe delete: Windows dir denied' (-not (Test-SafeDeletePath -Path $env:SystemRoot))
+    $outside = Join-Path $tmpRoot 'someone-else'
+    Check 'safe delete: sibling outside roots denied' (-not (Test-SafeDeletePath -Path $outside))
+    $parent = Split-Path -Parent $paths.InstallDir
+    Check 'safe delete: install parent denied' (-not (Test-SafeDeletePath -Path $parent))
+} finally {
+    Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item Env:SFOLTIRE_NO_MAIN -ErrorAction SilentlyContinue
+}
+
+if ($script:Failures -gt 0) {
+    Write-Host "FAILURES: $script:Failures"
+    exit 1
+}
+Write-Host 'all uninstall safety tests passed'

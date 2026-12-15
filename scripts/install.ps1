@@ -18,10 +18,19 @@
 
 .PARAMETER NonInteractive
   Never prompt; print the detection header and exit.
+
+.PARAMETER Native
+  Run the full native stack (portable PostgreSQL 17 + pgvector + embedder +
+  binaries) without opening the menu. Used by the de-elevation helper.
+
+.PARAMETER NoMain
+  Only define the functions; do not touch the console. Used by the tests.
 #>
 [CmdletBinding()]
 param(
-    [switch]$NonInteractive
+    [switch]$NonInteractive,
+    [switch]$Native,
+    [switch]$NoMain
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,6 +40,11 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 } catch {
     Write-Verbose "TLS 1.2 is not available on this .NET build: $_"
+}
+
+# The tests dot-source this file on hosts without a Windows profile.
+if (-not $env:LOCALAPPDATA) {
+    $env:LOCALAPPDATA = Join-Path ([System.IO.Path]::GetTempPath()) 'sfoltire-localappdata'
 }
 
 $Repo = 'jonidimo/sfoltire'
@@ -44,6 +58,22 @@ $WebUi = 'http://127.0.0.1:8083'
 $DockerDesktopUrl = 'https://www.docker.com/products/docker-desktop/'
 $LlamaCppUrl = 'https://github.com/ggml-org/llama.cpp/releases'
 $ComposeUrl = 'https://docs.docker.com/compose/install/'
+
+# Portable PostgreSQL 17 for the no-Docker native stack. The archive ships
+# CRLF-free `pgsql/` at its root; pgvector comes from our own release asset.
+$PgMinor = '17.12'
+$PgZipName = "postgresql-$PgMinor-1-windows-x64-binaries.zip"
+$PgZipUrl = "https://get.enterprisedb.com/postgresql/$PgZipName"
+$PgZipSha256 = 'a2cd8a774389347b70be7748ac4a37ef43cb6ee539c5fc3e85ae264b15e4a04c'
+$PgPort = 5433
+$PgUser = 'sfoltire'
+$PgDatabase = 'sfoltire'
+$PgRoot = Join-Path $InstallDir 'pgsql'
+$PgDataDir = Join-Path $DataDir 'pgdata'
+$PgLogDir = Join-Path $DataDir 'logs'
+$PgVectorAsset = 'sfoltire-pgvector-pg17-win64.zip'
+$VcRedistUrl = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
+$UninstallUrl = "$RawBase/scripts/uninstall.ps1"
 
 # --- output ----------------------------------------------------------------
 function Write-Step {
@@ -330,6 +360,7 @@ function Show-Header {
     else { Write-Info 'postgres: not listening on :5432/:5433' }
     if (Test-Port -Port 8082) { Write-Ok 'embedder: listening on :8082' }
     else { Write-Info 'embedder: not listening on :8082' }
+    Write-Info 'native stack: portable PostgreSQL 17 available (menu [1], no Docker/admin)'
     $llm = Get-LlmPort
     if ($llm.Count -gt 0) {
         $names = @()
@@ -628,6 +659,160 @@ function Install-DockerComposePlugin {
     } finally {
         Remove-Item -Path $tmp, $sha -Force -ErrorAction SilentlyContinue
     }
+}
+
+# --- native portable PostgreSQL (pure helpers) ---------------------------
+# Everything in this block is side-effect free (or temp-file only) so the
+# tests in scripts/tests/install-native-tests.ps1 can exercise it on any host.
+
+function New-PgPassword {
+    $alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        while ($true) {
+            $bytes = New-Object byte[] 96
+            $rng.GetBytes($bytes)
+            $builder = New-Object System.Text.StringBuilder
+            foreach ($byte in $bytes) {
+                if ($byte -ge 248) { continue }
+                [void]$builder.Append($alphabet[$byte % 62])
+                if ($builder.Length -ge 24) { break }
+            }
+            $candidate = $builder.ToString()
+            if ($candidate -match '(?=.*[A-Z])(?=.*[a-z])(?=.*\d)') { return $candidate }
+        }
+    } finally {
+        $rng.Dispose()
+    }
+}
+
+function ConvertTo-UrlComponent {
+    param([string]$Value)
+    return [System.Uri]::EscapeDataString($Value)
+}
+
+function Get-DatabaseUrl {
+    param(
+        [string]$User,
+        [string]$Password,
+        [int]$Port,
+        [string]$Database
+    )
+    $encoded = ConvertTo-UrlComponent -Value $Password
+    return "postgres://$User`:$encoded@127.0.0.1:$Port/$Database"
+}
+
+function Get-EnvValue {
+    param([string]$Path, [string]$Key)
+    if (-not (Test-Path $Path)) { return $null }
+    $value = $null
+    foreach ($line in @(Get-Content -Path $Path)) {
+        if ($line -match "^$([regex]::Escape($Key))=(.*)$") {
+            $value = $Matches[1].Trim()
+        }
+    }
+    if ($value -and (($value.StartsWith('"') -and $value.EndsWith('"')) -or
+            ($value.StartsWith("'") -and $value.EndsWith("'")))) {
+        $value = $value.Substring(1, $value.Length - 2)
+    }
+    return $value
+}
+
+function Test-PgDataInitialized {
+    param([string]$PgDataPath)
+    return [System.IO.File]::Exists((Join-Path $PgDataPath 'PG_VERSION'))
+}
+
+function Get-PgExtensionStatements {
+    return @(
+        'CREATE EXTENSION IF NOT EXISTS vector;',
+        'CREATE EXTENSION IF NOT EXISTS pg_trgm;'
+    )
+}
+
+# Append a postgresql.conf line unless an uncommented KEY= already exists.
+function Add-PgConfigLine {
+    param(
+        [string]$Path,
+        [string]$Key,
+        [string]$Line
+    )
+    if (-not (Test-Path $Path)) { throw "postgresql.conf not found: $Path" }
+    $pattern = "^\s*$([regex]::Escape($Key))\s*="
+    $existing = @(Get-Content -Path $Path | Where-Object { $_ -notmatch '^\s*#' -and $_ -match $pattern })
+    if ($existing.Count -gt 0) { return $false }
+    [System.IO.File]::AppendAllText($Path, "$Line`r`n")
+    return $true
+}
+
+function Assert-PgVectorLayout {
+    param([string]$PgRootPath)
+    $dll = Join-Path (Join-Path $PgRootPath 'lib') 'vector.dll'
+    $control = Join-Path (Join-Path (Join-Path $PgRootPath 'share') 'extension') 'vector.control'
+    $missing = @()
+    if (-not (Test-Path $dll)) { $missing += $dll }
+    if (-not (Test-Path $control)) { $missing += $control }
+    if ($missing.Count -gt 0) {
+        throw "pgvector layout incomplete under $PgRootPath`: missing $($missing -join ', ')"
+    }
+    return $true
+}
+
+# Quote one argument the way CommandLineToArgvW expects it.
+function Format-NativeArgument {
+    param([string]$Value)
+    if ($null -eq $Value) { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $backslashes = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq '\') {
+            $backslashes++
+            continue
+        }
+        if ($ch -eq '"') {
+            [void]$builder.Append('\', ($backslashes * 2) + 1)
+            [void]$builder.Append('"')
+        } else {
+            [void]$builder.Append('\', $backslashes)
+            [void]$builder.Append($ch)
+        }
+        $backslashes = 0
+    }
+    [void]$builder.Append('\', $backslashes * 2)
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
+# PostgreSQL refuses elevated tokens; decide what the installer may do.
+function Resolve-AdminDecision {
+    param(
+        [bool]$IsAdmin,
+        [string]$Choice
+    )
+    if (-not $IsAdmin) { return 'continue' }
+    switch ($Choice) {
+        '1' { return 'de-elevate' }
+        default { return 'abort' }
+    }
+}
+
+function Format-NativeSummary {
+    param(
+        [string]$InstallDirPath,
+        [string]$PgDataPath,
+        [int]$Port,
+        [string]$WebUiUrl
+    )
+    $lines = @(
+        'sfoltire native stack is ready:'
+        "  binaries:      $InstallDirPath"
+        "  postgres data: $PgDataPath (port $Port)"
+        "  web ui:        $WebUiUrl"
+        '  uninstall:     installer menu [u], the Uninstall sfoltire shortcut, or scripts/uninstall.ps1'
+    )
+    return ($lines -join "`n")
 }
 
 # --- native binary + tray ----------------------------------------------
@@ -1245,64 +1430,591 @@ function Install-MissingTools {
     }
 }
 
+# --- full native stack (portable PostgreSQL 17, no Docker, no admin) -----
+function Test-VcRuntime {
+    $roots = @()
+    if ($env:SystemRoot) { $roots += (Join-Path $env:SystemRoot 'System32') }
+    $pgBin = Join-Path $PgRoot 'bin'
+    if (Test-Path $pgBin) { $roots += $pgBin }
+    foreach ($dll in @('vcruntime140.dll', 'vcruntime140_1.dll')) {
+        $found = $false
+        foreach ($root in $roots) {
+            if (Test-Path (Join-Path $root $dll)) { $found = $true; break }
+        }
+        if (-not $found) { return $false }
+    }
+    return $true
+}
+
+function Ensure-VcRuntime {
+    if (Test-VcRuntime) {
+        Write-Ok 'Microsoft Visual C++ runtime (x64) found'
+        return $true
+    }
+    Write-Warn 'vcruntime140.dll / vcruntime140_1.dll not found: the portable PostgreSQL binaries need the Microsoft Visual C++ Redistributable (x64)'
+    $answer = Read-Confirm 'install it now with winget (Microsoft.VCRedist.2015+.x64)?'
+    if ($answer -match '^(b|back)$') { return $false }
+    $installed = $false
+    if ($answer -match '^(y|yes)$') {
+        $installed = Install-WingetPackage -Id 'Microsoft.VCRedist.2015+.x64' -Name 'Microsoft Visual C++ Redistributable x64' -Url $VcRedistUrl
+    }
+    if (-not $installed) {
+        $answer = Read-Confirm "download and run vc_redist.x64.exe (/install /quiet /norestart) from $VcRedistUrl ?"
+        if ($answer -match '^(b|back)$') { return $false }
+        if ($answer -match '^(y|yes)$') {
+            $exe = Join-Path $env:TEMP ("vc_redist-" + [guid]::NewGuid().ToString('N') + '.exe')
+            try {
+                Get-File -Url $VcRedistUrl -Out $exe
+                $process = Start-Process -FilePath $exe -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
+                if ($process.ExitCode -eq 0 -or $process.ExitCode -eq 1638) {
+                    Write-Ok 'Visual C++ Redistributable installed'
+                    $installed = $true
+                } else {
+                    Write-Warn "vc_redist exited with $($process.ExitCode)"
+                }
+            } catch {
+                Write-Warn "could not run vc_redist: $($_.Exception.Message)"
+            } finally {
+                Remove-Item -Path $exe -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    if (Test-VcRuntime) { return $true }
+    Write-Warn 'Visual C++ runtime still missing; install it and re-run Full Native Install'
+    return $installed
+}
+
+# Re-run the native install under a de-elevated (non-admin) token so initdb
+# and pg_ctl pass PostgreSQL's own elevation refusal. The bootstrap script
+# lives in TEMP and is always deleted afterwards.
+function Invoke-DeElevatedNative {
+    $scriptPath = $null
+    if ($PSScriptRoot) {
+        $candidate = Join-Path $PSScriptRoot 'install.ps1'
+        if (Test-Path $candidate) { $scriptPath = $candidate }
+    }
+    $bootstrap = Join-Path $env:TEMP ("sfoltire-native-" + [guid]::NewGuid().ToString('N') + '.ps1')
+    try {
+        if ($scriptPath) {
+            $escaped = $scriptPath.Replace("'", "''")
+            $content = @(
+                "`$ErrorActionPreference = 'Stop'"
+                'try {'
+                "    & '$escaped' -Native"
+                '    exit 0'
+                '} catch {'
+                '    Write-Host "native install failed: $_"'
+                '    exit 1'
+                '}'
+            )
+        } else {
+            $content = @(
+                "`$ErrorActionPreference = 'Stop'"
+                "`$tmp = Join-Path `$env:TEMP ('sfoltire-install-' + [guid]::NewGuid().ToString('N') + '.ps1')"
+                "Invoke-WebRequest -Uri '$RawBase/scripts/install.ps1' -OutFile `$tmp -UseBasicParsing"
+                'try {'
+                '    & $tmp -Native'
+                '    exit 0'
+                '} catch {'
+                '    Write-Host "native install failed: $_"'
+                '    exit 1'
+                '} finally {'
+                '    Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue'
+                '}'
+            )
+        }
+        Set-Content -Path $bootstrap -Value $content -Encoding ASCII
+        Write-Info 're-running the PostgreSQL steps under a de-elevated token (runas /trustlevel)...'
+        $runasCommand = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$bootstrap`""
+        $process = Start-Process -FilePath 'runas.exe' -ArgumentList "/trustlevel:0x20000 `"$runasCommand`"" -Wait -PassThru
+        if ($process.ExitCode -eq 0) {
+            Write-Ok 'de-elevated native install finished'
+            return $true
+        }
+        Write-Warn "de-elevated run exited with $($process.ExitCode)"
+        return $false
+    } catch {
+        Write-Warn "could not start the de-elevated run: $($_.Exception.Message)"
+        return $false
+    } finally {
+        Remove-Item -Path $bootstrap -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Install-ReleaseBinaries {
+    $tag = Get-LatestTag
+    if (-not $tag) { throw 'GitHub returned no release tag' }
+    Write-Ok "latest release: $tag"
+    $tmp = Join-Path $env:TEMP ("sfoltire-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    try {
+        $base = "https://github.com/$Repo/releases/download/$tag"
+        $asset = 'sfoltire-windows-x86_64.zip'
+        Get-File -Url "$base/$asset" -Out (Join-Path $tmp $asset)
+        Get-File -Url "$base/$PgVectorAsset" -Out (Join-Path $tmp $PgVectorAsset)
+        Get-File -Url "$base/SHA256SUMS.txt" -Out (Join-Path $tmp 'SHA256SUMS.txt')
+        Test-Sha256 -File (Join-Path $tmp $asset) -Sums (Join-Path $tmp 'SHA256SUMS.txt')
+        Test-Sha256 -File (Join-Path $tmp $PgVectorAsset) -Sums (Join-Path $tmp 'SHA256SUMS.txt')
+        Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        foreach ($name in @('sfoltire.exe', 'sfoltire-tray.exe', 'README.md')) {
+            $source = Join-Path $tmp $name
+            if (Test-Path $source) {
+                Copy-Item -Path $source -Destination (Join-Path $InstallDir $name) -Force
+            }
+        }
+        # Never clobber an edited .env.example on upgrade.
+        $exampleSource = Join-Path $tmp '.env.example'
+        $exampleDest = Join-Path $InstallDir '.env.example'
+        if ((Test-Path $exampleSource) -and -not (Test-Path $exampleDest)) {
+            Copy-Item -Path $exampleSource -Destination $exampleDest -Force
+        }
+        # pgvector lands in lib/ + share/extension/ under pgsql\ (built by our
+        # own release workflow; a later Expand-Archive of PostgreSQL merges
+        # around it because the EDB zip ships no vector.dll).
+        New-Item -ItemType Directory -Path $PgRoot -Force | Out-Null
+        Expand-Archive -Path (Join-Path $tmp $PgVectorAsset) -DestinationPath $PgRoot -Force
+    } finally {
+        Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (-not (Test-Path $GatewayExe)) {
+        throw "$GatewayExe was not extracted from the release asset"
+    }
+    Write-Ok "installed $InstallDir"
+    Add-UserPath -Dir $InstallDir
+}
+
+function Get-EmbedderModelFile {
+    param(
+        [string]$Repo,
+        [string]$Quant,
+        [string]$ModelsDir
+    )
+    New-Item -ItemType Directory -Path $ModelsDir -Force | Out-Null
+    $info = $null
+    try {
+        $info = Invoke-RestMethod -Uri "https://huggingface.co/api/models/$Repo" -UseBasicParsing
+    } catch {
+        Write-Warn "could not query the model repo $Repo`: $($_.Exception.Message)"
+        return $null
+    }
+    $files = @($info.siblings |
+        ForEach-Object { $_.rfilename } |
+        Where-Object { $_ -like '*.gguf' })
+    if ($files.Count -eq 0) {
+        Write-Warn "no .gguf file found in $Repo"
+        return $null
+    }
+    $pick = $files |
+        Where-Object { $_ -match [regex]::Escape($Quant) } |
+        Sort-Object Length |
+        Select-Object -First 1
+    if (-not $pick -and $files.Count -eq 1) { $pick = $files[0] }
+    if (-not $pick) {
+        Write-Warn "no $Quant build found in $Repo (files: $($files -join ', '))"
+        return $null
+    }
+    $leaf = ($pick -split '/')[-1]
+    $out = Join-Path $ModelsDir $leaf
+    if (Test-Path $out) { return $out }
+    Get-File -Url "https://huggingface.co/$Repo/resolve/main/$pick" -Out $out
+    Write-Ok "downloaded embedder model: $out"
+    return $out
+}
+
+function Write-EmbedderJson {
+    param(
+        [string]$Path,
+        [string]$Command,
+        [string]$ModelPath,
+        [string]$Pooling
+    )
+    $config = [pscustomobject]@{
+        command = $Command
+        args = @('--model', $ModelPath, '--host', '127.0.0.1', '--port', '8082', '--embeddings', '--pooling', $Pooling)
+        port = 8082
+    }
+    $json = $config | ConvertTo-Json -Depth 5
+    [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Ok "wrote $Path (tray-managed embedder)"
+}
+
+function Start-PgIfNeeded {
+    if (Test-Port -Port $PgPort) {
+        Write-Info "PostgreSQL is already listening on :$PgPort"
+        return $true
+    }
+    $pgCtl = Join-Path (Join-Path $PgRoot 'bin') 'pg_ctl.exe'
+    if (-not (Test-Path $pgCtl)) {
+        Write-Warn "pg_ctl.exe not found: $pgCtl"
+        return $false
+    }
+    New-Item -ItemType Directory -Path $PgLogDir -Force | Out-Null
+    $log = Join-Path $PgLogDir 'postgres.log'
+    $code = Invoke-NativeQuiet {
+        & $pgCtl start -D $PgDataDir -l $log -w -t 20
+    }
+    if (($code -eq 0) -and (Test-Port -Port $PgPort)) {
+        Write-Ok "portable PostgreSQL started on :$PgPort (log: $log)"
+        return $true
+    }
+    Write-Warn "could not start PostgreSQL (pg_ctl exit $code); see $log"
+    return $false
+}
+
+function Ensure-PgDatabaseAndExtensions {
+    param(
+        [string]$Password,
+        [string]$ExistingUrl
+    )
+    $pgBin = Join-Path $PgRoot 'bin'
+    $psql = Join-Path $pgBin 'psql.exe'
+    if (-not (Test-Path $psql)) {
+        Write-Warn "psql.exe not found: $psql"
+        return
+    }
+    $previousPgPassword = $env:PGPASSWORD
+    try {
+        if ($Password) {
+            $env:PGPASSWORD = $Password
+            $createdb = Join-Path $pgBin 'createdb.exe'
+            if (Test-Path $createdb) {
+                $code = Invoke-NativeQuiet {
+                    & $createdb -h 127.0.0.1 -p $PgPort -U $PgUser $PgDatabase
+                }
+                if ($code -eq 0) {
+                    Write-Ok "database $PgDatabase created"
+                } else {
+                    Write-Info "database $PgDatabase already exists (createdb exit $code)"
+                }
+            }
+            foreach ($database in @($PgDatabase, 'template1')) {
+                foreach ($statement in @(Get-PgExtensionStatements)) {
+                    $code = Invoke-NativeQuiet {
+                        & $psql -h 127.0.0.1 -p $PgPort -U $PgUser -d $database -v ON_ERROR_STOP=1 -c $statement
+                    }
+                    if ($code -ne 0) {
+                        Write-Warn "extension step failed in $database`: $statement (exit $code)"
+                    }
+                }
+            }
+            Write-Ok 'extensions vector + pg_trgm ensured in sfoltire and template1'
+        } elseif ($ExistingUrl) {
+            foreach ($statement in @(Get-PgExtensionStatements)) {
+                $code = Invoke-NativeQuiet {
+                    & $psql $ExistingUrl -v ON_ERROR_STOP=1 -c $statement
+                }
+                if ($code -ne 0) {
+                    Write-Warn "extension step failed: $statement (exit $code)"
+                }
+                $code = Invoke-NativeQuiet {
+                    & $psql $ExistingUrl template1 -v ON_ERROR_STOP=1 -c $statement
+                }
+                if ($code -ne 0) {
+                    Write-Warn "extension step failed in template1: $statement (exit $code)"
+                }
+            }
+            Write-Ok 'extensions vector + pg_trgm ensured (existing DATABASE_URL)'
+        } else {
+            Write-Warn 'no database password available; skipping database/extension setup (set DATABASE_URL in .env, then re-run)'
+        }
+    } finally {
+        if ($null -eq $previousPgPassword) {
+            Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+        } else {
+            $env:PGPASSWORD = $previousPgPassword
+        }
+    }
+}
+
+function Invoke-UninstallChoice {
+    $local = $null
+    if ($PSScriptRoot) {
+        $candidate = Join-Path $PSScriptRoot 'uninstall.ps1'
+        if (Test-Path $candidate) { $local = $candidate }
+    }
+    $tmpFile = $null
+    try {
+        if (-not $local) {
+            $tmpFile = Join-Path $env:TEMP ("sfoltire-uninstall-" + [guid]::NewGuid().ToString('N') + '.ps1')
+            Get-File -Url $UninstallUrl -Out $tmpFile
+            $local = $tmpFile
+        }
+        $process = Start-Process -FilePath 'powershell.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$local`"" -Wait -PassThru
+        if ($process.ExitCode -ne 0) {
+            Write-Warn "uninstall.ps1 exited with $($process.ExitCode)"
+        }
+    } catch {
+        Write-Warn "could not run the uninstaller: $($_.Exception.Message)"
+        Write-Info "run it manually: irm $UninstallUrl | iex"
+    } finally {
+        if ($tmpFile) { Remove-Item -Path $tmpFile -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Install-NativeStack {
+    Write-Step 'Full native install (portable PostgreSQL 17, no Docker, no admin)'
+    if (-not [Environment]::Is64BitOperatingSystem) {
+        Write-Fail 'the portable stack needs 64-bit Windows'
+        return
+    }
+    try {
+        $qualifier = Split-Path -Qualifier $InstallDir
+        $driveName = $qualifier.TrimEnd(':', '\')
+        $drive = Get-PSDrive -Name $driveName -ErrorAction Stop
+        if (($null -ne $drive.Free) -and ($drive.Free -lt 3GB)) {
+            Write-Fail "less than 3 GB free on $driveName`:; free disk space and re-run"
+            return
+        }
+    } catch {
+        Write-Info 'could not check free disk space; continuing'
+    }
+    if (-not (Ensure-VcRuntime)) { return }
+    if (Test-IsAdmin) {
+        Write-Warn 'this session is elevated: PostgreSQL initdb/pg_ctl refuse Administrator tokens'
+        Write-Host '  1) continue through a de-elevated token (runas /trustlevel, no credentials)'
+        Write-Host '  2) abort and re-run from a normal (non-Administrator) PowerShell'
+        Write-Host '  b) back'
+        $choice = Read-Choice -Prompt 'choose [1-2, b]' -Default '2'
+        if ($choice -match '^(b|back)$') { return }
+        $decision = Resolve-AdminDecision -IsAdmin $true -Choice $choice
+        if ($decision -eq 'de-elevate') {
+            Invoke-DeElevatedNative | Out-Null
+            return
+        }
+        Write-Info 'aborted: open a normal PowerShell (not Administrator) and run the installer again'
+        return
+    }
+
+    # Step A - release binaries + pgvector asset (SHA-256 verified first).
+    Write-Step 'Step A: sfoltire binaries + pgvector'
+    Install-ReleaseBinaries
+
+    # Step B - portable PostgreSQL 17 (pinned EDB zip, SHA-256 verified).
+    Write-Step 'Step B: portable PostgreSQL 17'
+    $cacheDir = Join-Path $DataDir 'cache'
+    New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+    $cacheFile = Join-Path $cacheDir $PgZipName
+    if ((Test-Path $cacheFile) -and ((Get-Sha256 -Path $cacheFile) -eq $PgZipSha256)) {
+        Write-Info "using cached $cacheFile"
+    } else {
+        Get-File -Url $PgZipUrl -Out $cacheFile
+        $actual = Get-Sha256 -Path $cacheFile
+        if ($actual -ne $PgZipSha256) {
+            throw "SHA-256 mismatch for $PgZipName (expected $PgZipSha256, got $actual)"
+        }
+        Write-Ok "SHA-256 verified: $PgZipName"
+    }
+    Expand-Archive -Path $cacheFile -DestinationPath $InstallDir -Force
+    $pgBin = Join-Path $PgRoot 'bin'
+    $initdb = Join-Path $pgBin 'initdb.exe'
+    if (-not (Test-Path $initdb)) {
+        throw "initdb.exe not found after extracting $PgZipName (expected $initdb)"
+    }
+    Assert-PgVectorLayout -PgRootPath $PgRoot | Out-Null
+    Write-Ok "pgvector layout OK under $PgRoot"
+
+    $envPath = Join-Path $InstallDir '.env'
+    $pgPassword = $null
+    $freshCluster = $false
+    if (-not (Test-PgDataInitialized -PgDataPath $PgDataDir)) {
+        $freshCluster = $true
+        $pgPassword = New-PgPassword
+        $pwFile = Join-Path $env:TEMP ("sfoltire-pg-" + [guid]::NewGuid().ToString('N') + '.pwfile')
+        try {
+            [System.IO.File]::WriteAllText($pwFile, $pgPassword, (New-Object System.Text.UTF8Encoding($false)))
+            $initArgs = @(
+                '-D', (Format-NativeArgument -Value $PgDataDir),
+                '-U', $PgUser,
+                '--pwfile=' + (Format-NativeArgument -Value $pwFile),
+                '--encoding=UTF8',
+                '--locale=C',
+                '--auth=scram-sha-256'
+            ) -join ' '
+            $process = Start-Process -FilePath $initdb -ArgumentList $initArgs -Wait -PassThru -NoNewWindow
+            if ($process.ExitCode -ne 0) {
+                throw "initdb failed with exit code $($process.ExitCode); remove $PgDataDir manually before retrying"
+            }
+        } finally {
+            Remove-Item -Path $pwFile -Force -ErrorAction SilentlyContinue
+        }
+        Write-Ok "initialized PostgreSQL cluster in $PgDataDir (UTF8/C locale)"
+        $confPath = Join-Path $PgDataDir 'postgresql.conf'
+        Add-PgConfigLine -Path $confPath -Key 'port' -Line "port = $PgPort" | Out-Null
+        Add-PgConfigLine -Path $confPath -Key 'listen_addresses' -Line "listen_addresses = '127.0.0.1'" | Out-Null
+    } else {
+        Write-Info "existing PostgreSQL data found in $PgDataDir; preserving it untouched"
+    }
+    Start-PgIfNeeded | Out-Null
+
+    $existingUrl = $null
+    if (Test-Path $envPath) { $existingUrl = Get-EnvValue -Path $envPath -Key 'DATABASE_URL' }
+    $existingPassword = $null
+    if ($existingUrl -and ($existingUrl -match '^postgres(?:ql)?://[^:/@]+:([^@]+)@')) {
+        $existingPassword = [System.Uri]::UnescapeDataString($Matches[1])
+    }
+    if ($freshCluster) {
+        Ensure-PgDatabaseAndExtensions -Password $pgPassword
+    } else {
+        Ensure-PgDatabaseAndExtensions -ExistingUrl $existingUrl
+    }
+
+    # Step C - optional local embedder (tray-managed llama-server).
+    Write-Step 'Step C: local embedder (optional)'
+    $answer = Read-Confirm 'set up a local embedder (llama-server on :8082) now?' -Default 'y'
+    if ($answer -match '^(b|back)$') {
+        Write-Info 'skipping the embedder step'
+    } elseif ($answer -match '^(y|yes)$') {
+        $llama = Get-LlamaServer
+        if (-not $llama) {
+            $installed = Install-LlamaCpp
+            if ($installed) { $llama = Get-LlamaServer }
+        }
+        if ($llama) {
+            $model = Select-EmbeddingModel
+            if ($null -ne $model) {
+                Write-EmbedderLauncher -Directory $InstallDir -LlamaExe $llama -Repo $model.Repo -Quant $model.Quant -Pooling $model.Pooling -Label $model.Label | Out-Null
+                $modelPath = Get-EmbedderModelFile -Repo $model.Repo -Quant $model.Quant -ModelsDir (Join-Path $DataDir 'models')
+                if ($modelPath) {
+                    Write-EmbedderJson -Path (Join-Path $InstallDir 'embedder.json') -Command $llama -ModelPath $modelPath -Pooling $model.Pooling
+                } else {
+                    Write-Warn 'tray-managed embedder.json not written (model file unresolved); start-embedder.cmd still works'
+                }
+                Set-EmbedderEnv -Path $envPath -Url 'http://127.0.0.1:8082'
+            }
+        } else {
+            Write-Warn 'llama-server not available; skipping the embedder (set SFOLTIRE_EMBED_URL later)'
+        }
+    } else {
+        $staleJson = Join-Path $InstallDir 'embedder.json'
+        if (Test-Path $staleJson) {
+            Remove-Item -Path $staleJson -Force -ErrorAction SilentlyContinue
+            Write-Info 'removed stale embedder.json (tray will not auto-start an embedder)'
+        }
+    }
+
+    # Step D - .env + migrate + shortcuts + tray + health + harnesses.
+    Write-Step 'Step D: configuration, migrate, shortcuts, launch'
+    if (-not (Test-Path $envPath)) {
+        $examplePath = Join-Path $InstallDir '.env.example'
+        if (Test-Path $examplePath) {
+            Copy-Item -Path $examplePath -Destination $envPath -Force
+            Write-Info "created $envPath from .env.example"
+        } else {
+            New-Item -ItemType File -Path $envPath -Force | Out-Null
+        }
+    }
+    if ($freshCluster) {
+        $dbUrl = Get-DatabaseUrl -User $PgUser -Password $pgPassword -Port $PgPort -Database $PgDatabase
+        Set-EnvValue -Path $envPath -Key 'DATABASE_URL' -Value $dbUrl | Out-Null
+        Set-EnvValue -Path $envPath -Key 'SFOLTIRE_PG_PASSWORD' -Value $pgPassword | Out-Null
+        Write-Ok "wrote DATABASE_URL for the new cluster (password generated and kept only in .env)"
+    } elseif ($existingUrl) {
+        Write-Info 'keeping the existing DATABASE_URL (password preserved)'
+    } else {
+        Write-Warn "no DATABASE_URL found in $envPath`: set it before migrate can reach PostgreSQL"
+    }
+    $llmPorts = @(Get-LlmPort)
+    if ($llmPorts.Count -gt 0) {
+        $upstreamNow = Get-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM'
+        if ((-not $upstreamNow) -or ($upstreamNow -match 'host\.docker\.internal')) {
+            Set-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM' -Value "http://127.0.0.1:$($llmPorts[0])/v1" | Out-Null
+            Write-Ok "SFOLTIRE_UPSTREAM=http://127.0.0.1:$($llmPorts[0])/v1"
+        }
+    }
+    if (Test-Path $GatewayExe) {
+        Push-Location $InstallDir
+        try {
+            $code = Invoke-NativeQuiet { & $GatewayExe migrate }
+        } finally {
+            Pop-Location
+        }
+        if ($code -eq 0) {
+            Write-Ok 'sfoltire migrate finished'
+        } else {
+            Write-Warn "sfoltire migrate exited with $code; check DATABASE_URL in $envPath and re-run migrate"
+        }
+    }
+    Install-Shortcuts
+    Start-Tray | Out-Null
+    $dbOk = $false
+    $deadline = (Get-Date).AddSeconds(8)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $health = Invoke-RestMethod -Uri "$WebUi/health" -TimeoutSec 2 -UseBasicParsing
+            if ($health.db.ok -eq $true) { $dbOk = $true; break }
+        } catch {
+            # Still starting; keep polling until the deadline.
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($dbOk) {
+        Write-Ok 'Web UI healthy (db.ok)'
+    } else {
+        Write-Warn 'health check did not confirm db.ok within 8s; the tray may still be starting'
+    }
+    $answer = Read-Confirm 'connect detected coding harnesses (MCP + Agent Skill) now?'
+    if ($answer -match '^(y|yes)$') { Invoke-Integrate }
+    if ($dbOk) {
+        Open-WebUi
+    }
+    $pgPassword = $null
+    Write-Host ''
+    Write-Host (Format-NativeSummary -InstallDirPath $InstallDir -PgDataPath $PgDataDir -Port $PgPort -WebUiUrl $WebUi)
+}
+
 # --- menu ------------------------------------------------------------------
 function Show-Menu {
     while ($true) {
         Write-Host ''
-        if ($NeedsWsl2Helper) {
-            Write-Host '  1) Install & configure the native binary + system tray (no admin; requires existing local or LAN PostgreSQL 17 + pgvector)'
-            Write-Host '  2) Full Docker stack (PostgreSQL 17 + pgvector + embedder + sfoltire)'
-        } else {
-            Write-Host '  1) Full Docker stack (recommended - includes PostgreSQL 17 + pgvector + embedder + tray monitor)'
-            Write-Host '  2) Native binary + tray only (requires existing local or LAN PostgreSQL 17 + pgvector)'
-        }
-        Write-Host '  3) Connect / integrate coding harnesses only (MCP + Agent Skill)'
-        Write-Host '  4) Local embedder (llama.cpp + embedding model picker)'
-        Write-Host '  5) Install missing tools (Docker, llama.cpp, FFmpeg, Ollama, LM Studio, PostgreSQL)'
+        Write-Host '  1) Full Native Install (NO Docker, NO Admin: sfoltire + portable PostgreSQL 17 + pgvector + tray + optional embedder)'
+        Write-Host '  2) Full Docker Stack (Docker Desktop / WSL2 engine)'
+        Write-Host '  3) Native Binary + Tray Only (requires existing local or LAN PostgreSQL 17 + pgvector)'
+        Write-Host '  4) Local Embedder (llama.cpp + embedding model picker)'
+        Write-Host '  5) Connect / integrate coding harnesses only (MCP + Agent Skill)'
+        Write-Host '  6) Install Optional Tools (Docker, llama.cpp, FFmpeg, Ollama, LM Studio, PostgreSQL)'
         if ($NeedsWsl2Helper) {
             $helperName = if ($IsLtsc) { 'Windows 10/11 LTSC helper' } else { 'WSL2 + Docker Engine helper' }
-            Write-Host "  6) $helperName`: enable WSL2 + Ubuntu + Docker Engine (needs admin)"
+            Write-Host "  7) $helperName`: enable WSL2 + Ubuntu + Docker Engine (needs admin)"
         }
+        Write-Host '  u) Uninstall sfoltire'
         Write-Host '  0) Exit'
-        $max = if ($NeedsWsl2Helper) { 6 } else { 5 }
-        $choice = Read-Choice -Prompt "choose [0-$max]" -Default '0'
+        $max = if ($NeedsWsl2Helper) { 7 } else { 6 }
+        $choice = Read-Choice -Prompt "choose [0-$max, u]" -Default '0'
         if ($choice -match '^(b|back)$') {
             Write-Info 'already at the main menu'
             continue
         }
         switch ($choice) {
-            '1' {
-                if ($NeedsWsl2Helper) {
-                    try { Install-Binary } catch { Write-Fail $_.Exception.Message }
-                } else {
-                    try { Install-DockerStack } catch { Write-Fail $_.Exception.Message }
-                }
-            }
-            '2' {
-                if ($NeedsWsl2Helper) {
-                    try { Install-DockerStack } catch { Write-Fail $_.Exception.Message }
-                } else {
-                    try { Install-Binary } catch { Write-Fail $_.Exception.Message }
-                }
-            }
-            '3' { try { Invoke-Integrate } catch { Write-Fail $_.Exception.Message } }
+            '1' { try { Install-NativeStack } catch { Write-Fail $_.Exception.Message } }
+            '2' { try { Install-DockerStack } catch { Write-Fail $_.Exception.Message } }
+            '3' { try { Install-Binary } catch { Write-Fail $_.Exception.Message } }
             '4' { try { Install-Embedder } catch { Write-Fail $_.Exception.Message } }
-            '5' { try { Install-MissingTools } catch { Write-Fail $_.Exception.Message } }
-            '6' {
+            '5' { try { Invoke-Integrate } catch { Write-Fail $_.Exception.Message } }
+            '6' { try { Install-MissingTools } catch { Write-Fail $_.Exception.Message } }
+            '7' {
                 if ($NeedsWsl2Helper) {
                     try { Enable-Wsl2Stack } catch { Write-Fail $_.Exception.Message }
                 } else {
-                    Write-Warn "choose 0-$max"
+                    Write-Warn "choose 0-$max or u"
                 }
             }
+            'u' { try { Invoke-UninstallChoice } catch { Write-Fail $_.Exception.Message } }
             '0' { return }
-            default { Write-Warn "choose 0-$max" }
+            default { Write-Warn "choose 0-$max or u" }
         }
         if ((Wait-Menu) -eq 'quit') { return }
         if (-not (Test-InteractiveHost)) { return }
     }
 }
 
+if ($NoMain -or $env:SFOLTIRE_NO_MAIN -eq '1') {
+    return
+}
+if ($Native) {
+    Install-NativeStack
+    return
+}
 Show-Header
 if (-not (Test-InteractiveHost)) {
     Write-Info 'non-interactive input: nothing to ask. Re-run in a console for the menu.'

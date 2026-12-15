@@ -75,3 +75,35 @@ jobs:
       - name: Tray tests (Windows)
         if: runner.os == 'Windows'
         run: cargo test --manifest-path crates/sfoltire-tray/Cargo.toml
+
+  pgvector-win64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Cache pinned PostgreSQL 17 zip
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/postgresql-17.12-1-windows-x64-binaries.zip
+          key: pg17-binaries-17.12-a2cd8a77
+      - name: Fetch portable PostgreSQL 17 (pinned, SHA-256 verified)
+        shell: pwsh
+        run: ./scripts/ci-fetch-pg17.ps1 -Destination C:\pg17 -CacheFile "${{ runner.temp }}\postgresql-17.12-1-windows-x64-binaries.zip"
+      - name: Clone pgvector v0.8.7
+        shell: pwsh
+        run: git clone --depth 1 --branch v0.8.7 https://github.com/pgvector/pgvector.git pgvector-src
+      - name: Build and install pgvector
+        shell: pwsh
+        env:
+          PGROOT: C:\pg17\pgsql
+        run: |
+          Set-Location pgvector-src
+          nmake /F Makefile.win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          nmake /F Makefile.win install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke-test pgvector (live cluster or static DLL validation)
+        shell: pwsh
+        run: ./scripts/ci-pgvector-smoke.ps1 -PgRoot C:\pg17\pgsql -AllowStaticFallback
