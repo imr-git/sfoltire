@@ -199,6 +199,37 @@ function Invoke-NativeQuiet {
     }
 }
 
+# Run a daemonizing native command (pg_ctl start) with stdout/stderr
+# redirected to temp disk files via cmd.exe, never pipes: the detached
+# postgres.exe would inherit open pipe handles and block the caller waiting
+# for EOF. Verified on a real Win11 VM (PowerShell 5.1): Start-Process -Wait
+# (with or without -RedirectStandardOutput) waits for stream EOF too and
+# hangs; cmd.exe /c also silently refuses a quoted program path. Working
+# form: bare exe leaf + WorkingDirectory, launched without -Wait, then
+# WaitForExit with a bound. Returns the exit code (-1 on timeout); the temp
+# files are always deleted.
+function Invoke-NativeNoPipe {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments
+    )
+    $outFile = Join-Path $env:TEMP ("sfoltire-" + [guid]::NewGuid().ToString('N') + '.out.log')
+    $errFile = Join-Path $env:TEMP ("sfoltire-" + [guid]::NewGuid().ToString('N') + '.err.log')
+    try {
+        $quoted = ($Arguments | ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
+        $cmdLine = '{0} {1} >"{2}" 2>"{3}"' -f (Split-Path -Leaf $FilePath), $quoted, $outFile, $errFile
+        $process = Start-Process -FilePath 'cmd.exe' -ArgumentList "/c $cmdLine" -WorkingDirectory (Split-Path -Parent $FilePath) -PassThru -WindowStyle Hidden
+        if (-not $process.WaitForExit(90000)) {
+            Write-Warn "native command timed out after 90s; killing cmd pid $($process.Id)"
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            return -1
+        }
+        return $process.ExitCode
+    } finally {
+        Remove-Item -Path $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-Sha256 {
     param([string]$Path)
     return (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -1651,9 +1682,7 @@ function Start-PgIfNeeded {
     }
     New-Item -ItemType Directory -Path $PgLogDir -Force | Out-Null
     $log = Join-Path $PgLogDir 'postgres.log'
-    $code = Invoke-NativeQuiet {
-        & $pgCtl start -D $PgDataDir -l $log -w -t 20
-    }
+    $code = Invoke-NativeNoPipe -FilePath $pgCtl -Arguments @('start', '-D', $PgDataDir, '-l', $log, '-w', '-t', '20')
     if (($code -eq 0) -and (Test-Port -Port $PgPort)) {
         Write-Ok "portable PostgreSQL started on :$PgPort (log: $log)"
         return $true

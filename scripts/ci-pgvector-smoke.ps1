@@ -151,6 +151,52 @@ function Test-StaticArtifact([string]$Root) {
     }
 }
 
+# pg_ctl must NEVER run through a PowerShell pipe: the detached postgres.exe
+# daemon inherits the pipe handles, so the caller (and the CI step) blocks
+# forever waiting for EOF. Two more traps, both verified on a real Win11 VM
+# (Windows PowerShell 5.1): Start-Process -RedirectStandardOutput -Wait also
+# waits for stream EOF, and plain -Wait hangs the same way. cmd.exe /c with a
+# quoted program path silently does not run at all. Working combination:
+# cmd.exe /c with the BARE exe leaf (WorkingDirectory = exe dir) redirecting
+# to real files, launched WITHOUT -Wait, then $proc.WaitForExit(cota). The
+# daemon inherits plain file handles nobody waits on; WaitForExit sees only
+# the pg_ctl process exit. Output is read back only after the process exits.
+function Invoke-PgCtlFile {
+    param(
+        [string]$PgCtl,
+        [string]$Mode,
+        [string]$DataDir,
+        [string]$LogPath,
+        [int]$TimeoutSec,
+        [string]$Work
+    )
+    $outFile = Join-Path $Work ("pgctl-{0}.out.log" -f $Mode)
+    $errFile = Join-Path $Work ("pgctl-{0}.err.log" -f $Mode)
+    $argList = @($Mode, '-D', $DataDir)
+    if ($Mode -eq 'start') { $argList += @('-l', $LogPath) }
+    if ($Mode -eq 'stop') { $argList += @('-m', 'fast') }
+    $argList += @('-w', '-t', "$TimeoutSec")
+    $quoted = ($argList | ForEach-Object { Quote-Arg "$_" }) -join ' '
+    # Bare exe leaf + WorkingDirectory: cmd /c silently refuses to run a
+    # quoted program path, and the leaf name never contains spaces.
+    # No -Wait (it waits for stream EOF too, which the daemon blocks);
+    # WaitForExit with a bound instead.
+    $cmdLine = '{0} {1} >"{2}" 2>"{3}"' -f (Split-Path -Leaf $PgCtl), $quoted, $outFile, $errFile
+    $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList "/c $cmdLine" -WorkingDirectory (Split-Path -Parent $PgCtl) -PassThru -WindowStyle Hidden
+    if (-not $proc.WaitForExit(($TimeoutSec + 30) * 1000)) {
+        Write-Warn "pg_ctl $Mode timed out after $($TimeoutSec + 30)s; killing cmd pid $($proc.Id)"
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        return -1
+    }
+    $code = $proc.ExitCode
+    foreach ($file in @($outFile, $errFile)) {
+        if ((Test-Path -LiteralPath $file) -and ((Get-Item -LiteralPath $file).Length -gt 0)) {
+            Get-Content -LiteralPath $file | Out-Host
+        }
+    }
+    return $code
+}
+
 function Invoke-PgLifecycle([string]$Root, [int]$DbPort, [string]$User, [string]$Work) {
     $bin = Join-Path $Root 'bin'
     $initdb = Join-Path $bin 'initdb.exe'
@@ -185,11 +231,11 @@ function Invoke-PgLifecycle([string]$Root, [int]$DbPort, [string]$User, [string]
     )
 
     try {
-        & $pgCtl -D $dataDir -l $logPath -w -t 60 start
-        if ($LASTEXITCODE -ne 0) {
+        $startCode = Invoke-PgCtlFile -PgCtl $pgCtl -Mode 'start' -DataDir $dataDir -LogPath $logPath -TimeoutSec 30 -Work $Work
+        if ($startCode -ne 0) {
             Write-Warn "pg_ctl start failed; last log lines:"
             if (Test-Path -LiteralPath $logPath) { Get-Content -LiteralPath $logPath -Tail 40 | Out-Host }
-            return $LASTEXITCODE
+            return $startCode
         }
 
         $statements = @(
@@ -215,8 +261,8 @@ function Invoke-PgLifecycle([string]$Root, [int]$DbPort, [string]$User, [string]
     }
     finally {
         if (Test-Path -LiteralPath (Join-Path $dataDir 'postmaster.pid')) {
-            & $pgCtl -D $dataDir -m fast -w -t 60 stop
-            if ($LASTEXITCODE -ne 0) { Write-Warn "pg_ctl stop returned $LASTEXITCODE" }
+            $stopCode = Invoke-PgCtlFile -PgCtl $pgCtl -Mode 'stop' -DataDir $dataDir -LogPath $logPath -TimeoutSec 20 -Work $Work
+            if ($stopCode -ne 0) { Write-Warn "pg_ctl stop returned $stopCode" }
         }
     }
 }

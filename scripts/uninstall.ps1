@@ -199,6 +199,63 @@ function Invoke-NativeQuiet {
     }
 }
 
+# Quote one argument the way CommandLineToArgvW expects it.
+function Format-NativeArgument {
+    param([string]$Value)
+    if ($null -eq $Value) { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $backslashes = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq '\') {
+            $backslashes++
+            continue
+        }
+        if ($ch -eq '"') {
+            [void]$builder.Append('\', ($backslashes * 2) + 1)
+            [void]$builder.Append('"')
+        } else {
+            [void]$builder.Append('\', $backslashes)
+            [void]$builder.Append($ch)
+        }
+        $backslashes = 0
+    }
+    [void]$builder.Append('\', $backslashes * 2)
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
+# Run a daemonizing native command (pg_ctl stop) with stdout/stderr
+# redirected to temp disk files via cmd.exe, never pipes, so no detached
+# process can inherit an open pipe handle and block the caller waiting for
+# EOF. Verified on a real Win11 VM (PowerShell 5.1): Start-Process -Wait
+# (with or without -RedirectStandardOutput) waits for stream EOF too and
+# hangs; cmd.exe /c also silently refuses a quoted program path. Working
+# form: bare exe leaf + WorkingDirectory, launched without -Wait, then
+# WaitForExit with a bound. Returns the exit code (-1 on timeout).
+function Invoke-NativeNoPipe {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments
+    )
+    $outFile = Join-Path $env:TEMP ("sfoltire-" + [guid]::NewGuid().ToString('N') + '.out.log')
+    $errFile = Join-Path $env:TEMP ("sfoltire-" + [guid]::NewGuid().ToString('N') + '.err.log')
+    try {
+        $quoted = ($Arguments | ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
+        $cmdLine = '{0} {1} >"{2}" 2>"{3}"' -f (Split-Path -Leaf $FilePath), $quoted, $outFile, $errFile
+        $process = Start-Process -FilePath 'cmd.exe' -ArgumentList "/c $cmdLine" -WorkingDirectory (Split-Path -Parent $FilePath) -PassThru -WindowStyle Hidden
+        if (-not $process.WaitForExit(90000)) {
+            Write-Warn "native command timed out after 90s; killing cmd pid $($process.Id)"
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            return -1
+        }
+        return $process.ExitCode
+    } finally {
+        Remove-Item -Path $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Stop-InstalledProcess {
     param([string]$Name, [string]$ExePath)
     $stopped = $false
@@ -333,9 +390,7 @@ function Invoke-Uninstall {
     #    both the cluster marker and our pg_ctl.exe must exist.
     $pgVersion = Join-Path $paths.PgDataDir 'PG_VERSION'
     if ((Test-Path $pgVersion) -and (Test-Path $paths.PgCtl)) {
-        $code = Invoke-NativeQuiet {
-            & $paths.PgCtl stop -D $paths.PgDataDir -m fast -w -t 15
-        }
+        $code = Invoke-NativeNoPipe -FilePath $paths.PgCtl -Arguments @('stop', '-D', $paths.PgDataDir, '-m', 'fast', '-w', '-t', '15')
         if ($code -eq 0) {
             Write-Ok 'portable PostgreSQL stopped cleanly (pg_ctl stop -m fast)'
         } else {

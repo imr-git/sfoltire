@@ -520,7 +520,11 @@ mod tests {
             port: 8082,
         };
         let resolved = resolve_embedder_paths(&config, dir);
-        assert_eq!(resolved[0], "C:/Apps/sfoltire/embedder/llama-server.exe");
+        // Compare as paths, not strings: PathBuf rendering uses `\` on Windows.
+        assert_eq!(
+            Path::new(&resolved[0]),
+            dir.join("embedder").join("llama-server.exe")
+        );
         assert_eq!(resolved[1], "--model");
         assert_eq!(
             Path::new(&resolved[2]),
@@ -530,7 +534,10 @@ mod tests {
         assert_eq!(resolved[4], "127.0.0.1");
         assert_eq!(resolved[5], "--port");
         assert_eq!(resolved[6], "8082");
-        assert_eq!(resolved[7], "C:/elsewhere/other.gguf");
+        assert_eq!(
+            Path::new(&resolved[7]),
+            Path::new("C:/elsewhere/other.gguf")
+        );
         assert_eq!(
             Path::new(&resolved[8]),
             dir.parent().unwrap().join("shared").join("tokenizer.gguf")
@@ -545,7 +552,11 @@ mod tests {
             port: 8082,
         };
         let resolved = resolve_embedder_paths(&config, Path::new("D:/ignored"));
-        assert_eq!(resolved, vec!["C:/Apps/sfoltire/llama-server.exe"]);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(
+            Path::new(&resolved[0]),
+            Path::new("C:/Apps/sfoltire/llama-server.exe")
+        );
     }
 
     #[test]

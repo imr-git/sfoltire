@@ -21,8 +21,10 @@ fn repo_root() -> PathBuf {
 
 fn skip_dir(root: &Path, path: &Path, name: &str) -> bool {
     // The git-ignored top-level `assets/` holds local scratch material; the
-    // tracked `docs/assets/` (SVG/PNG) must still be scanned.
-    matches!(name, "target" | ".git" | "node_modules")
+    // tracked `docs/assets/` (SVG/PNG) must still be scanned. `.atl/` is
+    // local tooling state that ignores itself wholesale (`*` in its own
+    // .gitignore) and can never be committed.
+    matches!(name, "target" | ".git" | "node_modules" | ".atl")
         || (name == "assets" && path.parent() == Some(root))
 }
 

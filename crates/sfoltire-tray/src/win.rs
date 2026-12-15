@@ -391,7 +391,10 @@ fn start_managed_pg(exe_dir: &Path, data_dir: &Path) -> Result<bool, String> {
     if let Some(dir) = runtime.log.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
-    let output = Command::new(&runtime.pg_ctl)
+    // No pipes: stdout/stderr are null so the detached postgres.exe daemon
+    // cannot inherit an open pipe handle and block anyone waiting for EOF.
+    // pg_ctl's own diagnostics land in the -l log file.
+    let status = Command::new(&runtime.pg_ctl)
         .arg("start")
         .arg("-D")
         .arg(&runtime.pgdata)
@@ -401,19 +404,18 @@ fn start_managed_pg(exe_dir: &Path, data_dir: &Path) -> Result<bool, String> {
         .arg("-t")
         .arg("20")
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .status()
         .map_err(|e| format!("spawn {}: {e}", runtime.pg_ctl.display()))?;
-    if output.status.success() {
+    if status.success() {
         append_tray_log(&format!("managed PostgreSQL started on port {port}"));
         return Ok(true);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let last_line = stderr.lines().last().unwrap_or("").trim();
     Err(format!(
-        "pg_ctl start failed (exit {}): {} — see {}",
-        output.status.code().unwrap_or(-1),
-        last_line,
+        "pg_ctl start failed (exit {}): see {}",
+        status.code().unwrap_or(-1),
         runtime.log.display()
     ))
 }
@@ -575,7 +577,8 @@ impl Supervisor {
         if self.pg_started {
             self.pg_started = false;
             if let Some(runtime) = self.pg_runtime.take() {
-                let output = Command::new(&runtime.pg_ctl)
+                // Null stdio, no .output(): same pipe-inheritance rule as start.
+                let status = Command::new(&runtime.pg_ctl)
                     .arg("stop")
                     .arg("-D")
                     .arg(&runtime.pgdata)
@@ -585,15 +588,17 @@ impl Supervisor {
                     .arg("-t")
                     .arg("15")
                     .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-                match output {
-                    Ok(out) if out.status.success() => {
+                    .status();
+                match status {
+                    Ok(st) if st.success() => {
                         append_tray_log("managed PostgreSQL stopped cleanly (pg_ctl stop -m fast)")
                     }
-                    Ok(out) => append_tray_log(&format!(
+                    Ok(st) => append_tray_log(&format!(
                         "warning: pg_ctl stop exited {}",
-                        out.status.code().unwrap_or(-1)
+                        st.code().unwrap_or(-1)
                     )),
                     Err(e) => append_tray_log(&format!("warning: pg_ctl stop failed: {e}")),
                 }
