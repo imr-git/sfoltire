@@ -137,42 +137,55 @@ async fn require_token(State(token): State<String>, request: Request, next: Next
 
 // ── health / models ─────────────────────────────────────────────────────────
 
-async fn health(State(gw): State<Gateway>) -> Response {
-    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&gw.pool)
-        .await
-        .is_ok();
-    let cfg = gw.config();
-    let project = gw.active_default_project().await;
-    let blocks = crate::db::store::count_memory_blocks(&gw.pool, &project)
-        .await
-        .unwrap_or(-1);
-    let embeddings = crate::db::store::count_embeddings(&gw.pool, &project)
-        .await
-        .unwrap_or(-1);
-    let edges = crate::db::store::count_edges(&gw.pool, &project)
-        .await
-        .unwrap_or(-1);
+/// Hard budget for each network probe inside `/health`: a down or blackhole
+/// embedder/upstream must never stall the whole response (the tray polls
+/// this endpoint continuously with a short read timeout).
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
-    let (
-        pending_project,
-        pending_global,
-        embed_queues,
-        db_live,
-        db_size,
-        upstream_model,
-        upstream_max_ctx,
-        embed_tel,
-        syntax_counts,
-    ) = tokio::join!(
+async fn health(State(gw): State<Gateway>) -> Response {
+    let cfg = gw.config();
+    // DB liveness + project counts run concurrently with the network probes
+    // instead of serializing ahead of them.
+    let db_head = async {
+        let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(&gw.pool)
+            .await
+            .is_ok();
+        let project = gw.active_default_project().await;
+        let blocks = crate::db::store::count_memory_blocks(&gw.pool, &project)
+            .await
+            .unwrap_or(-1);
+        let embeddings = crate::db::store::count_embeddings(&gw.pool, &project)
+            .await
+            .unwrap_or(-1);
+        let edges = crate::db::store::count_edges(&gw.pool, &project)
+            .await
+            .unwrap_or(-1);
+        (db_ok, project, blocks, embeddings, edges)
+    };
+    let (db_head, upstream_model, upstream_max_ctx, embed_tel) = tokio::join!(
+        db_head,
+        tokio::time::timeout(HEALTH_PROBE_TIMEOUT, cached_upstream_model(&gw)),
+        tokio::time::timeout(HEALTH_PROBE_TIMEOUT, gw.upstream_max_ctx()),
+        tokio::time::timeout(HEALTH_PROBE_TIMEOUT, gw.embed_telemetry(false)),
+    );
+    let (db_ok, project, blocks, embeddings, edges) = db_head;
+    let upstream_model = upstream_model.unwrap_or_default();
+    let upstream_max_ctx = upstream_max_ctx.unwrap_or_default();
+    let embed_tel = embed_tel.unwrap_or_else(|_| crate::embed::EmbedderTelemetry {
+        ok: false,
+        url: cfg.embed_url.clone(),
+        requested_dim: cfg.embed_dim,
+        storage_dim: crate::embed::PG_EMBED_DIM,
+        ..Default::default()
+    });
+
+    let (pending_project, pending_global, embed_queues, db_live, db_size, syntax_counts) = tokio::join!(
         introspect::pending_embeddings(&gw.pool, &project),
         introspect::pending_embeddings_global(&gw.pool),
         introspect::embedding_queues_by_project(&gw.pool),
         introspect::cross_process_db_activity(&gw.pool),
         introspect::db_size_bytes(&gw.pool),
-        cached_upstream_model(&gw),
-        gw.upstream_max_ctx(),
-        gw.embed_telemetry(false),
         introspect::syntax_error_counts(&gw.pool, Some(&project)),
     );
     let (syntax_error_files, syntax_errors) = syntax_counts.unwrap_or((0, 0));
@@ -1219,6 +1232,21 @@ async fn chat_completions(
             req_guard.set_phase("length_rescue");
             rescue_blank_length(&gw, &body, &mut value).await;
         }
+        // The session label follows the model that actually answered. Upstreams
+        // report the served model in `model`; if they omit it, the request's
+        // model is the best available fallback.
+        let served_model = value
+            .get("model")
+            .and_then(|m| m.as_str())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| model.clone());
+        if let Err(e) =
+            crate::db::store::update_session_model(&gw.pool, session.id, &served_model).await
+        {
+            tracing::warn!(error = %e, "failed to update the session model label");
+        }
         if clean && !reasoning_off {
             strip_hanzi_from_choices(&mut value);
         }
@@ -1292,6 +1320,12 @@ async fn stream_response(
         return stream_supervised(gw, upstream, session_id, request, user_text, req_guard).await;
     }
 
+    let fallback_model = request
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
     let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
     let gateway = gw.clone();
     tokio::spawn(async move {
@@ -1300,7 +1334,7 @@ async fn stream_response(
         while let Some(chunk) = rx.recv().await {
             telemetry.feed(&chunk);
         }
-        record_stream(gateway, session_id, telemetry).await;
+        record_stream(gateway, session_id, telemetry, fallback_model).await;
     });
 
     let body = Body::from_stream(upstream.bytes_stream().map(move |item| {
@@ -1393,6 +1427,11 @@ async fn stream_supervised(
     req_guard: crate::activity::RequestGuard,
 ) -> Result<Response, GatewayError> {
     let content_type = content_type(&upstream);
+    let fallback_model = request
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
     tokio::spawn(async move {
         let active_guard = req_guard;
@@ -1596,7 +1635,7 @@ async fn stream_supervised(
             let _ = tx.send(bytes::Bytes::from(held_length_lines)).await;
         }
 
-        record_stream(gw, session_id, telemetry).await;
+        record_stream(gw, session_id, telemetry, fallback_model).await;
     });
 
     let body = Body::from_stream(
@@ -1727,10 +1766,27 @@ async fn send_or_closed(tx: &tokio::sync::mpsc::Sender<bytes::Bytes>, chunk: byt
     }
 }
 
-async fn record_stream(gateway: Gateway, session_id: Uuid, telemetry: SseTelemetry) {
+async fn record_stream(
+    gateway: Gateway,
+    session_id: Uuid,
+    telemetry: SseTelemetry,
+    fallback_model: String,
+) {
     let summary = telemetry.finish();
     if summary.content.is_empty() && summary.reasoning.is_empty() && !summary.saw_done {
         tracing::debug!(session = %session_id, "stream ended without content");
+    }
+    let served_model = summary
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .unwrap_or(fallback_model);
+    if let Err(e) =
+        crate::db::store::update_session_model(&gateway.pool, session_id, &served_model).await
+    {
+        tracing::warn!(error = %e, "failed to update the session model label");
     }
     if let Err(e) = gateway
         .record_assistant_turn(

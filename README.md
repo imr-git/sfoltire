@@ -31,27 +31,9 @@ Measured on an RTX 3090 (24 GB) with Qwen4-35B-A3B (TabbyAPI EXL3, 131K ctx) and
 
 ### 👉 [**Open the interactive benchmark dossier**](https://jonidimo.github.io/sfoltire/) — trilingual, dark/light, zero external CDNs
 
-## Architecture
-
-```mermaid
-flowchart LR
-  A["Coding Agent<br/>(Pi / OpenCode / Hermes)"] --> G["sfoltire Gateway<br/>:8083"]
-  subgraph S["sfoltire"]
-    direction TB
-    G --> R["Prefix-Safe ReFold"]
-    G --> T["Epistemic Truth Ledger"]
-    G --> H["4-Leg Hybrid Search<br/>PostgreSQL 17 + pgvector"]
-    G --> M["Media Normalizer"]
-  end
-  R --> L["Local LLM<br/>(TabbyAPI / llama.cpp / LM Studio / Ollama)"]
-  T --> L
-  H --> L
-  M --> L
-```
-
 ## Quickstart (installer, Docker, or native binary)
 
-**Windows 10 / 11 / LTSC (PowerShell)** - the installer detects Docker/WSL, PostgreSQL, local LLM ports and coding harnesses, verifies the release SHA-256, and offers a numbered menu (native binary + tray, Docker stack, harness integration, LTSC WSL2 helper):
+**Windows 10 / 11 / LTSC (PowerShell)** - the installer detects Docker/WSL, PostgreSQL, local LLM ports and coding harnesses, verifies the release SHA-256, and offers a numbered menu (Docker stack first on builds that can run Docker Desktop - it includes PostgreSQL 17 + pgvector; native binary + tray only where Docker is unavailable or a database already exists, harness integration, local embedder picker, install-missing-tools, and the WSL2 + Docker Engine helper on builds that cannot run Docker Desktop). Every menu and prompt accepts `b` to go back:
 
 ```powershell
 irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex
@@ -65,7 +47,7 @@ notepad install.ps1
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-**Linux / macOS** - same menu (native binary in `~/.local/bin`, Docker stack, harness integration):
+**Linux / macOS** - same menu (Docker stack first, then the native binary in `~/.local/bin`, harness integration):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh | bash
@@ -193,7 +175,7 @@ crates/sfoltire-gateway/         Pure-Rust TLS (rustls, zero OpenSSL) gateway + 
   bench.rs  config.rs  settings.rs  activity.rs  service.rs  error.rs  main.rs
   integrate.rs                   Harness auto-detection + MCP/Agent Skill merge (JSON/JSONC)
 scripts/install.sh               Interactive Linux/macOS installer (binary, Docker, harnesses)
-scripts/install.ps1              Interactive Windows 10/11/LTSC installer (+ WSL2 helper)
+scripts/install.ps1              Interactive Windows 10/11 LTSC installer (+ WSL2 helper)
 docs/index.html                  Single-file trilingual RTX 3090 benchmark dossier
 ```
 
@@ -225,7 +207,7 @@ cargo build --release --workspace
 ./target/release/sfoltire serve --watch . --project myproject
 ```
 
-### Option C — Windows without Docker (Windows 10 LTSC / native `.exe`)
+### Option C — Windows without Docker (Windows 10/11 LTSC / native `.exe`)
 
 Docker Desktop now requires Windows 10 22H2 (build 19045) or Windows 11 23H2+, so on **Windows 10 LTSC 2021** (`21H2`, build `19044`) the installer stops with *"We've detected that you have an incompatible version of Windows"*. LTSC 2021 has no 22H2 feature update. You can still run everything natively:
 
@@ -285,7 +267,7 @@ sfoltire integrate --uninstall               # remove only the sfoltire entries
 
 It detects OpenCode, Claude Code, Pi, Hermes, Antigravity and Cursor in their standard config directories, installs the portable Agent Skill at `~/.agents/skills/sfoltire/SKILL.md` for pi/opencode (the same `skills/sfoltire/SKILL.md` shipped in this repo, embedded in the binary), and merges the `sfoltire` MCP server (`sfoltire mcp`) into each harness config without clobbering other providers or MCP servers. Every modified file is backed up to `<file>.bak` first; the edit is surgical — only the `sfoltire` entry is added or refreshed, so comments, unrelated keys, formatting and any extra fields already inside that entry (`environment`, `timeout`, ...) are preserved. For Pi it prints the `http://127.0.0.1:8083/v1` provider snippet (plus the `sfoltire query` CLI fallback), and for Hermes it prints a non-destructive YAML snippet that routes it through sfoltire and raises/disables Hermes' internal compaction so the two compressors do not fight. `--dry-run` previews, `--uninstall` removes only the sfoltire entries, and it never prompts when stdin is not a TTY.
 
-> **Windows 10 LTSC + Docker:** Docker Desktop does not install on LTSC 2021. Use WSL2 with Docker Engine inside the distro (run `docker compose up -d` from the mounted repo), or the native `.exe` path above. `scripts/install.ps1` option `[4]` automates the WSL2 + Ubuntu 24.04 + Docker Engine setup.
+> **Windows 10/11 LTSC + Docker:** Docker Desktop does not install on LTSC 2021. Use WSL2 with Docker Engine inside the distro (run `docker compose up -d` from the mounted repo), or the native `.exe` path above. `scripts/install.ps1` option `[6]` (only shown on builds that cannot run Docker Desktop: Windows 10 before 22H2, Windows 11 before 23H2) automates the WSL2 + Ubuntu 24.04 + Docker Engine setup.
 
 ---
 

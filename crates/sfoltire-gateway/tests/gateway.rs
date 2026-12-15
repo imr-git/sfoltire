@@ -943,6 +943,108 @@ async fn proxy_non_streaming_keeps_response_and_strips_nothing(pool: PgPool) {
     assert_eq!(cached, Some(6));
 }
 
+/// Echo the requested model back in the response so the test can distinguish
+/// the served model from the request model. The `beta` turn deliberately omits
+/// `model` to exercise the request-body fallback.
+struct SessionModelEcho;
+
+impl Respond for SessionModelEcho {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        let requested = body["model"].as_str().unwrap_or("unknown");
+        let mut response = serde_json::json!({
+            "model": format!("{requested}-served"),
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": format!("answer from {requested}")
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        if requested == "beta" {
+            response.as_object_mut().unwrap().remove("model");
+        }
+        ResponseTemplate::new(200).set_body_json(response)
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn session_model_follows_the_served_model_across_turns(pool: PgPool) {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(SessionModelEcho)
+        .mount(&mock)
+        .await;
+
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", mock.uri()),
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = sfoltire_gateway::proxy::router(gw.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let first = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "alpha",
+            "messages": [{ "role": "user", "content": "first turn" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let first_body: serde_json::Value = first.json().await.unwrap();
+    assert_eq!(first_body["model"], "alpha-served");
+
+    let (session_id, model): (uuid::Uuid, String) =
+        sqlx::query_as("SELECT id, model FROM sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(model, "alpha-served");
+
+    let second = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "beta",
+            "messages": [
+                { "role": "user", "content": "first turn" },
+                { "role": "assistant", "content": "answer from alpha" },
+                { "role": "user", "content": "second turn" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+
+    let (same_session, model): (uuid::Uuid, String) =
+        sqlx::query_as("SELECT id, model FROM sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        same_session, session_id,
+        "second turn must reuse the session"
+    );
+    assert_eq!(
+        model, "beta",
+        "when the upstream omits `model`, the request model becomes the label"
+    );
+}
+
 // ── Stage 2: incremental indexing ───────────────────────────────────────────
 
 #[sqlx::test(migrations = "../../migrations")]

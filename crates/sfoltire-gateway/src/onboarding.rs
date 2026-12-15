@@ -511,107 +511,333 @@ pub async fn run_doctor(cfg: &Config) -> i32 {
 
 // ── init wizard ────────────────────────────────────────────────────────────
 
-fn prompt_line(prompt: &str, default: &str) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitStep {
+    Topology,
+    LanHost,
+    DatabaseUrl,
+    UpstreamUrl,
+    EmbedUrl,
+    Project,
+    ApiToken,
+    ConfirmOverwrite,
+}
+
+#[derive(Debug, Clone)]
+struct WizardDefaults {
+    database_url: String,
+    upstream_url: String,
+    embed_url: String,
+    project: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WizardProgress {
+    Advanced,
+    Invalid(&'static str),
+    Back,
+    Cancel,
+    Aborted,
+    Complete,
+}
+
+/// Explicit step-index wizard. The step list is derived from the selected
+/// topology, so `b` at the first prompt of a topology returns to the topology
+/// selector and the next forward walk follows the new branch.
+#[derive(Debug, Clone)]
+struct InitWizard {
+    defaults: WizardDefaults,
+    topology: Option<Topology>,
+    lan_host: String,
+    database_url: String,
+    upstream_url: String,
+    embed_url: String,
+    project: String,
+    api_token: String,
+    overwrite_required: bool,
+    overwrite_confirmed: bool,
+    cursor: usize,
+}
+
+impl InitWizard {
+    fn new(defaults: WizardDefaults, overwrite_required: bool) -> Self {
+        Self {
+            database_url: defaults.database_url.clone(),
+            upstream_url: defaults.upstream_url.clone(),
+            embed_url: defaults.embed_url.clone(),
+            project: defaults.project.clone(),
+            defaults,
+            topology: None,
+            lan_host: String::new(),
+            api_token: String::new(),
+            overwrite_required,
+            overwrite_confirmed: false,
+            cursor: 0,
+        }
+    }
+
+    fn steps(&self) -> Vec<InitStep> {
+        let mut steps = vec![InitStep::Topology];
+        if self.topology == Some(Topology::ThinLanClient) {
+            steps.push(InitStep::LanHost);
+        }
+        steps.push(InitStep::DatabaseUrl);
+        steps.push(InitStep::UpstreamUrl);
+        if self.topology != Some(Topology::MinimalNoEmbedder) {
+            steps.push(InitStep::EmbedUrl);
+        }
+        steps.push(InitStep::Project);
+        steps.push(InitStep::ApiToken);
+        if self.overwrite_required {
+            steps.push(InitStep::ConfirmOverwrite);
+        }
+        steps
+    }
+
+    fn current_step(&self) -> Option<InitStep> {
+        self.steps().get(self.cursor).copied()
+    }
+
+    fn is_complete(&self) -> bool {
+        self.cursor >= self.steps().len()
+    }
+
+    fn back(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        self.cursor -= 1;
+        true
+    }
+
+    /// Rewind from the post-write `migrate` prompt. The overwrite confirmation
+    /// is dropped after it has been answered so going back lands on the last
+    /// data prompt (normally the API token) instead of re-asking it.
+    fn back_from_completion(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        if self.overwrite_required && self.overwrite_confirmed {
+            self.overwrite_required = false;
+        }
+        let len = self.steps().len();
+        if len == 0 {
+            return false;
+        }
+        self.cursor = len.saturating_sub(1);
+        true
+    }
+
+    fn topology_default(&self) -> &'static str {
+        match self.topology.unwrap_or(Topology::AllInOneLocal) {
+            Topology::AllInOneLocal => "1",
+            Topology::LocalMemoryLanLlm => "2",
+            Topology::ThinLanClient => "3",
+            Topology::MinimalNoEmbedder => "4",
+        }
+    }
+
+    fn prompt_and_default(&self, step: InitStep) -> (&'static str, String) {
+        match step {
+            InitStep::Topology => ("Topology", self.topology_default().to_string()),
+            InitStep::LanHost => ("LAN server host/IP", self.lan_host.clone()),
+            InitStep::DatabaseUrl => ("DATABASE_URL", self.database_url.clone()),
+            InitStep::UpstreamUrl => {
+                if self.topology == Some(Topology::LocalMemoryLanLlm) {
+                    ("LAN LLM base URL (http://<LAN-IP>:8080/v1)", String::new())
+                } else {
+                    ("SFOLTIRE_UPSTREAM", self.upstream_url.clone())
+                }
+            }
+            InitStep::EmbedUrl => ("SFOLTIRE_EMBED_URL", self.embed_url.clone()),
+            InitStep::Project => ("SFOLTIRE_PROJECT", self.project.clone()),
+            InitStep::ApiToken => (
+                "SFOLTIRE_API_TOKEN (optional, empty for loopback)",
+                String::new(),
+            ),
+            InitStep::ConfirmOverwrite => (
+                ".env exists: back it up to .env.bak and continue?",
+                "n".to_string(),
+            ),
+        }
+    }
+
+    /// Center the LAN-derived defaults on the host the user just typed, but
+    /// keep values that were already customized on a previous pass.
+    fn apply_lan_host(&mut self, host: &str) {
+        let host = host.trim();
+        if host.is_empty() {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.lan_host, host.to_string());
+        let old_db = if previous.is_empty() {
+            self.defaults.database_url.clone()
+        } else {
+            format!("postgres://sfoltire:CHANGE_ME@{previous}:5433/sfoltire")
+        };
+        let old_upstream = if previous.is_empty() {
+            self.defaults.upstream_url.clone()
+        } else {
+            format!("http://{previous}:8080/v1")
+        };
+        let old_embed = if previous.is_empty() {
+            self.defaults.embed_url.clone()
+        } else {
+            format!("http://{previous}:8082")
+        };
+        if self.database_url == old_db {
+            self.database_url = format!("postgres://sfoltire:CHANGE_ME@{host}:5433/sfoltire");
+        }
+        if self.upstream_url == old_upstream {
+            self.upstream_url = format!("http://{host}:8080/v1");
+        }
+        if self.embed_url == old_embed {
+            self.embed_url = format!("http://{host}:8082");
+        }
+    }
+
+    fn input(&mut self, raw: &str) -> WizardProgress {
+        let Some(step) = self.current_step() else {
+            return WizardProgress::Complete;
+        };
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "b" | "back" => {
+                self.back();
+                return WizardProgress::Back;
+            }
+            "q" | "quit" => return WizardProgress::Cancel,
+            _ => {}
+        }
+        match step {
+            InitStep::Topology => {
+                let value = if trimmed.is_empty() {
+                    self.topology_default()
+                } else {
+                    trimmed
+                };
+                self.topology = match value {
+                    "1" => Some(Topology::AllInOneLocal),
+                    "2" => Some(Topology::LocalMemoryLanLlm),
+                    "3" => Some(Topology::ThinLanClient),
+                    "4" => Some(Topology::MinimalNoEmbedder),
+                    _ => return WizardProgress::Invalid("choose 1-4"),
+                };
+            }
+            InitStep::LanHost => {
+                if trimmed.is_empty() {
+                    return WizardProgress::Invalid("the server host/IP is required");
+                }
+                self.apply_lan_host(trimmed);
+            }
+            InitStep::DatabaseUrl => {
+                if !trimmed.is_empty() {
+                    self.database_url = trimmed.to_string();
+                }
+            }
+            InitStep::UpstreamUrl => {
+                if trimmed.is_empty() {
+                    if self.topology == Some(Topology::LocalMemoryLanLlm) {
+                        return WizardProgress::Invalid("the LAN LLM base URL is required");
+                    }
+                } else {
+                    self.upstream_url = trimmed.to_string();
+                }
+            }
+            InitStep::EmbedUrl => {
+                if !trimmed.is_empty() {
+                    self.embed_url = trimmed.to_string();
+                }
+            }
+            InitStep::Project => {
+                if !trimmed.is_empty() {
+                    self.project = trimmed.to_string();
+                }
+            }
+            InitStep::ApiToken => {
+                if !trimmed.is_empty() {
+                    self.api_token = trimmed.to_string();
+                }
+            }
+            InitStep::ConfirmOverwrite => match trimmed.to_ascii_lowercase().as_str() {
+                "y" | "yes" => self.overwrite_confirmed = true,
+                "" | "n" | "no" => return WizardProgress::Aborted,
+                _ => return WizardProgress::Invalid("answer y or n"),
+            },
+        }
+        self.cursor += 1;
+        if self.is_complete() {
+            WizardProgress::Complete
+        } else {
+            WizardProgress::Advanced
+        }
+    }
+
+    fn answers(&self) -> Option<Answers> {
+        let topology = self.topology?;
+        let embed_disabled = topology == Topology::MinimalNoEmbedder;
+        Some(Answers {
+            topology,
+            database_url: self.database_url.clone(),
+            upstream_url: self.upstream_url.clone(),
+            embed_url: if embed_disabled {
+                String::new()
+            } else {
+                self.embed_url.clone()
+            },
+            embed_disabled,
+            project: self.project.clone(),
+            api_token: self.api_token.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PromptNav {
+    Value(String),
+    Back,
+    Quit,
+}
+
+fn classify_prompt_line(value: &str, default: &str) -> PromptNav {
+    let value = value.trim();
+    match value.to_ascii_lowercase().as_str() {
+        "b" | "back" => PromptNav::Back,
+        "q" | "quit" => PromptNav::Quit,
+        "" => PromptNav::Value(default.to_string()),
+        _ => PromptNav::Value(value.to_string()),
+    }
+}
+
+fn prompt_line_from_reader<R: BufRead>(reader: &mut R, default: &str) -> PromptNav {
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        // EOF (Ctrl-D on a TTY, closed input) or a read error cancels the
+        // wizard instead of replaying every remaining prompt with defaults
+        // until it writes .env unasked.
+        Ok(0) | Err(_) => PromptNav::Quit,
+        Ok(_) => classify_prompt_line(&line, default),
+    }
+}
+
+fn prompt_line_raw(prompt: &str, default: &str) -> PromptNav {
     if default.is_empty() {
         print!("{prompt}: ");
     } else {
         print!("{prompt} [{default}]: ");
     }
     let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    if std::io::stdin().lock().read_line(&mut line).is_err() {
-        return default.to_string();
-    }
-    let value = line.trim();
-    if value.is_empty() {
-        default.to_string()
-    } else {
-        value.to_string()
-    }
+    let mut stdin = std::io::stdin().lock();
+    prompt_line_from_reader(&mut stdin, default)
 }
 
-fn prompt_required(prompt: &str) -> String {
-    loop {
-        let value = prompt_line(prompt, "");
-        if !value.is_empty() {
-            return value;
-        }
-        println!("  this value is required");
-    }
-}
-
-fn confirm(prompt: &str) -> bool {
-    matches!(
-        prompt_line(prompt, "n").to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    )
-}
-
-fn prompt_topology() -> Topology {
-    loop {
-        println!();
-        println!("Choose a topology:");
-        println!("  1) All-in-One Local          Postgres + embedder + LLM on this machine");
-        println!("  2) Local Memory + LAN LLM    local Postgres + embedder, LLM on the LAN");
-        println!("  3) Thin LAN Client           Postgres + embedder + LLM all on a LAN host");
-        println!("  4) Minimal / No-Embedder     local Postgres + LLM, vector leg disabled");
-        match prompt_line("Topology", "1").as_str() {
-            "1" => return Topology::AllInOneLocal,
-            "2" => return Topology::LocalMemoryLanLlm,
-            "3" => return Topology::ThinLanClient,
-            "4" => return Topology::MinimalNoEmbedder,
-            other => println!("  choose 1-4 (got {other})"),
-        }
-    }
-}
-
-fn gather_answers(cfg: &Config, detected: &DetectedEnv, topology: Topology) -> Answers {
-    let detected_llm = detected.upstream_ports.first().copied().unwrap_or(8080);
-    let local_upstream = format!("http://127.0.0.1:{detected_llm}/v1");
-    let local_embed = "http://127.0.0.1:8082".to_string();
-
-    let (database_url, upstream_url, embed_url, embed_disabled) = match topology {
-        Topology::AllInOneLocal => (
-            prompt_line("DATABASE_URL", &cfg.database_url),
-            prompt_line("SFOLTIRE_UPSTREAM", &local_upstream),
-            prompt_line("SFOLTIRE_EMBED_URL", &local_embed),
-            false,
-        ),
-        Topology::LocalMemoryLanLlm => (
-            prompt_line("DATABASE_URL", &cfg.database_url),
-            prompt_required("LAN LLM base URL (http://<LAN-IP>:8080/v1)"),
-            prompt_line("SFOLTIRE_EMBED_URL", &local_embed),
-            false,
-        ),
-        Topology::ThinLanClient => {
-            let host = prompt_required("LAN server host/IP");
-            (
-                prompt_line(
-                    "DATABASE_URL",
-                    &format!("postgres://sfoltire:CHANGE_ME@{host}:5433/sfoltire"),
-                ),
-                prompt_line("SFOLTIRE_UPSTREAM", &format!("http://{host}:8080/v1")),
-                prompt_line("SFOLTIRE_EMBED_URL", &format!("http://{host}:8082")),
-                false,
-            )
-        }
-        Topology::MinimalNoEmbedder => (
-            prompt_line("DATABASE_URL", &cfg.database_url),
-            prompt_line("SFOLTIRE_UPSTREAM", &local_upstream),
-            String::new(),
-            true,
-        ),
-    };
-
-    Answers {
-        topology,
-        database_url,
-        upstream_url,
-        embed_url,
-        embed_disabled,
-        project: prompt_line("SFOLTIRE_PROJECT", &cfg.project),
-        api_token: prompt_line("SFOLTIRE_API_TOKEN (optional, empty for loopback)", ""),
-    }
+fn print_topology_menu() {
+    println!();
+    println!("Choose a topology:");
+    println!("  1) All-in-One Local          Postgres + embedder + LLM on this machine");
+    println!("  2) Local Memory + LAN LLM    local Postgres + embedder, LLM on the LAN");
+    println!("  3) Thin LAN Client           Postgres + embedder + LLM all on a LAN host");
+    println!("  4) Minimal / No-Embedder     local Postgres + LLM, vector leg disabled");
 }
 
 async fn probe_url_tcp(url: &str) -> Result<(), String> {
@@ -644,12 +870,28 @@ fn write_env_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
         .unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(".env.tmp.{}", std::process::id()));
     {
-        let mut file = std::fs::File::create(&tmp)?;
+        // .env holds the database password and the optional API token:
+        // create it owner-only on Unix instead of relying on the umask.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
     }
     if path.exists() {
-        std::fs::rename(path, path.with_extension("bak"))?;
+        let backup = path.with_extension("bak");
+        if !backup.exists() {
+            std::fs::rename(path, &backup)?;
+        } else {
+            // Never clobber the first real backup: keep `.env.bak` intact and
+            // replace only the current `.env` (it is already recoverable).
+            std::fs::remove_file(path)?;
+        }
     }
     std::fs::rename(&tmp, path)
 }
@@ -675,48 +917,112 @@ pub async fn run_init(cfg: &Config, force: bool) -> i32 {
         detected.upstream_ports
     );
 
-    let topology = prompt_topology();
-    let answers = gather_answers(cfg, &detected, topology);
+    println!("type 'b' to go back, 'q' to quit");
 
     let env_path = Path::new(".env");
-    if env_path.exists()
-        && !force
-        && !confirm(".env exists: back it up to .env.bak and continue? [y/N]")
-    {
-        println!("aborted: .env left untouched");
-        return 1;
-    }
+    let overwrite_required = env_path.exists() && !force;
+    let defaults = WizardDefaults {
+        database_url: cfg.database_url.clone(),
+        upstream_url: format!(
+            "http://127.0.0.1:{}/v1",
+            detected.upstream_ports.first().copied().unwrap_or(8080)
+        ),
+        embed_url: "http://127.0.0.1:8082".to_string(),
+        project: cfg.project.clone(),
+    };
+    let mut wizard = InitWizard::new(defaults, overwrite_required);
 
-    match store::probe_database_host(&answers.database_url).await {
-        Ok(()) => println!("database host reachable"),
-        Err(reason) => println!("warning: {reason}"),
-    }
-    if !answers.embed_disabled {
-        match probe_url_tcp(&answers.embed_url).await {
-            Ok(()) => println!("embedder host reachable"),
-            Err(reason) => println!("warning: embedder: {reason}"),
+    loop {
+        while let Some(step) = wizard.current_step() {
+            if step == InitStep::Topology {
+                print_topology_menu();
+            }
+            let (label, default) = wizard.prompt_and_default(step);
+            let value = match prompt_line_raw(label, &default) {
+                PromptNav::Back => {
+                    if wizard.back() {
+                        continue;
+                    }
+                    println!("  already at the first step");
+                    continue;
+                }
+                PromptNav::Quit => {
+                    println!("canceled: no changes written");
+                    return 0;
+                }
+                PromptNav::Value(value) => value,
+            };
+            match wizard.input(&value) {
+                WizardProgress::Advanced | WizardProgress::Complete => {}
+                WizardProgress::Invalid(reason) => println!("  {reason}"),
+                WizardProgress::Back => {}
+                WizardProgress::Cancel => {
+                    println!("canceled: no changes written");
+                    return 0;
+                }
+                WizardProgress::Aborted => {
+                    println!("aborted: .env left untouched");
+                    return 1;
+                }
+            }
         }
-    }
-    match probe_url_tcp(&answers.upstream_url).await {
-        Ok(()) => println!("upstream LLM host reachable"),
-        Err(reason) => println!("warning: upstream: {reason}"),
-    }
 
-    let rendered = render_env(&answers, &detected);
-    if let Err(e) = write_env_atomic(env_path, &rendered) {
-        eprintln!("could not write {}: {e}", env_path.display());
-        return 1;
-    }
-    println!("wrote {} ({})", env_path.display(), topology.label());
+        let Some(answers) = wizard.answers() else {
+            eprintln!("internal error: the wizard completed without a topology");
+            return 1;
+        };
 
-    if confirm("Run `sfoltire migrate` now? [y/N]") {
-        match store::connect(&answers.database_url, 2).await {
-            Ok(pool) => match store::migrate(&pool).await {
-                Ok(()) => println!("migrations applied"),
-                Err(e) => eprintln!("migrations failed: {e}"),
-            },
-            Err(e) => eprintln!("migrations skipped: {e}"),
+        match store::probe_database_host(&answers.database_url).await {
+            Ok(()) => println!("database host reachable"),
+            Err(reason) => println!("warning: {reason}"),
         }
+        if !answers.embed_disabled {
+            match probe_url_tcp(&answers.embed_url).await {
+                Ok(()) => println!("embedder host reachable"),
+                Err(reason) => println!("warning: embedder: {reason}"),
+            }
+        }
+        match probe_url_tcp(&answers.upstream_url).await {
+            Ok(()) => println!("upstream LLM host reachable"),
+            Err(reason) => println!("warning: upstream: {reason}"),
+        }
+
+        let rendered = render_env(&answers, &detected);
+        if let Err(e) = write_env_atomic(env_path, &rendered) {
+            eprintln!("could not write {}: {e}", env_path.display());
+            return 1;
+        }
+        println!(
+            "wrote {} ({})",
+            env_path.display(),
+            answers.topology.label()
+        );
+
+        match prompt_line_raw("Run `sfoltire migrate` now? [y/N]", "") {
+            PromptNav::Quit => {
+                println!("migrations skipped");
+                return 0;
+            }
+            PromptNav::Back => {
+                if wizard.back_from_completion() {
+                    continue;
+                }
+                println!("  already at the first step");
+                continue;
+            }
+            PromptNav::Value(value) => {
+                if matches!(value.to_ascii_lowercase().as_str(), "y" | "yes") {
+                    match store::connect(&answers.database_url, 2).await {
+                        Ok(pool) => match store::migrate(&pool).await {
+                            Ok(()) => println!("migrations applied"),
+                            Err(e) => eprintln!("migrations failed: {e}"),
+                        },
+                        Err(e) => eprintln!("migrations skipped: {e}"),
+                    }
+                }
+            }
+        }
+        break;
     }
 
     println!("next: sfoltire serve");
@@ -807,5 +1113,208 @@ mod tests {
         answers.api_token = "token-value".to_string();
         let with = render_env(&answers, &DetectedEnv::default());
         assert!(with.contains("SFOLTIRE_API_TOKEN=token-value"));
+    }
+
+    fn wizard(overwrite_required: bool) -> InitWizard {
+        InitWizard::new(
+            WizardDefaults {
+                database_url: "postgres://sfoltire:CHANGE_ME@127.0.0.1:5433/sfoltire".to_string(),
+                upstream_url: "http://127.0.0.1:8080/v1".to_string(),
+                embed_url: "http://127.0.0.1:8082".to_string(),
+                project: "sfoltire".to_string(),
+            },
+            overwrite_required,
+        )
+    }
+
+    fn walk_to_overwrite(wizard: &mut InitWizard) {
+        assert_eq!(wizard.input("1"), WizardProgress::Advanced);
+        assert_eq!(wizard.input(""), WizardProgress::Advanced);
+        assert_eq!(wizard.input(""), WizardProgress::Advanced);
+        assert_eq!(wizard.input(""), WizardProgress::Advanced);
+        assert_eq!(wizard.input(""), WizardProgress::Advanced);
+        assert_eq!(wizard.input(""), WizardProgress::Advanced);
+        assert_eq!(wizard.current_step(), Some(InitStep::ConfirmOverwrite));
+    }
+
+    #[test]
+    fn back_from_thin_lan_host_returns_to_topology() {
+        let mut wizard = wizard(false);
+        assert_eq!(wizard.current_step(), Some(InitStep::Topology));
+        assert_eq!(wizard.input("3"), WizardProgress::Advanced);
+        assert_eq!(wizard.current_step(), Some(InitStep::LanHost));
+        assert_eq!(wizard.input("b"), WizardProgress::Back);
+        assert_eq!(wizard.current_step(), Some(InitStep::Topology));
+    }
+
+    #[test]
+    fn back_from_database_returns_to_topology_for_all_in_one() {
+        let mut wizard = wizard(false);
+        assert_eq!(wizard.input("1"), WizardProgress::Advanced);
+        assert_eq!(wizard.current_step(), Some(InitStep::DatabaseUrl));
+        assert_eq!(wizard.input("back"), WizardProgress::Back);
+        assert_eq!(wizard.current_step(), Some(InitStep::Topology));
+    }
+
+    #[test]
+    fn required_lan_llm_url_keeps_the_step() {
+        let mut wizard = wizard(false);
+        assert_eq!(wizard.input("2"), WizardProgress::Advanced);
+        assert_eq!(wizard.current_step(), Some(InitStep::DatabaseUrl));
+        assert_eq!(wizard.input("db"), WizardProgress::Advanced);
+        assert_eq!(wizard.current_step(), Some(InitStep::UpstreamUrl));
+        assert_eq!(
+            wizard.input(""),
+            WizardProgress::Invalid("the LAN LLM base URL is required")
+        );
+        assert_eq!(wizard.current_step(), Some(InitStep::UpstreamUrl));
+        assert_eq!(
+            wizard.input("http://lan-host:8080/v1"),
+            WizardProgress::Advanced
+        );
+        assert_eq!(wizard.current_step(), Some(InitStep::EmbedUrl));
+    }
+
+    #[test]
+    fn quit_cancels_without_completing_or_producing_answers() {
+        let mut wizard = wizard(false);
+        assert_eq!(wizard.input("q"), WizardProgress::Cancel);
+        assert!(!wizard.is_complete());
+        assert!(wizard.answers().is_none());
+    }
+
+    #[test]
+    fn full_walk_collects_answers_and_can_step_back() {
+        let mut wizard = wizard(false);
+        assert_eq!(wizard.input("1"), WizardProgress::Advanced);
+        assert_eq!(wizard.input("db"), WizardProgress::Advanced);
+        assert_eq!(wizard.input("up"), WizardProgress::Advanced);
+        assert_eq!(wizard.input("emb"), WizardProgress::Advanced);
+        assert_eq!(wizard.input("proj"), WizardProgress::Advanced);
+        assert_eq!(wizard.input("tok"), WizardProgress::Complete);
+        assert!(wizard.is_complete());
+
+        let answers = wizard.answers().unwrap();
+        assert_eq!(answers.database_url, "db");
+        assert_eq!(answers.upstream_url, "up");
+        assert_eq!(answers.embed_url, "emb");
+        assert_eq!(answers.project, "proj");
+        assert_eq!(answers.api_token, "tok");
+
+        assert!(wizard.back());
+        assert_eq!(wizard.current_step(), Some(InitStep::ApiToken));
+        assert_eq!(wizard.input("tok2"), WizardProgress::Complete);
+        assert_eq!(wizard.answers().unwrap().api_token, "tok2");
+    }
+
+    #[test]
+    fn thin_client_lan_host_updates_the_derived_defaults() {
+        let mut wizard = wizard(false);
+        assert_eq!(wizard.input("3"), WizardProgress::Advanced);
+        assert_eq!(wizard.input("lan-host"), WizardProgress::Advanced);
+        assert_eq!(wizard.current_step(), Some(InitStep::DatabaseUrl));
+        let answers = {
+            // Walk the remaining defaults; the host-derived values must be used.
+            for _ in 0..4 {
+                assert_eq!(wizard.input(""), WizardProgress::Advanced);
+            }
+            assert_eq!(wizard.input(""), WizardProgress::Complete);
+            wizard.answers().unwrap()
+        };
+        assert_eq!(
+            answers.database_url,
+            "postgres://sfoltire:CHANGE_ME@lan-host:5433/sfoltire"
+        );
+        assert_eq!(answers.upstream_url, "http://lan-host:8080/v1");
+        assert_eq!(answers.embed_url, "http://lan-host:8082");
+    }
+
+    #[test]
+    fn overwrite_confirmation_can_go_back_abort_or_confirm() {
+        let mut wizard = wizard(true);
+        walk_to_overwrite(&mut wizard);
+        assert_eq!(wizard.input("b"), WizardProgress::Back);
+        assert_eq!(wizard.current_step(), Some(InitStep::ApiToken));
+        assert_eq!(wizard.input("tok"), WizardProgress::Advanced);
+        assert_eq!(wizard.current_step(), Some(InitStep::ConfirmOverwrite));
+        assert_eq!(wizard.input("n"), WizardProgress::Aborted);
+        assert!(!wizard.is_complete());
+        assert_eq!(wizard.input("y"), WizardProgress::Complete);
+        assert!(wizard.is_complete());
+    }
+
+    #[test]
+    fn back_from_migrate_prompt_lands_on_the_last_data_prompt() {
+        let mut wizard = wizard(true);
+        walk_to_overwrite(&mut wizard);
+        assert_eq!(wizard.input("y"), WizardProgress::Complete);
+        assert!(wizard.back_from_completion());
+        assert_eq!(wizard.current_step(), Some(InitStep::ApiToken));
+        assert!(!wizard.overwrite_required);
+    }
+
+    #[test]
+    fn write_env_atomic_never_clobbers_the_first_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "sfoltire-init-test-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("unnamed")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        std::fs::write(&path, "ORIGINAL=1\n").unwrap();
+
+        write_env_atomic(&path, "FIRST=1\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".env.bak")).unwrap(),
+            "ORIGINAL=1\n"
+        );
+
+        write_env_atomic(&path, "SECOND=1\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".env.bak")).unwrap(),
+            "ORIGINAL=1\n",
+            "a second write must preserve the original backup"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "SECOND=1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_eof_cancels_instead_of_replaying_defaults() {
+        let mut empty: &[u8] = b"";
+        assert_eq!(
+            prompt_line_from_reader(&mut empty, "default"),
+            PromptNav::Quit
+        );
+        // A final answer without a trailing newline still counts as input.
+        let mut back: &[u8] = b"b";
+        assert_eq!(prompt_line_from_reader(&mut back, "x"), PromptNav::Back);
+        let mut blank: &[u8] = b"\n";
+        assert_eq!(
+            prompt_line_from_reader(&mut blank, "fallback"),
+            PromptNav::Value("fallback".to_string())
+        );
+        let mut quit: &[u8] = b"q\n";
+        assert_eq!(prompt_line_from_reader(&mut quit, "x"), PromptNav::Quit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_env_atomic_creates_owner_only_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("sfoltire-init-perm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+
+        write_env_atomic(&path, "SECRET=1\n").unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

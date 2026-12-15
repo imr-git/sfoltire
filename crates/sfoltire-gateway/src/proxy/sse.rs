@@ -20,6 +20,7 @@ pub struct SseTelemetry {
     reasoning: String,
     usage: Option<Value>,
     timings: Option<Value>,
+    model: Option<String>,
     saw_tool_calls: bool,
     tool_calls: Vec<(String, String)>,
     finish_reason: Option<String>,
@@ -33,6 +34,7 @@ pub struct SseSummary {
     pub content: String,
     pub reasoning: String,
     pub usage: UsageReport,
+    pub model: Option<String>,
     pub saw_done: bool,
     pub bytes: usize,
     pub chunks: usize,
@@ -132,6 +134,14 @@ impl SseTelemetry {
             if !timings.is_null() {
                 self.timings = Some(timings.clone());
             }
+        }
+        if let Some(model) = value
+            .get("model")
+            .and_then(|m| m.as_str())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            self.model = Some(model.to_string());
         }
 
         let Some(choices) = value.get("choices").and_then(|c| c.as_array()) else {
@@ -235,6 +245,7 @@ impl SseTelemetry {
             content,
             reasoning: self.reasoning,
             usage,
+            model: self.model,
             saw_done: self.saw_done,
             bytes: self.bytes,
             chunks: self.chunks,
@@ -415,6 +426,16 @@ mod tests {
         tel.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\r\n");
         let summary = tel.finish();
         assert_eq!(summary.content, "ok");
+    }
+
+    #[test]
+    fn captures_the_upstream_model_from_stream_chunks() {
+        let mut tel = SseTelemetry::new();
+        tel.feed(
+            b"data: {\"model\":\"qwen4-served\",\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n",
+        );
+        let summary = tel.finish();
+        assert_eq!(summary.model.as_deref(), Some("qwen4-served"));
     }
 
     #[test]

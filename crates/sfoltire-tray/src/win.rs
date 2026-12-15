@@ -265,7 +265,9 @@ fn http_get(bind: &BindAddr, path: &str) -> Option<(u16, String)> {
     let host = bind.probe_host();
     let addr = (host, bind.port).to_socket_addrs().ok()?.next()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    // /health probes embedder/upstream with a bounded budget; allow margin
+    // so a degraded-but-answering gateway renders Amber instead of Red.
+    stream.set_read_timeout(Some(Duration::from_secs(4))).ok()?;
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
         .ok()?;
@@ -445,7 +447,10 @@ fn install_shortcuts(exe_dir: &Path, appdata: &Path, port: u16) -> Result<(), St
     create_lnk(
         &paths.doctor,
         &comspec,
-        Some("/K \"\"sfoltire.exe\" doctor\""),
+        // No inner quotes: the file name has no spaces, the shortcut's
+        // working directory is the exe dir, and pre-quoting gets
+        // double-escaped by Command argument quoting on the menu path.
+        Some("/K sfoltire.exe doctor"),
         exe_dir,
     )?;
     fs::write(&paths.web_ui, url_file_contents(port))
@@ -544,7 +549,11 @@ fn open_doctor_terminal(exe_dir: &Path) {
         .unwrap_or_else(|| PathBuf::from("C:\\Windows\\System32\\cmd.exe"));
     let _ = Command::new(comspec)
         .current_dir(exe_dir)
-        .args(["/K", "\"\"sfoltire.exe\" doctor\""])
+        // Separate args, no pre-quoting: Rust's Command quoting would
+        // backslash-escape embedded quotes, which cmd.exe cannot parse
+        // (""sfoltire.exe" doctor" -> "not recognized"). The exe sits in
+        // the working directory and its name has no spaces.
+        .args(["/K", "sfoltire.exe", "doctor"])
         .creation_flags(CREATE_NEW_CONSOLE)
         .spawn();
 }

@@ -6,9 +6,10 @@
 #   curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh -o install.sh
 #   less install.sh && bash install.sh
 #
-# The binary goes to ~/.local/bin (no sudo). Docker/Postgres package installs
-# are only suggested; the script prints the exact commands instead of running
-# sudo behind your back.
+# The binary goes to ~/.local/bin (no sudo). Package installs run only after an
+# explicit confirmation; the installer never runs sudo behind your back.
+#
+# Every menu and prompt accepts `b` (back) and every menu accepts `q` (quit).
 set -euo pipefail
 
 REPO="jonidimo/sfoltire"
@@ -16,8 +17,17 @@ RAW="https://raw.githubusercontent.com/${REPO}/main"
 API="https://api.github.com/repos/${REPO}/releases/latest"
 BIN_DIR="${HOME}/.local/bin"
 DATA_DIR="${HOME}/.sfoltire"
+WEB_UI="http://127.0.0.1:8083"
+DOCKER_DESKTOP_URL="https://www.docker.com/products/docker-desktop/"
+DOCKER_ENGINE_URL="https://docs.docker.com/engine/install/"
+LLAMACPP_URL="https://github.com/ggml-org/llama.cpp/releases"
+COMPOSE_URL="https://docs.docker.com/compose/install/"
+OLLAMA_URL="https://ollama.com/download"
+LMSTUDIO_URL="https://lmstudio.ai/"
+FFMPEG_URL="https://ffmpeg.org/download.html"
+POSTGRES_URL="https://www.postgresql.org/download/"
 
-# ── output ────────────────────────────────────────────────────────────────
+# -- output ---------------------------------------------------------------
 say()  { printf '%s\n' "$*"; }
 step() { printf '\n== %s ==\n' "$*"; }
 ok()   { printf '  [ok] %s\n' "$*"; }
@@ -26,7 +36,7 @@ info() { printf '  --  %s\n' "$*"; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-# ── input (works under `curl | bash`) ─────────────────────────────────────
+# -- input (works under `curl | bash`) ------------------------------------
 INPUT=""
 if [ -t 0 ]; then
   INPUT=/dev/stdin
@@ -34,29 +44,63 @@ elif [ -r /dev/tty ] && { : </dev/tty; } 2>/dev/null; then
   INPUT=/dev/tty
 fi
 REPLY=""
+NAV=ok
 
-ask() { # ask PROMPT [DEFAULT] -> REPLY
+trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/\r$//'; }
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# ask PROMPT [DEFAULT] -> REPLY. NAV is one of ok, skip, back, quit.
+ask() {
   REPLY="${2:-}"
-  [ -n "$INPUT" ] || return 0
+  NAV=ok
+  [ -n "$INPUT" ] || { NAV=skip; return 0; }
   printf '%s' "$1"
-  local line=""
-  IFS= read -r line <"$INPUT" || true
+  local line="" rc=0
+  IFS= read -r line <"$INPUT" || rc=$?
+  if [ "$rc" -ne 0 ] && [ -z "$line" ]; then
+    # EOF on an interactive input (Ctrl-D) or a closed pipe: leave cleanly
+    # instead of replaying prompts forever with the default answer. A final
+    # answer without a trailing newline still counts (rc != 0, line set).
+    NAV=quit
+    return 0
+  fi
+  line="$(trim "$line")"
   [ -n "$line" ] && REPLY="$line"
+  case "$(lower "$REPLY")" in
+    b|back) NAV=back ;;
+    q|quit) NAV=quit ;;
+  esac
   return 0
 }
 
-confirm() { # confirm PROMPT
-  ask "$1 [y/N] " "n"
-  case "$REPLY" in [yY]|[yY][eE][sS]) return 0 ;; *) return 1 ;; esac
+# confirm PROMPT -> 0 yes, 1 no, 2 back. `q` leaves the script cleanly.
+confirm() {
+  ask "$1 [y/N] (b=back, q=quit): " "n"
+  case "$NAV" in
+    quit) say ""; info "canceled: exiting the installer"; exit 0 ;;
+    back) return 2 ;;
+  esac
+  case "$(lower "$REPLY")" in y|yes) return 0 ;; esac
+  return 1
+}
+
+# Returns 0 when the last prompt asked to go back; quits on `q`; else 1.
+nav_back_or_quit() {
+  case "$NAV" in
+    quit) say ""; info "canceled: exiting the installer"; exit 0 ;;
+    back) return 0 ;;
+  esac
+  return 1
 }
 
 pause() {
   [ -n "$INPUT" ] || return 0
-  ask "press Enter to continue (q to quit): " ""
-  case "$REPLY" in [qQ]) exit 0 ;; esac
+  ask "press Enter to continue (b = back to the menu, q = quit): " ""
+  case "$NAV" in quit) return 1 ;; esac
+  return 0
 }
 
-# ── platform ─────────────────────────────────────────────────────────────
+# -- platform -------------------------------------------------------------
 OS=""
 ARCH=""
 ASSET=""
@@ -95,6 +139,16 @@ port_open() { # port_open HOST PORT
   (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null
 }
 
+wait_for_port() { # wait_for_port HOST PORT [SECONDS]
+  local host=$1 port=$2 tries=${3:-30} i=0
+  while [ "$i" -lt "$tries" ]; do
+    if port_open "$host" "$port"; then return 0; fi
+    i=$((i + 1))
+    sleep 1
+  done
+  return 1
+}
+
 llm_ports() {
   local found="" port
   for port in 8080 1234 11434 5000; do
@@ -130,6 +184,7 @@ header() {
   port_open 127.0.0.1 5432 && pg="$pg :5432"
   port_open 127.0.0.1 5433 && pg="$pg :5433"
   if [ -n "$pg" ]; then info "postgres: listening on$pg"; else info "postgres: not listening on :5432/:5433"; fi
+  if port_open 127.0.0.1 8082; then ok "embedder: listening on :8082"; else info "embedder: not listening on :8082"; fi
   local llm
   llm="$(llm_ports)"
   if [ -n "$llm" ]; then info "local LLM: :${llm// /, :}"; else info "local LLM: none of :8080 :1234 :11434 :5000"; fi
@@ -138,7 +193,7 @@ header() {
   if [ -n "$harnesses" ]; then info "harnesses: $harnesses"; else info "harnesses: none detected"; fi
 }
 
-# ── download / verify ────────────────────────────────────────────────────
+# -- download / verify ----------------------------------------------------
 fetch() { # fetch URL OUT
   if have curl; then
     curl -fsSL "$1" -o "$2"
@@ -203,65 +258,517 @@ verify_sha() { # verify_sha FILE SHA256SUMS
   ok "SHA-256 verified: $name"
 }
 
-# ── PostgreSQL hints ────────────────────────────────────────────────────
+# -- package helpers ------------------------------------------------------
+sudo_run() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+    return
+  fi
+  have sudo || { warn "sudo is not available; run manually: $*"; return 1; }
+  info "running: sudo $*"
+  sudo "$@"
+}
+
+brew_install() {
+  have brew || { warn "Homebrew is not installed: https://brew.sh"; return 1; }
+  info "running: brew install $*"
+  brew install "$@"
+}
+
+brew_install_cask() {
+  have brew || { warn "Homebrew is not installed: https://brew.sh"; return 1; }
+  info "running: brew install --cask $*"
+  brew install --cask "$@"
+}
+
+open_url() {
+  if [ "$OS" = macos ]; then open "$1" >/dev/null 2>&1 || true
+  elif have xdg-open; then xdg-open "$1" >/dev/null 2>&1 || true
+  else info "open $1 in your browser"; fi
+}
+
+# -- PostgreSQL hints -----------------------------------------------------
 postgres_hints() {
   step "PostgreSQL 17 + pgvector"
   if have psql; then
-    ok "$(psql --version 2>/dev/null | head -1)"
+    if grep -q 'PostgreSQL) 17\.' <<<"$(psql --version 2>/dev/null)"; then
+      ok "$(psql --version 2>/dev/null | head -1)"
+    else
+      info "psql found but it is not PostgreSQL 17: $(psql --version 2>/dev/null | head -1) (menu option [5] installs 17)"
+    fi
   fi
   if port_open 127.0.0.1 5433; then ok "a server is already listening on :5433"; return 0; fi
   if port_open 127.0.0.1 5432; then ok "a server is already listening on :5432"; return 0; fi
 
   case "$OS" in
     macos)
-      if have brew; then
-        info "native path: brew install postgresql@17 pgvector"
-        if confirm "run it now with Homebrew?"; then
-          brew install postgresql@17 pgvector || warn "brew failed; install manually"
-        fi
-      else
-        info "install Homebrew, then: brew install postgresql@17 pgvector"
-      fi
+      info "native path: brew install postgresql@17 pgvector (or menu option [5])"
       ;;
     linux)
       case "$DISTRO" in
         debian|ubuntu|linuxmint|pop)
-          local major=""
-          if have psql; then
-            major="$(psql --version | sed -n 's/.* \([0-9][0-9]*\)\..*/\1/p')"
-          fi
-          if [ -n "$major" ] && [ "$major" -ge 17 ] 2>/dev/null; then
-            ok "PostgreSQL $major is already installed (needs pgvector: apt install postgresql-17-pgvector)"
-          else
-            info "distro PostgreSQL is ${major:-not installed}; pgvector needs PostgreSQL 17 from PGDG:"
-            say "    sudo install -d /usr/share/postgresql-common/pgdg"
-            say "    sudo curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc"
-            say "    . /etc/os-release"
-            say "    echo \"deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt \$VERSION_CODENAME-pgdg main\" | sudo tee /etc/apt/sources.list.d/pgdg.list"
-            say "    sudo apt update && sudo apt install postgresql-17 postgresql-17-pgvector"
-          fi
+          info "PGDG path: sudo apt install postgresql-17 postgresql-17-pgvector (or menu option [5])"
           ;;
         fedora|rhel|centos|rocky|almalinux)
-          info "PGDG: sudo dnf install postgresql17-server postgresql17-pgvector"
+          info "PGDG: sudo dnf install postgresql17-server postgresql17-pgvector (or menu option [5])"
           ;;
         arch|manjaro)
-          info "sudo pacman -S postgresql pgvector"
+          info "sudo pacman -S postgresql pgvector (or menu option [5])"
           ;;
         *)
-          info "install PostgreSQL 17 + pgvector with your package manager, or use option [2] (Docker)"
+          info "install PostgreSQL 17 + pgvector with your package manager, or use option [1] (Docker)"
           ;;
       esac
       ;;
   esac
 }
 
-# ── menu 1: native binary ────────────────────────────────────────────────
+# -- namespace/config helpers --------------------------------------------
+db_ready() { # db_ready BIN_DIR -> true unless `doctor` says the DB is unreachable
+  local bin="$1/sfoltire" code=0
+  [ -x "$bin" ] || return 0
+  ( cd "$1" && "$bin" doctor >/dev/null 2>&1 </dev/null ) || code=$?
+  [ "$code" -ne 2 ]
+}
+
+env_path() { # primary .env: native binary first, Docker stack as fallback
+  if [ -f "$BIN_DIR/.env" ]; then printf '%s' "$BIN_DIR/.env"
+  elif [ -f "$DATA_DIR/.env" ]; then printf '%s' "$DATA_DIR/.env"
+  elif [ -x "$BIN_DIR/sfoltire" ]; then printf '%s' "$BIN_DIR/.env"
+  else printf '%s' "$DATA_DIR/.env"; fi
+}
+
+env_stamp() { # env_stamp PATH -> mtime in seconds, empty when missing
+  local p=$1
+  [ -f "$p" ] || return 0
+  if [ "$OS" = macos ]; then stat -f %m "$p" 2>/dev/null
+  else stat -c %Y "$p" 2>/dev/null; fi
+}
+
+ensure_env_file() {
+  local path=$1
+  mkdir -p "$(dirname "$path")"
+  if [ ! -f "$path" ]; then
+    ( umask 077 && : >"$path" )
+    info "created $path"
+  fi
+}
+
+set_embed_env() { # set_embed_env FILE URL
+  local path=$1 url=$2
+  ensure_env_file "$path"
+  if set_env_value "$path" SFOLTIRE_EMBED_URL "$url" &&
+     set_env_value "$path" SFOLTIRE_EMBED_MODEL auto &&
+     set_env_value "$path" SFOLTIRE_EMBED_DIM 1024; then
+    ok "updated $path (SFOLTIRE_EMBED_URL=$url, SFOLTIRE_EMBED_MODEL=auto)"
+    return 0
+  fi
+  warn "could not update $path"
+  return 1
+}
+
+# -- llama.cpp ------------------------------------------------------------
+llama_server_path() {
+  local candidate
+  if have llama-server; then command -v llama-server; return 0; fi
+  for candidate in \
+    "$HOME/.local/bin/llama-server" \
+    /usr/local/bin/llama-server \
+    /opt/homebrew/bin/llama-server \
+    "$HOME/llama.cpp/build/bin/llama-server"; do
+    if [ -x "$candidate" ]; then printf '%s\n' "$candidate"; return 0; fi
+  done
+  return 1
+}
+
+build_llama_cpp() {
+  local dir="$DATA_DIR/llama.cpp" target ncpu
+  have git || { warn "git is required to build llama.cpp"; return 1; }
+  have cmake || { warn "cmake is required to build llama.cpp"; return 1; }
+  if [ ! -d "$dir" ]; then
+    info "cloning llama.cpp into $dir"
+    git clone --depth 1 https://github.com/ggml-org/llama.cpp "$dir" || {
+      warn "git clone failed"
+      return 1
+    }
+  fi
+  ncpu="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+  info "configuring the build (this can take a while)"
+  cmake -S "$dir" -B "$dir/build" -DCMAKE_BUILD_TYPE=Release || return 1
+  cmake --build "$dir/build" --target llama-server -j "$ncpu" || return 1
+  target="$dir/build/bin/llama-server"
+  [ -x "$target" ] || { warn "the build finished but $target is missing"; return 1; }
+  mkdir -p "$BIN_DIR"
+  ln -sf "$target" "$BIN_DIR/llama-server"
+  ok "llama-server -> $target"
+  llama_server_path >/dev/null
+}
+
+install_llama_cpp() {
+  if llama_server_path >/dev/null; then
+    ok "llama.cpp already installed: $(llama_server_path)"
+    return 0
+  fi
+  if have brew; then
+    brew_install llama.cpp || { info "official release: $LLAMACPP_URL"; return 1; }
+    if llama_server_path >/dev/null; then return 0; fi
+    warn "brew finished but llama-server is not visible yet"
+    return 1
+  fi
+  info "no Homebrew: building llama-server from source"
+  build_llama_cpp || { info "official release: $LLAMACPP_URL"; return 1; }
+}
+
+# -- Hugging Face reference parsing --------------------------------------
+HF_REPO=""
+HF_QUANT=""
+parse_huggingface_ref() { # parse_huggingface_ref "https://huggingface.co/org/repo" | "org/repo:quant"
+  local value org rest
+  value="$(trim "$1")"
+  HF_REPO=""
+  HF_QUANT="Q8_0"
+  [ -n "$value" ] || return 1
+  value="${value#http://}"
+  value="${value#https://}"
+  value="${value#www.huggingface.co/}"
+  value="${value#huggingface.co/}"
+  value="${value%%[?#]*}"
+  while [ "${value%/}" != "$value" ]; do value="${value%/}"; done
+  case "$value" in
+    */*) ;;
+    *) return 1 ;;
+  esac
+  org="${value%%/*}"
+  rest="${value#*/}"
+  [ -n "$org" ] && [ -n "$rest" ] || return 1
+  # Only the first segment after the org is the repo (a pasted URL may carry
+  # extra path such as /tree/main); an optional :quant suffix rides on it.
+  rest="${rest%%/*}"
+  [ -n "$rest" ] || return 1
+  case "$rest" in
+    *:*) HF_REPO="$org/${rest%%:*}"; HF_QUANT="${rest##*:}" ;;
+    *) HF_REPO="$org/$rest" ;;
+  esac
+  [ -n "$HF_REPO" ] && [ "$HF_REPO" != "$org/" ] || return 1
+  [ -n "$HF_QUANT" ] || HF_QUANT="Q8_0"
+  return 0
+}
+
+# -- embedder -------------------------------------------------------------
+MODEL_LABEL=""
+MODEL_REPO=""
+MODEL_QUANT=""
+MODEL_POOLING=""
+MODEL_URL=""
+
+select_embedding_model() { # -> 0 picked, 1 back
+  while :; do
+    say ""
+    say "  Embedding models (all 1024d, compatible with halfvec(1024)):"
+    say "  1) microsoft/harrier-oss-v1-0.6b  (recommended)"
+    say "     1024d, fast multilingual - Q8_0 ~604 MB / Q4_K_M ~373 MB - pooling last"
+    say "     https://huggingface.co/microsoft/harrier-oss-v1-0.6b"
+    say "  2) Qwen/Qwen3-Embedding-0.6B"
+    say "     1024d, 100+ languages - Q8_0 ~639 MB - pooling last"
+    say "     https://huggingface.co/Qwen/Qwen3-Embedding-0.6B"
+    say "  3) BAAI/bge-m3"
+    say "     1024d, 100+ languages - Q8_0 ~610 MB - pooling cls"
+    say "     https://huggingface.co/BAAI/bge-m3"
+    say "  4) custom Hugging Face URL or org/repo:quant"
+    say "  b) back"
+    ask "choose [1-4, b]: " "1"
+    if nav_back_or_quit; then return 1; fi
+    case "$REPLY" in
+      1)
+        ask "quant [Q8_0] (Q4_K_M is smaller): " "Q8_0"
+        if nav_back_or_quit; then continue; fi
+        case "$REPLY" in
+          Q8_0|Q4_K_M) ;;
+          *) warn "choose Q8_0 or Q4_K_M"; continue ;;
+        esac
+        MODEL_LABEL="harrier-oss-v1-0.6b"
+        MODEL_REPO="SuperPauly/harrier-oss-v1-0.6b-gguf"
+        MODEL_QUANT="$REPLY"
+        MODEL_POOLING="last"
+        MODEL_URL="https://huggingface.co/microsoft/harrier-oss-v1-0.6b"
+        return 0
+        ;;
+      2)
+        MODEL_LABEL="Qwen3-Embedding-0.6B"
+        MODEL_REPO="Qwen/Qwen3-Embedding-0.6B-GGUF"
+        MODEL_QUANT="Q8_0"
+        MODEL_POOLING="last"
+        MODEL_URL="https://huggingface.co/Qwen/Qwen3-Embedding-0.6B"
+        return 0
+        ;;
+      3)
+        MODEL_LABEL="bge-m3"
+        MODEL_REPO="cstr/bge-m3-GGUF"
+        MODEL_QUANT="Q8_0"
+        MODEL_POOLING="cls"
+        MODEL_URL="https://huggingface.co/BAAI/bge-m3"
+        return 0
+        ;;
+      4)
+        ask "HF URL or org/repo:quant (b=back): " ""
+        if nav_back_or_quit; then continue; fi
+        if ! parse_huggingface_ref "$REPLY"; then
+          warn "unrecognized reference; use https://huggingface.co/org/repo or org/repo:quant"
+          continue
+        fi
+        ask "pooling [last] (last/cls/mean): " "last"
+        if nav_back_or_quit; then continue; fi
+        case "$REPLY" in
+          last|cls|mean) ;;
+          *) warn "choose last, cls or mean"; continue ;;
+        esac
+        MODEL_LABEL="$HF_REPO"
+        MODEL_REPO="$HF_REPO"
+        MODEL_QUANT="$HF_QUANT"
+        MODEL_POOLING="$REPLY"
+        MODEL_URL="https://huggingface.co/$HF_REPO"
+        return 0
+        ;;
+      *) warn "choose 1-4 or b" ;;
+    esac
+  done
+}
+
+write_embedder_launcher() { # DIR LLAMA REPO QUANT POOLING LABEL
+  local dir=$1 llama=$2 repo=$3 quant=$4 pooling=$5 label=$6 path
+  mkdir -p "$dir"
+  path="$dir/start-embedder.sh"
+  # shellcheck disable=SC2016
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf '# sfoltire local embedder: %s (%s:%s, pooling %s)\n' "$label" "$repo" "$quant" "$pooling"
+    printf 'set -euo pipefail\n'
+    printf 'LLAMA="${LLAMA_SERVER:-%s}"\n' "$llama"
+    printf 'if [ ! -x "$LLAMA" ] && ! command -v "$LLAMA" >/dev/null 2>&1; then\n'
+    printf '  echo "llama-server not found. Install llama.cpp (brew install llama.cpp) or grab a release: %s" >&2\n' "$LLAMACPP_URL"
+    printf '  exit 1\n'
+    printf 'fi\n'
+    printf 'exec "$LLAMA" -hf %s:%s --embedding --pooling %s --port 8082 --host 127.0.0.1\n' "$repo" "$quant" "$pooling"
+  } >"$path"
+  chmod 0755 "$path"
+  ok "wrote $path"
+}
+
+install_embedder() {
+  step "Local embedder (llama.cpp)"
+  local llama
+  llama="$(llama_server_path || true)"
+  while [ -z "$llama" ]; do
+    warn "llama-server (llama.cpp) was not found on PATH"
+    say "  1) install llama.cpp now ($([ "$OS" = macos ] && echo 'Homebrew' || echo 'Homebrew or source build'))"
+    say "  2) show the official release page"
+    say "  b) back"
+    ask "choose [1-2, b]: " "1"
+    if nav_back_or_quit; then return 0; fi
+    case "$REPLY" in
+      1)
+        install_llama_cpp || true
+        llama="$(llama_server_path || true)"
+        ;;
+      2) open_url "$LLAMACPP_URL" ;;
+      *) warn "choose 1, 2 or b" ;;
+    esac
+  done
+  ok "llama-server: $llama"
+
+  if ! select_embedding_model; then return 0; fi
+
+  local env_file env_dir url
+  env_file="$(env_path)"
+  env_dir="$(dirname "$env_file")"
+  write_embedder_launcher "$env_dir" "$llama" "$MODEL_REPO" "$MODEL_QUANT" "$MODEL_POOLING" "$MODEL_LABEL"
+
+  url="http://127.0.0.1:8082"
+  if [ "$env_dir" = "$DATA_DIR" ]; then
+    url="http://host.docker.internal:8082"
+    info "Docker stack environment detected: using host.docker.internal:8082"
+  fi
+  set_embed_env "$env_file" "$url" || true
+  info "model page: $MODEL_URL"
+
+  local rc=0
+  confirm "start the embedder now? (the first run downloads the model)" || rc=$?
+  case "$rc" in
+    0)
+      mkdir -p "$DATA_DIR"
+      nohup "$env_dir/start-embedder.sh" >"$DATA_DIR/embedder.log" 2>&1 &
+      ok "embedder starting (first run downloads the model; log: $DATA_DIR/embedder.log)"
+      ;;
+    2) return 0 ;;
+    *) info "start it later: $env_dir/start-embedder.sh" ;;
+  esac
+}
+
+# -- PostgreSQL install ---------------------------------------------------
+install_postgres() {
+  case "$OS" in
+    macos)
+      confirm "install PostgreSQL 17 + pgvector with Homebrew now?" || return 1
+      brew_install postgresql@17 pgvector
+      ;;
+    linux)
+      case "$DISTRO" in
+        debian|ubuntu|linuxmint|pop) install_postgres_apt ;;
+        fedora|rhel|centos|rocky|almalinux)
+          confirm "install PostgreSQL 17 + pgvector with dnf now?" || return 1
+          sudo_run dnf install -y postgresql17-server postgresql17-pgvector
+          ;;
+        arch|manjaro)
+          confirm "install PostgreSQL + pgvector with pacman now?" || return 1
+          sudo_run pacman -S --needed --noconfirm postgresql pgvector
+          ;;
+        *) warn "no package recipe for $DISTRO"; info "official downloads: $POSTGRES_URL"; return 1 ;;
+      esac
+      ;;
+  esac
+}
+
+install_postgres_apt() {
+  local codename rc=0
+  confirm "add the PGDG repository and install PostgreSQL 17 + pgvector now?" || rc=$?
+  case "$rc" in
+    0) ;;
+    2) return 1 ;;
+    *) return 1 ;;
+  esac
+  # shellcheck disable=SC1091
+  codename="$(. /etc/os-release >/dev/null 2>&1 && printf '%s' "${VERSION_CODENAME:-}")"
+  [ -n "$codename" ] || { warn "could not read VERSION_CODENAME from /etc/os-release"; return 1; }
+  sudo_run install -d /usr/share/postgresql-common/pgdg || return 1
+  sudo_run curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc || return 1
+  printf 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' "$codename" |
+    sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null || return 1
+  sudo_run apt-get update || return 1
+  sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql-17 postgresql-17-pgvector
+}
+
+# -- Docker ---------------------------------------------------------------
+install_docker_engine() {
+  local rc=0
+  case "$DISTRO" in
+    debian|ubuntu|linuxmint|pop)
+      confirm "install docker.io + docker-compose-v2 with apt now?" || rc=$?
+      [ "$rc" -eq 0 ] || return 1
+      sudo_run apt-get update || return 1
+      sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2 || return 1
+      ;;
+    fedora|rhel|centos|rocky|almalinux)
+      confirm "install docker + docker-compose-plugin with dnf now?" || rc=$?
+      [ "$rc" -eq 0 ] || return 1
+      sudo_run dnf install -y docker docker-compose-plugin || return 1
+      sudo_run systemctl enable --now docker || return 1
+      ;;
+    arch|manjaro)
+      confirm "install docker + docker-compose with pacman now?" || rc=$?
+      [ "$rc" -eq 0 ] || return 1
+      sudo_run pacman -S --needed --noconfirm docker docker-compose || return 1
+      sudo_run systemctl enable --now docker || return 1
+      ;;
+    *)
+      warn "no package recipe for $DISTRO"
+      info "official install: $DOCKER_ENGINE_URL"
+      return 1
+      ;;
+  esac
+  info "log out and back in so the docker group applies (sudo usermod -aG docker \$USER)"
+  have docker
+}
+
+install_docker_convenience_script() {
+  local rc=0 tmp
+  confirm "run the official convenience script (downloads and installs Docker Engine)?" || rc=$?
+  [ "$rc" -eq 0 ] || return 1
+  tmp="$(mktemp)"
+  fetch https://get.docker.com "$tmp" || { rm -f "$tmp"; warn "download failed"; return 1; }
+  info "running: sudo sh $tmp"
+  sudo sh "$tmp" || { rm -f "$tmp"; warn "the convenience script failed"; return 1; }
+  rm -f "$tmp"
+  have docker
+}
+
+docker_missing_menu() { # -> 0 if docker appeared
+  case "$OS" in
+    macos)
+      while :; do
+        warn "docker is not installed"
+        say "  1) install Docker Desktop now (recommended)"
+        say "     official page: $DOCKER_DESKTOP_URL"
+        say "  2) install Colima + docker CLI (no Docker Desktop)"
+        say "  b) back"
+        ask "choose [1-2, b]: " "1"
+        if nav_back_or_quit; then return 1; fi
+        case "$REPLY" in
+          1)
+            brew_install_cask docker || { info "official page: $DOCKER_DESKTOP_URL"; return 1; }
+            info "start Docker Desktop once from Applications; the engine and Compose are bundled"
+            ;;
+          2)
+            brew_install colima docker docker-compose || { info "official page: $DOCKER_DESKTOP_URL"; return 1; }
+            info "running: colima start"
+            colima start || warn "colima start failed; run it later"
+            ;;
+          *) warn "choose 1, 2 or b"; continue ;;
+        esac
+        if have docker; then return 0; fi
+        info "docker is still not on PATH; open a new terminal and pick option [1] again"
+        return 1
+      done
+      ;;
+    linux)
+      while :; do
+        warn "docker is not installed"
+        say "  1) install Docker Engine from the distro packages (apt/dnf/pacman)"
+        say "  2) install Docker Engine with the official convenience script"
+        say "  b) back"
+        ask "choose [1-2, b]: " "1"
+        if nav_back_or_quit; then return 1; fi
+        case "$REPLY" in
+          1) install_docker_engine || true ;;
+          2) install_docker_convenience_script || true ;;
+          *) warn "choose 1, 2 or b"; continue ;;
+        esac
+        if have docker; then return 0; fi
+        return 1
+      done
+      ;;
+  esac
+}
+
+install_compose_plugin() {
+  case "$OS" in
+    macos) brew_install docker-compose ;;
+    linux)
+      case "$DISTRO" in
+        debian|ubuntu|linuxmint|pop)
+          confirm "install docker-compose-v2 with apt now?" || return 1
+          sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-v2
+          ;;
+        fedora|rhel|centos|rocky|almalinux)
+          confirm "install docker-compose-plugin with dnf now?" || return 1
+          sudo_run dnf install -y docker-compose-plugin
+          ;;
+        arch|manjaro)
+          confirm "install docker-compose with pacman now?" || return 1
+          sudo_run pacman -S --needed --noconfirm docker-compose
+          ;;
+        *) warn "install the Compose plugin manually: $COMPOSE_URL"; return 1 ;;
+      esac
+      ;;
+  esac
+}
+
+# -- native binary ------------------------------------------------
 install_binary() {
   step "Native binary"
   if [ -z "$ASSET" ]; then
     warn "no prebuilt archive for $OS/$ARCH"
     info "build from source: cargo build --release -p sfoltire-gateway"
-    info "or use option [2] (Docker Compose)"
+    info "or use option [1] (Docker Compose)"
     return 1
   fi
   local tag tmp
@@ -294,55 +801,110 @@ install_binary() {
 
   if [ -n "$INPUT" ]; then
     info "running: sfoltire init (config: $BIN_DIR/.env)"
+    # `sfoltire init` exits 0 also when the user cancels with q, so detect a
+    # completed wizard by whether .env was (re)written during the run.
+    local env_before env_after
+    env_before="$(env_stamp "$BIN_DIR/.env")"
     ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" init <"$INPUT" ) || warn "init did not finish; re-run it later"
+    env_after="$(env_stamp "$BIN_DIR/.env")"
+    if [ -z "$env_after" ] || [ "$env_after" = "$env_before" ]; then
+      warn "init was canceled or did not finish; returning to the menu (.env unchanged)"
+      return 1
+    fi
   else
     info "no terminal available: run '$BIN_DIR/sfoltire init' when you have one"
   fi
 
-  if [ -n "$INPUT" ] && confirm "connect detected coding harnesses (MCP + Agent Skill) now?"; then
-    "$BIN_DIR/sfoltire" integrate <"$INPUT" || warn "integrate did not finish"
-  fi
+  local step_no=0 rc=0
+  while :; do
+    if [ "$step_no" -eq 0 ]; then
+      rc=0
+      confirm "connect detected coding harnesses (MCP + Agent Skill) now?" || rc=$?
+      case "$rc" in
+        2) return 0 ;;
+        0) "$BIN_DIR/sfoltire" integrate <"$INPUT" || warn "integrate did not finish" ;;
+      esac
+      step_no=1
+      continue
+    fi
 
-  if confirm "start the gateway in the background and open the Web UI?"; then
-    mkdir -p "$DATA_DIR"
-    (
-      cd "$BIN_DIR"
-      nohup "$BIN_DIR/sfoltire" serve >"$DATA_DIR/sfoltire.log" 2>&1 &
-      echo $! >"$DATA_DIR/sfoltire.pid"
-    )
-    ok "started pid $(cat "$DATA_DIR/sfoltire.pid" 2>/dev/null) (log: $DATA_DIR/sfoltire.log)"
-    open_url "http://127.0.0.1:8083"
-  fi
+    if [ "$step_no" -eq 1 ]; then
+      if ! port_open 127.0.0.1 8082; then
+        rc=0
+        confirm "no embedder is listening on :8082: set one up now?" || rc=$?
+        case "$rc" in
+          2) step_no=0; continue ;;
+          0) install_embedder ;;
+        esac
+      fi
+      step_no=2
+      continue
+    fi
+
+    if ! db_ready "$BIN_DIR"; then
+      warn "PostgreSQL is not reachable with the current DATABASE_URL"
+      info "the Web UI stays red until the database is up (check $BIN_DIR/.env)"
+      say "  1) launch the Docker stack now (brings PostgreSQL 17 + pgvector; installs Docker first if needed)"
+      say "  2) start the gateway anyway (it stays red until the DB is up)"
+      say "  b) back"
+      ask "choose [1-2, b]: " "b"
+      if nav_back_or_quit; then step_no=1; continue; fi
+      case "$REPLY" in
+        1) install_docker_stack; return 0 ;;
+        2) start_gateway; return 0 ;;
+        *) warn "choose 1, 2 or b"; continue ;;
+      esac
+    fi
+
+    rc=0
+    confirm "start the gateway in the background and open the Web UI?" || rc=$?
+    case "$rc" in
+      2) step_no=1; continue ;;
+      0) start_gateway ;;
+    esac
+    return 0
+  done
 }
 
-open_url() {
-  if [ "$OS" = macos ]; then open "$1" >/dev/null 2>&1 || true
-  elif have xdg-open; then xdg-open "$1" >/dev/null 2>&1 || true
-  else info "open $1 in your browser"; fi
+start_gateway() {
+  if port_open 127.0.0.1 8083; then
+    ok "the gateway is already listening on :8083"
+    open_url "$WEB_UI"
+    return 0
+  fi
+  mkdir -p "$DATA_DIR"
+  (
+    cd "$BIN_DIR"
+    nohup "$BIN_DIR/sfoltire" serve >"$DATA_DIR/sfoltire.log" 2>&1 &
+    echo $! >"$DATA_DIR/sfoltire.pid"
+  )
+  if wait_for_port 127.0.0.1 8083 10; then
+    ok "gateway up: $WEB_UI (log: $DATA_DIR/sfoltire.log)"
+  else
+    warn "the gateway did not answer on :8083 yet (log: $DATA_DIR/sfoltire.log)"
+  fi
+  open_url "$WEB_UI"
 }
 
-# ── menu 2: Docker Compose ──────────────────────────────────────────────
+# -- Docker Compose stack -----------------------------------------------
 install_docker_stack() {
   step "Docker Compose stack"
   if ! have docker; then
-    warn "docker is not installed"
-    case "$OS" in
-      macos) info "install Docker Desktop for macOS, or: brew install docker docker-compose colima" ;;
-      linux)
-        case "$DISTRO" in
-          debian|ubuntu|linuxmint|pop) info "sudo apt install docker.io docker-compose-v2 && sudo usermod -aG docker \$USER" ;;
-          fedora|rhel|centos|rocky|almalinux) info "sudo dnf install docker docker-compose-plugin && sudo systemctl enable --now docker" ;;
-          arch|manjaro) info "sudo pacman -S docker docker-compose && sudo systemctl enable --now docker" ;;
-          *) info "install Docker Engine + the compose plugin for your distro" ;;
-        esac
-        ;;
-    esac
-    return 1
+    docker_missing_menu || return 1
   fi
   if ! docker compose version >/dev/null 2>&1; then
     warn "the Docker Compose plugin is missing (docker compose version failed)"
-    info "install docker-compose-plugin, or use 'docker-compose' if your distro ships the v1 shim"
-    return 1
+    local rc=0
+    confirm "install the Compose plugin now?" || rc=$?
+    case "$rc" in
+      2) return 1 ;;
+      0) install_compose_plugin || true ;;
+    esac
+    if ! docker compose version >/dev/null 2>&1; then
+      warn "docker compose is still unavailable"
+      info "install it manually: $COMPOSE_URL"
+      return 1
+    fi
   fi
 
   mkdir -p "$DATA_DIR"
@@ -360,32 +922,53 @@ install_docker_stack() {
     ok "saved $DATA_DIR/.env"
   fi
 
-  local port suggestion
+  local port suggestion rc=0 step_no=0
   suggestion=""
   port="$(llm_ports | awk '{print $1}')"
   if [ -n "$port" ]; then suggestion="http://host.docker.internal:${port}/v1"; fi
-  ask "SFOLTIRE_UPSTREAM [${suggestion:-http://host.docker.internal:8080/v1}]: " "${suggestion:-http://host.docker.internal:8080/v1}"
-  if [ -n "$REPLY" ]; then
-    if set_env_value "$DATA_DIR/.env" SFOLTIRE_UPSTREAM "$REPLY"; then
-      ok "SFOLTIRE_UPSTREAM=$REPLY (backup: .env.bak)"
-    else
-      warn "could not update $DATA_DIR/.env"
+
+  while :; do
+    if [ "$step_no" -eq 0 ]; then
+      ask "SFOLTIRE_UPSTREAM [${suggestion:-http://host.docker.internal:8080/v1}] (b=back): " "${suggestion:-http://host.docker.internal:8080/v1}"
+      if nav_back_or_quit; then return 0; fi
+      if [ -n "$REPLY" ]; then
+        if set_env_value "$DATA_DIR/.env" SFOLTIRE_UPSTREAM "$REPLY"; then
+          ok "SFOLTIRE_UPSTREAM=$REPLY (backup: .env.bak)"
+        else
+          warn "could not update $DATA_DIR/.env"
+        fi
+      fi
+      step_no=1
+      continue
     fi
-  fi
+
+    rc=0
+    confirm "start the gateway in External Monitor mode (no local Postgres)?" || rc=$?
+    case "$rc" in
+      2) step_no=0; continue ;;
+      0) start_gateway ;;
+    esac
+    break
+  done
 
   info "pulling images (first boot downloads ~2.3 GB of bge-m3 weights)"
-  (cd "$DATA_DIR" && docker compose up -d) || { warn "docker compose failed"; return 1; }
-  ok "stack is up: http://127.0.0.1:8083"
-  open_url "http://127.0.0.1:8083"
+  ( cd "$DATA_DIR" && docker compose up -d ) || { warn "docker compose failed"; return 1; }
+  if wait_for_port 127.0.0.1 5433 30; then
+    ok "PostgreSQL is listening on :5433"
+  else
+    warn "PostgreSQL is not listening on :5433 yet; check: docker compose ps"
+  fi
+  ok "stack is up: $WEB_UI"
+  open_url "$WEB_UI"
 }
 
-# ── menu 3: harnesses only ──────────────────────────────────────────────
+# -- menu 3: harnesses only ----------------------------------------------
 integrate_only() {
   step "Connect coding harnesses"
   local bin="$BIN_DIR/sfoltire"
   if [ ! -x "$bin" ]; then
     if have sfoltire; then bin="$(command -v sfoltire)"; else
-      warn "sfoltire is not installed; run option [1] first"
+      warn "sfoltire is not installed; run option [2] first"
       return 1
     fi
   fi
@@ -396,7 +979,153 @@ integrate_only() {
   fi
 }
 
-# ── main ────────────────────────────────────────────────────────────────
+# -- menu 5: install missing tools ---------------------------------------
+tool_present() {
+  case "$1" in
+    docker) have docker ;;
+    llama) llama_server_path >/dev/null ;;
+    ffmpeg) have ffmpeg ;;
+    ollama) have ollama ;;
+    lmstudio)
+      [ -d "/Applications/LM Studio.app" ] || have lms || [ -d "$HOME/.lmstudio" ]
+      ;;
+    postgres)
+      have psql || return 1
+      grep -q 'PostgreSQL) 17\.' <<<"$(psql --version 2>/dev/null)"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+tool_label() {
+  case "$1" in
+    docker) [ "$OS" = macos ] && printf 'Docker Desktop' || printf 'Docker Engine' ;;
+    llama) printf 'llama.cpp' ;;
+    ffmpeg) printf 'FFmpeg' ;;
+    ollama) printf 'Ollama' ;;
+    lmstudio) printf 'LM Studio' ;;
+    postgres) printf 'PostgreSQL 17' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+install_tool() {
+  case "$1" in
+    docker)
+      case "$OS" in
+        macos)
+          brew_install_cask docker && info "start Docker Desktop once from Applications"
+          ;;
+        linux) install_docker_engine ;;
+      esac
+      ;;
+    llama) install_llama_cpp ;;
+    ffmpeg)
+      case "$OS" in
+        macos) brew_install ffmpeg ;;
+        linux)
+          case "$DISTRO" in
+            debian|ubuntu|linuxmint|pop)
+              confirm "install ffmpeg with apt now?" || return 1
+              sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg
+              ;;
+            fedora|rhel|centos|rocky|almalinux)
+              confirm "install ffmpeg with dnf now?" || return 1
+              sudo_run dnf install -y ffmpeg
+              ;;
+            arch|manjaro)
+              confirm "install ffmpeg with pacman now?" || return 1
+              sudo_run pacman -S --needed --noconfirm ffmpeg
+              ;;
+            *) warn "no package recipe for $DISTRO"; info "official downloads: $FFMPEG_URL"; return 1 ;;
+          esac
+          ;;
+      esac
+      ;;
+    ollama)
+      case "$OS" in
+        macos) brew_install ollama ;;
+        linux)
+          confirm "run the official Ollama installer now (curl https://ollama.com/install.sh | sh)?" || return 1
+          info "official page: $OLLAMA_URL"
+          curl -fsSL https://ollama.com/install.sh | sh
+          ;;
+      esac
+      ;;
+    lmstudio)
+      case "$OS" in
+        macos) brew_install_cask lm-studio ;;
+        linux)
+          warn "LM Studio ships as an AppImage on Linux"
+          info "official download: $LMSTUDIO_URL"
+          open_url "$LMSTUDIO_URL"
+          return 1
+          ;;
+      esac
+      ;;
+    postgres) install_postgres ;;
+    *) warn "unknown tool: $1"; return 1 ;;
+  esac
+}
+
+install_missing_tools() {
+  step "Install missing tools"
+  local ids missing_ids missing_labels count index n id label rc=0
+  ids="docker llama ffmpeg ollama lmstudio postgres"
+  while :; do
+    missing_ids=""
+    missing_labels=""
+    for id in $ids; do
+      if tool_present "$id"; then continue; fi
+      missing_ids="${missing_ids}${id}"$'\n'
+      missing_labels="${missing_labels}$(tool_label "$id")"$'\n'
+    done
+    count="$(printf '%s' "$missing_ids" | grep -c . || true)"
+    if [ "$count" -eq 0 ]; then
+      ok "all catalogued tools are installed"
+      return 0
+    fi
+    info "missing tools:"
+    index=0
+    while IFS= read -r id; do
+      [ -n "$id" ] || continue
+      index=$((index + 1))
+      label="$(printf '%s' "$missing_labels" | sed -n "${index}p")"
+      say "  ${index}) $label"
+    done <<EOF
+$missing_ids
+EOF
+    say "  a) install all missing"
+    say "  b) back"
+    ask "choose [1-${count}, a, b]: " "b"
+    if nav_back_or_quit; then return 0; fi
+    if [ "$REPLY" = "a" ] || [ "$REPLY" = "all" ]; then
+      index=0
+      while IFS= read -r id; do
+        [ -n "$id" ] || continue
+        install_tool "$id" || warn "$(tool_label "$id") did not install"
+      done <<EOF
+$missing_ids
+EOF
+      continue
+    fi
+    n=0
+    case "$REPLY" in
+      ''|*[!0-9]*) warn "choose 1-${count}, a or b"; continue ;;
+      *) n="$REPLY" ;;
+    esac
+    if [ "$n" -lt 1 ] || [ "$n" -gt "$count" ]; then
+      warn "choose 1-${count}, a or b"
+      continue
+    fi
+    id="$(printf '%s' "$missing_ids" | sed -n "${n}p")"
+    rc=0
+    install_tool "$id" || rc=$?
+    if [ "$rc" -ne 0 ]; then warn "$(tool_label "$id") did not install"; fi
+  done
+}
+
+# -- main -----------------------------------------------------------------
 main() {
   detect_platform
   header
@@ -409,19 +1138,27 @@ main() {
   fi
   while :; do
     say ""
-    say "  1) Install & configure the native binary (~/.local/bin) + init + integrate"
-    say "  2) Docker Compose stack (PostgreSQL 17 + pgvector + embedder + sfoltire)"
+    say "  1) Full Docker stack (recommended - includes PostgreSQL 17 + pgvector + embedder + tray monitor)"
+    say "  2) Native binary + tray only (requires existing local or LAN PostgreSQL 17 + pgvector)"
     say "  3) Connect coding harnesses only (MCP + Agent Skill)"
+    say "  4) Local embedder (llama.cpp + embedding model picker)"
+    say "  5) Install missing tools (Docker, llama.cpp, FFmpeg, Ollama, LM Studio, PostgreSQL)"
     say "  0) Exit"
-    ask "choose [0-3]: " "0"
-    case "$REPLY" in
-      1) install_binary || warn "option 1 did not finish" ;;
-      2) install_docker_stack || warn "option 2 did not finish" ;;
-      3) integrate_only || warn "option 3 did not finish" ;;
-      0|q|Q) return 0 ;;
-      *) warn "choose 0-3" ;;
+    ask "choose [0-5, b]: " "0"
+    case "$NAV" in
+      quit) return 0 ;;
+      back) info "already at the main menu"; continue ;;
     esac
-    pause
+    case "$REPLY" in
+      1) install_docker_stack || warn "option 1 did not finish" ;;
+      2) install_binary || warn "option 2 did not finish" ;;
+      3) integrate_only || warn "option 3 did not finish" ;;
+      4) install_embedder || warn "option 4 did not finish" ;;
+      5) install_missing_tools || warn "option 5 did not finish" ;;
+      0|q|Q) return 0 ;;
+      *) warn "choose 0-5" ;;
+    esac
+    pause || return 0
   done
 }
 

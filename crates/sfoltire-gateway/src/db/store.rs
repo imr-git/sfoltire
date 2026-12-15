@@ -252,6 +252,30 @@ pub async fn touch_session(pool: &PgPool, id: Uuid) -> Result<(), GatewayError> 
     Ok(())
 }
 
+/// Keep the session label in sync with the model that actually served the last
+/// completed turn. Clients may switch upstreams mid-session (for example from a
+/// cloud model to TabbyAPI); without this the UI keeps showing the model that
+/// happened to be present when the session row was first created.
+pub async fn update_session_model(
+    pool: &PgPool,
+    id: Uuid,
+    model: &str,
+) -> Result<(), GatewayError> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE sessions SET model = $2, updated_at = now() \
+         WHERE id = $1 AND model IS DISTINCT FROM $2",
+    )
+    .bind(id)
+    .bind(model)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn update_session_project(
     pool: &PgPool,
     id: Uuid,
