@@ -72,6 +72,10 @@ $PgRoot = Join-Path $InstallDir 'pgsql'
 $PgDataDir = Join-Path $DataDir 'pgdata'
 $PgLogDir = Join-Path $DataDir 'logs'
 $PgVectorAsset = 'sfoltire-pgvector-pg17-win64.zip'
+# External tools THIS installer installed via winget (package ids). The
+# uninstaller offers to remove exactly these - never pre-existing tools.
+$InstalledToolsFile = Join-Path $DataDir 'installed-by-sfoltire.json'
+$script:LastAnswerBack = $false
 $VcRedistUrl = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
 $UninstallUrl = "$RawBase/scripts/uninstall.ps1"
 
@@ -128,14 +132,24 @@ function Test-Port {
 # --- input -----------------------------------------------------------------
 function Read-Choice {
     param([string]$Prompt, [string]$Default = '')
+    # Remember whether the LAST answer was an explicit back, so Show-Menu can
+    # return immediately instead of pausing after a `b` exit. Any later
+    # non-back answer clears it (internal step-backs that continue working
+    # still end with a normal pause).
     if (-not (Test-InteractiveHost)) {
+        $script:LastAnswerBack = ($Default -match '^(b|back)$')
         return $Default
     }
     try {
         $value = Read-Host $Prompt
-        if ([string]::IsNullOrWhiteSpace($value)) { return $Default }
+        if ([string]::IsNullOrWhiteSpace($value)) {
+            $script:LastAnswerBack = ($Default -match '^(b|back)$')
+            return $Default
+        }
+        $script:LastAnswerBack = ($value.Trim() -match '^(b|back)$')
         return $value.Trim()
     } catch {
+        $script:LastAnswerBack = $false
         return $Default
     }
 }
@@ -379,6 +393,11 @@ function Show-Header {
             $ErrorActionPreference = $previous
         }
         Write-Ok "docker: $dockerVersion"
+        if (Test-DockerDaemon) {
+            Write-Ok 'docker daemon: responding'
+        } else {
+            Write-Warn 'docker daemon: not responding (start Docker Desktop or the engine)'
+        }
     } else {
         Write-Info 'docker: not found'
     }
@@ -468,9 +487,12 @@ function Install-Shortcuts {
         Write-Warn 'sfoltire-tray.exe not found; skipping Start Menu shortcuts'
         return
     }
-    Write-Info 'installing Start Menu shortcuts (a confirmation box may appear)'
+    # --quiet: never block the console installer on the tray's modal
+    # MessageBox. Without it, Start-Process -Wait sits until a mouse click
+    # dismisses the box (and the console appears hung afterwards).
+    Write-Info 'installing Start Menu shortcuts'
     try {
-        $process = Start-Process -FilePath $TrayExe -ArgumentList '--install-shortcuts' -Wait -PassThru
+        $process = Start-Process -FilePath $TrayExe -ArgumentList '--install-shortcuts', '--quiet' -Wait -PassThru
     } catch {
         Write-Warn "could not run the tray shortcut helper: $($_.Exception.Message)"
         return
@@ -555,8 +577,46 @@ function Update-SessionPath {
     }
 }
 
+# Recorded external tools (winget ids WE installed). Read back by the
+# uninstaller, which offers to remove exactly these and nothing else.
+function Get-RecordedExternalTools {
+    param([string]$Path)
+    $entries = @()
+    if (-not (Test-Path $Path)) { return $entries }
+    try {
+        $parsed = Get-Content -Path $Path -Raw | ConvertFrom-Json
+        foreach ($item in @($parsed)) {
+            if ($null -eq $item) { continue }
+            if ($item -is [string]) {
+                $entries += [pscustomobject]@{ Id = $item; Name = $item }
+            } elseif ($item.id) {
+                $name = if ($item.name) { [string]$item.name } else { [string]$item.id }
+                $entries += [pscustomobject]@{ Id = [string]$item.id; Name = $name }
+            }
+        }
+    } catch {
+        Write-Warn "could not read $Path; ignoring recorded tools"
+    }
+    return $entries
+}
+
+function Register-ExternalTool {
+    param([string]$Id, [string]$Name)
+    if (-not $Id) { return }
+    $entries = @(Get-RecordedExternalTools -Path $InstalledToolsFile)
+    foreach ($entry in $entries) {
+        if ($entry.Id -eq $Id) { return }
+    }
+    $entries += [pscustomobject]@{ id = $Id; name = $Name }
+    $dir = Split-Path -Parent $InstalledToolsFile
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $json = ConvertTo-Json -InputObject @($entries) -Depth 3
+    [System.IO.File]::WriteAllText($InstalledToolsFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Info "recorded externally installed tool: $Id ($InstalledToolsFile)"
+}
+
 function Install-WingetPackage {
-    param([string]$Id, [string]$Name, [string]$Url)
+    param([string]$Id, [string]$Name, [string]$Url, [bool]$Record = $true)
     if (-not (Test-Command 'winget')) {
         Write-Warn 'winget is not available on this system'
         Write-Info "official download: $Url"
@@ -579,6 +639,7 @@ function Install-WingetPackage {
     if ($process.ExitCode -eq 0) {
         Update-SessionPath
         Write-Ok "$Name installed"
+        if ($Record) { Register-ExternalTool -Id $Id -Name $Name }
         return $true
     }
     Write-Warn "winget exited with code $($process.ExitCode)"
@@ -594,6 +655,77 @@ function Install-DockerDesktop {
         Write-Info "official page: $DockerDesktopUrl"
     }
     return $installed
+}
+
+# `docker` on PATH only proves the CLI exists. The daemon decides whether
+# `docker compose up` can work, so probe `docker info` with a hard bound.
+function Test-DockerDaemon {
+    $dockerCmd = Get-Command 'docker' -ErrorAction SilentlyContinue
+    if (-not $dockerCmd) { return $false }
+    $outFile = Join-Path $env:TEMP ("sfoltire-docker-info-" + [guid]::NewGuid().ToString('N') + '.out.log')
+    $errFile = Join-Path $env:TEMP ("sfoltire-docker-info-" + [guid]::NewGuid().ToString('N') + '.err.log')
+    try {
+        $process = Start-Process -FilePath $dockerCmd.Source -ArgumentList 'info' -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru -WindowStyle Hidden
+        if (-not $process.WaitForExit(5000)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+        return ($process.ExitCode -eq 0)
+    } catch {
+        return $false
+    } finally {
+        Remove-Item -Path $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Installed-but-not-running (the common first-run state): offer to launch
+# Docker Desktop and wait, fall back to the WSL2 engine, or go back. The
+# Docker stack NEVER runs compose before this returns $true.
+function Resolve-DockerDaemon {
+    if (Test-DockerDaemon) { return $true }
+    while ($true) {
+        Write-Warn 'Docker is installed but the daemon is not responding (docker info failed)'
+        Write-Host '  1) Launch Docker Desktop now and wait up to 90s for the engine'
+        Write-Host '     (if Docker Desktop shows a first-run prompt, accept it)'
+        Write-Host '  2) Use Docker Engine in WSL2 instead'
+        Write-Host '  b) back'
+        $choice = Read-Choice -Prompt 'choose [1-2, b]' -Default 'b'
+        if ($choice -match '^(b|back)$') { return $false }
+        switch ($choice) {
+            '1' {
+                $desktop = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
+                if (Test-Path $desktop) {
+                    Write-Info "starting $desktop (accept its first-run prompt if shown)"
+                    try {
+                        Start-Process -FilePath $desktop | Out-Null
+                    } catch {
+                        Write-Warn "could not start Docker Desktop: $($_.Exception.Message)"
+                    }
+                } else {
+                    Write-Warn "Docker Desktop executable not found at $desktop; start the Docker engine manually, then re-run this option"
+                }
+                $deadline = (Get-Date).AddSeconds(90)
+                while ((Get-Date) -lt $deadline) {
+                    if (Test-DockerDaemon) {
+                        Write-Ok 'Docker daemon is responding'
+                        return $true
+                    }
+                    Start-Sleep -Seconds 2
+                }
+                Write-Warn 'Docker daemon did not come online within 90s; start Docker Desktop and re-run this option'
+            }
+            '2' {
+                Install-Wsl2DockerEngine | Out-Null
+                if (Test-DockerDaemon) {
+                    Write-Ok 'Docker daemon is responding (WSL2 engine)'
+                    return $true
+                }
+                Write-Warn 'the WSL2 engine is not reachable from the Windows docker CLI yet; run the stack inside the distro: wsl -d Ubuntu-24.04'
+                return $false
+            }
+            default { Write-Warn 'choose 1, 2 or b' }
+        }
+    }
 }
 
 function Install-UbuntuRootfs {
@@ -816,6 +948,21 @@ function Format-NativeArgument {
     return $builder.ToString()
 }
 
+# initdb argv as separate tokens. '--pwfile' and its path MUST stay two
+# elements: the old `'--pwfile=' + (quoted path)` form inside an array literal
+# was bound by PowerShell as two elements ('--pwfile=' and '<path>'), so
+# initdb rejected the path as a surplus positional argument (verified live
+# on Windows 11 / PS 5.1). Pure so the tests can pin the token split.
+function Get-InitDbArguments {
+    param(
+        [string]$DataDirPath,
+        [string]$PwFilePath,
+        [string]$User
+    )
+    return @('-D', $DataDirPath, '-U', $User, '--pwfile', $PwFilePath,
+        '--encoding=UTF8', '--locale=C', '--auth=scram-sha-256')
+}
+
 # PostgreSQL refuses elevated tokens; decide what the installer may do.
 function Resolve-AdminDecision {
     param(
@@ -846,6 +993,65 @@ function Format-NativeSummary {
     return ($lines -join "`n")
 }
 
+# --- stopping a live install before replacing its binaries -----------------
+# Replacing sfoltire.exe/sfoltire-tray.exe while they run fails with a
+# Windows file-in-use error, so upgrading over a live install stops exactly
+# the processes launched from $InstallDir (never a same-named binary from
+# elsewhere). Tray first, with a ~3s grace window so its supervisor can shut
+# down the managed gateway/PostgreSQL itself; then the gateway directly.
+function Test-InstalledProcessRunning {
+    param([string]$Name, [string]$ExePath)
+    foreach ($process in @(Get-Process -Name $Name -ErrorAction SilentlyContinue)) {
+        try {
+            if ($process.Path -eq $ExePath) { return $true }
+        } catch {
+            Write-Verbose "could not inspect $($process.ProcessName) (pid $($process.Id)): $_"
+        }
+    }
+    return $false
+}
+
+function Wait-InstalledProcessGone {
+    param([string]$Name, [string]$ExePath, [double]$Seconds = 3)
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Test-InstalledProcessRunning -Name $Name -ExePath $ExePath)) { return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    return (-not (Test-InstalledProcessRunning -Name $Name -ExePath $ExePath))
+}
+
+function Stop-RunningInstalledBinaries {
+    foreach ($process in @(Get-Process -Name 'sfoltire-tray' -ErrorAction SilentlyContinue)) {
+        try {
+            if ($process.Path -eq $TrayExe) {
+                Write-Info "stopping running sfoltire-tray (pid $($process.Id)) before replacing binaries"
+                Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
+            }
+        } catch {
+            Write-Warn "could not stop sfoltire-tray (pid $($process.Id)): $($_.Exception.Message)"
+        }
+    }
+    $null = Wait-InstalledProcessGone -Name 'sfoltire-tray' -ExePath $TrayExe -Seconds 3
+    foreach ($process in @(Get-Process -Name 'sfoltire' -ErrorAction SilentlyContinue)) {
+        try {
+            if ($process.Path -eq $GatewayExe) {
+                Write-Info "stopping running sfoltire gateway (pid $($process.Id)) before replacing binaries"
+                Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
+            }
+        } catch {
+            Write-Warn "could not stop sfoltire gateway (pid $($process.Id)): $($_.Exception.Message)"
+        }
+    }
+    $null = Wait-InstalledProcessGone -Name 'sfoltire' -ExePath $GatewayExe -Seconds 3
+    if ((Test-InstalledProcessRunning -Name 'sfoltire-tray' -ExePath $TrayExe) -or
+        (Test-InstalledProcessRunning -Name 'sfoltire' -ExePath $GatewayExe)) {
+        Write-Warn "sfoltire is still running from $InstallDir; close it (tray Quit) and re-run"
+        return $false
+    }
+    return $true
+}
+
 # --- native binary + tray ----------------------------------------------
 function Install-Binary {
     Write-Step 'Native binary + system tray'
@@ -860,6 +1066,10 @@ function Install-Binary {
         Get-File -Url "$base/$asset" -Out (Join-Path $tmp $asset)
         Get-File -Url "$base/SHA256SUMS.txt" -Out (Join-Path $tmp 'SHA256SUMS.txt')
         Test-Sha256 -File (Join-Path $tmp $asset) -Sums (Join-Path $tmp 'SHA256SUMS.txt')
+        # Stop a live install before its binaries are replaced (file-in-use).
+        if (-not (Stop-RunningInstalledBinaries)) {
+            throw "sfoltire is still running from $InstallDir; close it (tray Quit) and re-run"
+        }
         Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
         foreach ($name in @('sfoltire.exe', 'sfoltire-tray.exe', '.env.example', 'README.md')) {
@@ -968,6 +1178,10 @@ function Install-DockerStack {
             return
         }
     }
+
+    # CLI present does not mean the engine is up (fresh Docker Desktop install):
+    # never reach `docker compose up` until `docker info` actually succeeds.
+    if (-not (Resolve-DockerDaemon)) { return }
 
     $composeCode = Invoke-NativeQuiet { & docker compose version }
     if ($composeCode -ne 0) {
@@ -1355,49 +1569,31 @@ function Install-Embedder {
     }
 }
 
-# --- [5] install missing tools ---------------------------------------------
-function Test-Postgresql17 {
-    if (-not (Test-Command 'psql')) { return $false }
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $version = (& psql --version 2>$null | Select-Object -First 1)
-    } finally {
-        $ErrorActionPreference = $previous
-    }
-    return [bool]($version -match 'PostgreSQL\)\s*17\.')
-}
-
+# --- [6] install missing tools ---------------------------------------------
+# Grouped, with exactly ONE LLM runtime to pick from (never all three at
+# once). No standalone PostgreSQL here: the winget build lacks pgvector;
+# menu [1] already provides portable PG17 + pgvector.
 function Get-ToolCatalog {
     return @(
-        [pscustomobject]@{
-            Name = 'Docker Desktop'
-            Id = 'Docker.DockerDesktop'
-            Url = $DockerDesktopUrl
-            Present = { (Test-Command 'docker') }
-        },
         [pscustomobject]@{
             Name = 'llama.cpp'
             Id = 'ggml.llamacpp'
             Url = $LlamaCppUrl
+            Group = 'LLM runtime (pick ONE)'
             Present = { [bool](Get-LlamaServer) }
-        },
-        [pscustomobject]@{
-            Name = 'FFmpeg'
-            Id = 'Gyan.FFmpeg'
-            Url = 'https://ffmpeg.org/download.html'
-            Present = { (Test-Command 'ffmpeg') }
         },
         [pscustomobject]@{
             Name = 'Ollama'
             Id = 'Ollama.Ollama'
             Url = 'https://ollama.com/download'
+            Group = 'LLM runtime (pick ONE)'
             Present = { (Test-Command 'ollama') }
         },
         [pscustomobject]@{
             Name = 'LM Studio'
             Id = 'ElementLabs.LMStudio'
             Url = 'https://lmstudio.ai/'
+            Group = 'LLM runtime (pick ONE)'
             Present = {
                 (Test-Command 'lms') -or
                 (Test-Path (Join-Path $env:LOCALAPPDATA 'LM-Studio')) -or
@@ -1405,10 +1601,18 @@ function Get-ToolCatalog {
             }
         },
         [pscustomobject]@{
-            Name = 'PostgreSQL 17'
-            Id = 'PostgreSQL.PostgreSQL.17'
-            Url = 'https://www.postgresql.org/download/windows/'
-            Present = { (Test-Postgresql17) }
+            Name = 'FFmpeg'
+            Id = 'Gyan.FFmpeg'
+            Url = 'https://ffmpeg.org/download.html'
+            Group = 'Media'
+            Present = { (Test-Command 'ffmpeg') }
+        },
+        [pscustomobject]@{
+            Name = 'Docker Desktop'
+            Id = 'Docker.DockerDesktop'
+            Url = $DockerDesktopUrl
+            Group = 'Container'
+            Present = { (Test-Command 'docker') }
         }
     )
 }
@@ -1427,31 +1631,27 @@ function Install-MissingTools {
             Write-Ok 'all catalogued tools are installed'
             return
         }
-        Write-Info 'missing tools:'
+        Write-Info 'missing tools (LLM runtime: pick ONE of llama.cpp / Ollama / LM Studio):'
         $index = 1
+        $lastGroup = ''
         foreach ($tool in $missing) {
-            Write-Host ("  {0}) {1}  ({2})" -f $index, $tool.Name, $tool.Id)
+            if ($tool.Group -ne $lastGroup) {
+                Write-Host "  [$($tool.Group)]"
+                $lastGroup = $tool.Group
+            }
+            Write-Host ("    {0}) {1}  ({2})" -f $index, $tool.Name, $tool.Id)
             $index++
         }
-        Write-Host '  a) install all missing'
         Write-Host '  b) back'
-        $choice = Read-Choice -Prompt "choose [1-$($missing.Count), a, b]" -Default 'b'
+        $choice = Read-Choice -Prompt "choose [1-$($missing.Count), b]" -Default 'b'
         if ($choice -match '^(b|back)$') { return }
-        if ($choice -match '^(a|all)$') {
-            foreach ($tool in $missing) {
-                if (Install-WingetPackage -Id $tool.Id -Name $tool.Name -Url $tool.Url) {
-                    $installedNow[$tool.Name] = $true
-                }
-            }
-            continue
-        }
         $number = 0
         if (-not [int]::TryParse($choice, [ref]$number)) {
-            Write-Warn "choose 1-$($missing.Count), a or b"
+            Write-Warn "choose 1-$($missing.Count) or b"
             continue
         }
         if ($number -lt 1 -or $number -gt $missing.Count) {
-            Write-Warn "choose 1-$($missing.Count), a or b"
+            Write-Warn "choose 1-$($missing.Count) or b"
             continue
         }
         $tool = $missing[$number - 1]
@@ -1487,7 +1687,9 @@ function Ensure-VcRuntime {
     if ($answer -match '^(b|back)$') { return $false }
     $installed = $false
     if ($answer -match '^(y|yes)$') {
-        $installed = Install-WingetPackage -Id 'Microsoft.VCRedist.2015+.x64' -Name 'Microsoft Visual C++ Redistributable x64' -Url $VcRedistUrl
+        # Not recorded: the uninstaller must never offer to remove the VC++
+        # runtime that PostgreSQL itself depends on.
+        $installed = Install-WingetPackage -Id 'Microsoft.VCRedist.2015+.x64' -Name 'Microsoft Visual C++ Redistributable x64' -Url $VcRedistUrl -Record $false
     }
     if (-not $installed) {
         $answer = Read-Confirm "download and run vc_redist.x64.exe (/install /quiet /norestart) from $VcRedistUrl ?"
@@ -1586,6 +1788,10 @@ function Install-ReleaseBinaries {
         Get-File -Url "$base/SHA256SUMS.txt" -Out (Join-Path $tmp 'SHA256SUMS.txt')
         Test-Sha256 -File (Join-Path $tmp $asset) -Sums (Join-Path $tmp 'SHA256SUMS.txt')
         Test-Sha256 -File (Join-Path $tmp $PgVectorAsset) -Sums (Join-Path $tmp 'SHA256SUMS.txt')
+        # Stop a live install before its binaries are replaced (file-in-use).
+        if (-not (Stop-RunningInstalledBinaries)) {
+            throw "sfoltire is still running from $InstallDir; close it (tray Quit) and re-run"
+        }
         Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
         foreach ($name in @('sfoltire.exe', 'sfoltire-tray.exe', 'README.md')) {
@@ -1852,17 +2058,18 @@ function Install-NativeStack {
         $pwFile = Join-Path $env:TEMP ("sfoltire-pg-" + [guid]::NewGuid().ToString('N') + '.pwfile')
         try {
             [System.IO.File]::WriteAllText($pwFile, $pgPassword, (New-Object System.Text.UTF8Encoding($false)))
-            $initArgs = @(
-                '-D', (Format-NativeArgument -Value $PgDataDir),
-                '-U', $PgUser,
-                '--pwfile=' + (Format-NativeArgument -Value $pwFile),
-                '--encoding=UTF8',
-                '--locale=C',
-                '--auth=scram-sha-256'
-            ) -join ' '
+            $initArgs = (Get-InitDbArguments -DataDirPath $PgDataDir -PwFilePath $pwFile -User $PgUser |
+                ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
             $process = Start-Process -FilePath $initdb -ArgumentList $initArgs -Wait -PassThru -NoNewWindow
             if ($process.ExitCode -ne 0) {
-                throw "initdb failed with exit code $($process.ExitCode); remove $PgDataDir manually before retrying"
+                # Brand-new cluster only (PG_VERSION did not exist before this
+                # run): delete the half-created data dir so a retry works.
+                # An existing cluster never reaches this block.
+                if ($freshCluster -and (Test-Path $PgDataDir)) {
+                    Remove-Item -Path $PgDataDir -Recurse -Force -ErrorAction SilentlyContinue
+                    Write-Warn "removed the half-created $PgDataDir; fix the cause above and re-run"
+                }
+                throw "initdb failed with exit code $($process.ExitCode)"
             }
         } finally {
             Remove-Item -Path $pwFile -Force -ErrorAction SilentlyContinue
@@ -2001,7 +2208,7 @@ function Show-Menu {
         Write-Host '  3) Native Binary + Tray Only (requires existing local or LAN PostgreSQL 17 + pgvector)'
         Write-Host '  4) Local Embedder (llama.cpp + embedding model picker)'
         Write-Host '  5) Connect / integrate coding harnesses only (MCP + Agent Skill)'
-        Write-Host '  6) Install Optional Tools (Docker, llama.cpp, FFmpeg, Ollama, LM Studio, PostgreSQL)'
+        Write-Host '  6) Install Optional Tools (LLM runtime - pick one, FFmpeg, Docker Desktop)'
         if ($NeedsWsl2Helper) {
             $helperName = if ($IsLtsc) { 'Windows 10/11 LTSC helper' } else { 'WSL2 + Docker Engine helper' }
             Write-Host "  7) $helperName`: enable WSL2 + Ubuntu + Docker Engine (needs admin)"
@@ -2014,6 +2221,7 @@ function Show-Menu {
             Write-Info 'already at the main menu'
             continue
         }
+        $script:LastAnswerBack = $false
         switch ($choice) {
             '1' { try { Install-NativeStack } catch { Write-Fail $_.Exception.Message } }
             '2' { try { Install-DockerStack } catch { Write-Fail $_.Exception.Message } }
@@ -2032,6 +2240,9 @@ function Show-Menu {
             '0' { return }
             default { Write-Warn "choose 0-$max or u" }
         }
+        # An explicit `b` exit returns to the menu immediately: the pause is
+        # only for options that actually ran and produced output to read.
+        if ($script:LastAnswerBack) { continue }
         if ((Wait-Menu) -eq 'quit') { return }
         if (-not (Test-InteractiveHost)) { return }
     }

@@ -87,6 +87,37 @@ else
 fi
 rm -f "$HOME/.sfoltire/embedder.json"
 
+# recorded_tool_ids / recorded_tool_labels: parse installer's JSON records
+REC_FILE="$TMP_HOME/installed-by-sfoltire.json"
+{
+  printf '[\n'
+  printf '  {"id": "docker", "name": "Docker Desktop"},\n'
+  printf '  {"id": "ffmpeg", "name": "FFmpeg"}\n'
+  printf ']\n'
+} >"$REC_FILE"
+if ( SFOLTIRE_NO_MAIN=1 . "$UNINSTALL" >/dev/null 2>&1
+     [ "$(recorded_tool_ids "$REC_FILE")" = "docker
+ffmpeg" ] ); then
+  pass "recorded_tool_ids parses ids"
+else
+  fail "recorded_tool_ids parses ids"
+fi
+if ( SFOLTIRE_NO_MAIN=1 . "$UNINSTALL" >/dev/null 2>&1
+     case "$(recorded_tool_labels "$REC_FILE")" in
+       *"Docker Desktop (docker)"*"FFmpeg (ffmpeg)"*) true ;;
+       *) false ;;
+     esac ); then
+  pass "recorded_tool_labels formats name (id)"
+else
+  fail "recorded_tool_labels formats name (id)"
+fi
+if ( SFOLTIRE_NO_MAIN=1 . "$UNINSTALL" >/dev/null 2>&1
+     [ -z "$(recorded_tool_ids "$TMP_HOME/missing.json")" ] ); then
+  pass "recorded_tool_ids empty when file missing"
+else
+  fail "recorded_tool_ids empty when file missing"
+fi
+
 # process_stop_targets: only exact paths under the given bin dir
 mkdir -p "$TMP_HOME/fakebin"
 touch "$TMP_HOME/fakebin/sfoltire"

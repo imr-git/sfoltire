@@ -66,6 +66,22 @@ printf '%s\n' 'DATABASE_URL=postgres://old:old@127.0.0.1:5432/old' 'DATABASE_URL
 [ -z "$(env_value_of "$ENV_FILE" MISSING_KEY)" ] && check "env_value_of missing is empty" ok || check "env_value_of missing is empty" fail
 [ -z "$(env_value_of "$TMP_HOME/nope.env" DATABASE_URL)" ] && check "env_value_of missing file is empty" ok || check "env_value_of missing file is empty" fail
 
+# tool_group / optional-tools grouping (LLM runtimes are alternatives)
+[ "$(tool_group llama)" = "LLM runtime (pick ONE)" ] && check "tool_group llama" ok || check "tool_group llama" fail
+[ "$(tool_group ollama)" = "LLM runtime (pick ONE)" ] && check "tool_group ollama" ok || check "tool_group ollama" fail
+[ "$(tool_group ffmpeg)" = "Media" ] && check "tool_group ffmpeg" ok || check "tool_group ffmpeg" fail
+[ "$(tool_group docker)" = "Container" ] && check "tool_group docker" ok || check "tool_group docker" fail
+
+# record_external_tool: persists ids, dedupes, valid two-entry array shape
+RECORDED_TOOLS_FILE="$TMP_HOME/.local/state/sfoltire/installed-by-sfoltire.json"
+record_external_tool docker "Docker Desktop" >/dev/null
+record_external_tool docker "Docker Desktop" >/dev/null
+record_external_tool ffmpeg "FFmpeg" >/dev/null
+REC_COUNT="$(grep -c '"id":' "$RECORDED_TOOLS_FILE" || true)"
+[ "$REC_COUNT" = "2" ] && check "record_external_tool dedupes by id" ok || check "record_external_tool dedupes by id" fail
+grep -Fq '"id": "docker"' "$RECORDED_TOOLS_FILE" && check "recorded file contains docker id" ok || check "recorded file contains docker id" fail
+grep -Fq '"name": "FFmpeg"' "$RECORDED_TOOLS_FILE" && check "recorded file contains FFmpeg name" ok || check "recorded file contains FFmpeg name" fail
+
 if [ "$FAILURES" -ne 0 ]; then
   printf 'FAILURES: %s\n' "$FAILURES"
   exit 1

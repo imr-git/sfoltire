@@ -6,7 +6,7 @@ members = ["crates/sfoltire-core", "crates/sfoltire-gateway"]
 exclude = ["crates/sfoltire-tray"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"

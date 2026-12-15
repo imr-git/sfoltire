@@ -43,8 +43,10 @@ if [ -t 0 ]; then
 elif [ -r /dev/tty ] && { : </dev/tty; } 2>/dev/null; then
   INPUT=/dev/tty
 fi
+RECORDED_TOOLS_FILE="${HOME}/.local/state/sfoltire/installed-by-sfoltire.json"
 REPLY=""
 NAV=ok
+PAUSE_SKIP=0
 
 trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/\r$//'; }
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
@@ -70,6 +72,9 @@ ask() {
     b|back) NAV=back ;;
     q|quit) NAV=quit ;;
   esac
+  # The main loop skips its pause after an option whose last answer was an
+  # explicit back, so `b` always returns immediately to the parent menu.
+  if [ "$NAV" = "back" ]; then PAUSE_SKIP=1; else PAUSE_SKIP=0; fi
   return 0
 }
 
@@ -281,6 +286,113 @@ brew_install_cask() {
   brew install --cask "$@"
 }
 
+# Record an external tool THIS installer installed (id = our tool key). The
+# uninstaller offers to remove exactly these - never pre-existing tools.
+record_external_tool() { # record_external_tool ID LABEL
+  local id="$1" label="$2" dir tmp ids names cur_id cur_name i total first
+  dir="$(dirname "$RECORDED_TOOLS_FILE")"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  ids=""
+  names=""
+  if [ -f "$RECORDED_TOOLS_FILE" ]; then
+    ids="$(grep '"id":' "$RECORDED_TOOLS_FILE" 2>/dev/null | sed 's/.*"id": *"\([^"]*\)".*/\1/' || true)"
+    names="$(grep '"name":' "$RECORDED_TOOLS_FILE" 2>/dev/null | sed 's/.*"name": *"\([^"]*\)".*/\1/' || true)"
+  fi
+  case "
+${ids}
+" in
+    *"
+${id}
+"*) return 0 ;;
+  esac
+  if [ -n "$ids" ]; then
+    ids="${ids}
+${id}"
+    names="${names}
+${label}"
+  else
+    ids="$id"
+    names="$label"
+  fi
+  total="$(printf '%s\n' "$ids" | grep -c . || true)"
+  tmp="$(mktemp)" || return 0
+  {
+    printf '[\n'
+    first=1
+    i=1
+    while [ "$i" -le "$total" ]; do
+      cur_id="$(printf '%s\n' "$ids" | sed -n "${i}p")"
+      cur_name="$(printf '%s\n' "$names" | sed -n "${i}p")"
+      if [ "$first" = "1" ]; then first=0; else printf ',\n'; fi
+      printf '  {"id": "%s", "name": "%s"}' "$cur_id" "$cur_name"
+      i=$((i + 1))
+    done
+    printf '\n]\n'
+  } >"$tmp" && mv "$tmp" "$RECORDED_TOOLS_FILE"
+  info "recorded externally installed tool: $id ($RECORDED_TOOLS_FILE)"
+}
+
+docker_daemon_ok() { # -> 0 when `docker info` answers (bounded where timeout exists)
+  have docker || return 1
+  if have timeout; then
+    timeout 10 docker info >/dev/null 2>&1
+    return $?
+  fi
+  docker info >/dev/null 2>&1
+}
+
+wait_docker_daemon() { # wait_docker_daemon SECONDS -> 0 once the daemon answers
+  local tries=$(( (${1:-90} + 1) / 2 )) i=0
+  while [ "$i" -lt "$tries" ]; do
+    if docker_daemon_ok; then return 0; fi
+    i=$((i + 1))
+    sleep 2 2>/dev/null || sleep 1
+  done
+  docker_daemon_ok
+}
+
+# Installed-but-not-running: offer to start it now and wait, or go back. The
+# Docker stack never runs compose before this returns 0.
+ensure_docker_daemon() {
+  docker_daemon_ok && return 0
+  while :; do
+    warn "docker is installed but the daemon is not responding (docker info failed)"
+    say "  1) Launch Docker Desktop / start the Docker engine now and wait up to 90s"
+    say "     (accept the first-run prompt if shown)"
+    say "  b) back"
+    ask "choose [1, b]: " "b"
+    if nav_back_or_quit; then return 1; fi
+    case "$REPLY" in
+      1)
+        case "$OS" in
+          macos)
+            if [ -d "/Applications/Docker.app" ]; then
+              info "starting Docker Desktop (accept its first-run prompt if shown)"
+              open -a Docker >/dev/null 2>&1 || warn "could not launch Docker Desktop; start it manually"
+            else
+              warn "Docker Desktop not found in /Applications; start the Docker engine manually"
+            fi
+            ;;
+          linux)
+            if have systemctl; then
+              info "starting the docker service"
+              sudo_run systemctl start docker || warn "could not start the docker service"
+            else
+              warn "no systemctl found; start the Docker engine manually"
+            fi
+            ;;
+        esac
+        if wait_docker_daemon 90; then
+          ok "Docker daemon is responding"
+          return 0
+        fi
+        warn "Docker daemon did not come online within 90s; start it and re-run this option"
+        ;;
+      *) warn "choose 1 or b" ;;
+    esac
+  done
+}
+
 open_url() {
   if [ "$OS" = macos ]; then open "$1" >/dev/null 2>&1 || true
   elif have xdg-open; then xdg-open "$1" >/dev/null 2>&1 || true
@@ -411,12 +523,14 @@ install_llama_cpp() {
   fi
   if have brew; then
     brew_install llama.cpp || { info "official release: $LLAMACPP_URL"; return 1; }
+    record_external_tool llama "llama.cpp"
     if llama_server_path >/dev/null; then return 0; fi
     warn "brew finished but llama-server is not visible yet"
     return 1
   fi
   info "no Homebrew: building llama-server from source"
   build_llama_cpp || { info "official release: $LLAMACPP_URL"; return 1; }
+  record_external_tool llama "llama.cpp"
 }
 
 # -- Hugging Face reference parsing --------------------------------------
@@ -999,7 +1113,7 @@ docker_missing_menu() { # -> 0 if docker appeared
             ;;
           *) warn "choose 1, 2 or b"; continue ;;
         esac
-        if have docker; then return 0; fi
+        if have docker; then record_external_tool docker "$(tool_label docker)"; return 0; fi
         info "docker is still not on PATH; open a new terminal and pick option [1] again"
         return 1
       done
@@ -1017,7 +1131,7 @@ docker_missing_menu() { # -> 0 if docker appeared
           2) install_docker_convenience_script || true ;;
           *) warn "choose 1, 2 or b"; continue ;;
         esac
-        if have docker; then return 0; fi
+        if have docker; then record_external_tool docker "$(tool_label docker)"; return 0; fi
         return 1
       done
       ;;
@@ -1182,6 +1296,8 @@ install_docker_stack() {
   if ! have docker; then
     docker_missing_menu || return 1
   fi
+  # CLI present does not mean the engine is up: never reach compose without it.
+  ensure_docker_daemon || return 1
   if ! docker compose version >/dev/null 2>&1; then
     warn "the Docker Compose plugin is missing (docker compose version failed)"
     local rc=0
@@ -1299,6 +1415,16 @@ tool_label() {
   esac
 }
 
+tool_group() { # grouped menu; LLM runtimes are alternatives - pick ONE
+  case "$1" in
+    llama|ollama|lmstudio) printf 'LLM runtime (pick ONE)' ;;
+    ffmpeg) printf 'Media' ;;
+    docker) printf 'Container' ;;
+    postgres) printf 'Database' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 install_tool() {
   case "$1" in
     docker)
@@ -1360,58 +1486,59 @@ install_tool() {
 
 install_missing_tools() {
   step "Install missing tools"
-  local ids missing_ids missing_labels count index n id label rc=0
-  ids="docker llama ffmpeg ollama lmstudio postgres"
+  local ids missing_ids missing_labels missing_groups count index n id label group last_group rc=0
+  ids="llama ollama lmstudio ffmpeg docker postgres"
   while :; do
     missing_ids=""
     missing_labels=""
+    missing_groups=""
     for id in $ids; do
       if tool_present "$id"; then continue; fi
       missing_ids="${missing_ids}${id}"$'\n'
       missing_labels="${missing_labels}$(tool_label "$id")"$'\n'
+      missing_groups="${missing_groups}$(tool_group "$id")"$'\n'
     done
     count="$(printf '%s' "$missing_ids" | grep -c . || true)"
     if [ "$count" -eq 0 ]; then
       ok "all catalogued tools are installed"
       return 0
     fi
-    info "missing tools:"
+    info "missing tools (LLM runtime: pick ONE of llama.cpp / Ollama / LM Studio):"
     index=0
+    last_group=""
     while IFS= read -r id; do
       [ -n "$id" ] || continue
       index=$((index + 1))
       label="$(printf '%s' "$missing_labels" | sed -n "${index}p")"
-      say "  ${index}) $label"
+      group="$(printf '%s' "$missing_groups" | sed -n "${index}p")"
+      if [ "$group" != "$last_group" ]; then
+        say "  [${group}]"
+        last_group="$group"
+      fi
+      say "    ${index}) $label"
     done <<EOF
 $missing_ids
 EOF
-    say "  a) install all missing"
     say "  b) back"
-    ask "choose [1-${count}, a, b]: " "b"
+    ask "choose [1-${count}, b]: " "b"
     if nav_back_or_quit; then return 0; fi
-    if [ "$REPLY" = "a" ] || [ "$REPLY" = "all" ]; then
-      index=0
-      while IFS= read -r id; do
-        [ -n "$id" ] || continue
-        install_tool "$id" || warn "$(tool_label "$id") did not install"
-      done <<EOF
-$missing_ids
-EOF
-      continue
-    fi
     n=0
     case "$REPLY" in
-      ''|*[!0-9]*) warn "choose 1-${count}, a or b"; continue ;;
+      ''|*[!0-9]*) warn "choose 1-${count} or b"; continue ;;
       *) n="$REPLY" ;;
     esac
     if [ "$n" -lt 1 ] || [ "$n" -gt "$count" ]; then
-      warn "choose 1-${count}, a or b"
+      warn "choose 1-${count} or b"
       continue
     fi
     id="$(printf '%s' "$missing_ids" | sed -n "${n}p")"
     rc=0
     install_tool "$id" || rc=$?
-    if [ "$rc" -ne 0 ]; then warn "$(tool_label "$id") did not install"; fi
+    if [ "$rc" -ne 0 ]; then
+      warn "$(tool_label "$id") did not install"
+    else
+      record_external_tool "$id" "$(tool_label "$id")"
+    fi
   done
 }
 
@@ -1432,7 +1559,7 @@ main() {
     say "  2) Native binary + tray only (requires existing local or LAN PostgreSQL 17 + pgvector)"
     say "  3) Connect coding harnesses only (MCP + Agent Skill)"
     say "  4) Local embedder (llama.cpp + embedding model picker)"
-    say "  5) Install missing tools (Docker, llama.cpp, FFmpeg, Ollama, LM Studio, PostgreSQL)"
+    say "  5) Install Optional Tools (LLM runtime - pick one, FFmpeg, Docker, PostgreSQL)"
     say "  u) Uninstall sfoltire"
     say "  0) Exit"
     ask "choose [0-5, u, b]: " "0"
@@ -1440,6 +1567,7 @@ main() {
       quit) return 0 ;;
       back) info "already at the main menu"; continue ;;
     esac
+    PAUSE_SKIP=0
     case "$REPLY" in
       1) install_docker_stack || warn "option 1 did not finish" ;;
       2) install_binary || warn "option 2 did not finish" ;;
@@ -1450,6 +1578,8 @@ main() {
       0|q|Q) return 0 ;;
       *) warn "choose 0-5 or u" ;;
     esac
+    # `b` exits return immediately; the pause is only after real work.
+    if [ "$PAUSE_SKIP" = "1" ]; then continue; fi
     pause || return 0
   done
 }

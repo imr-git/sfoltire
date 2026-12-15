@@ -6,6 +6,7 @@ set -u
 BIN_DIR="${HOME}/.local/bin"
 DATA_DIR="${HOME}/.sfoltire"
 APPS_DIR="${HOME}/.local/share/applications"
+RECORDED_TOOLS_FILE="${HOME}/.local/state/sfoltire/installed-by-sfoltire.json"
 PATH_MARKER="# sfoltire"
 
 PURGE=0
@@ -41,6 +42,111 @@ confirm() { # confirm PROMPT -> 0 approved; never prompts without a TTY
     y|yes) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+confirm_default_yes() { # confirm_default_yes PROMPT -> 0 yes (default), 1 no; never prompts without a TTY
+  [ "$TTY" = "1" ] || return 0
+  printf '  %s [Y/n] ' "$1"
+  local ans="" input=/dev/stdin
+  if { : </dev/tty; } 2>/dev/null; then input=/dev/tty; fi
+  if ! read -r ans <"$input"; then ans=""; fi
+  case "$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')" in
+    n|no) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+recorded_tool_ids() { # recorded_tool_ids FILE -> one package id per line
+  local f="$1"
+  [ -f "$f" ] || return 0
+  grep '"id":' "$f" 2>/dev/null | sed 's/.*"id": *"\([^"]*\)".*/\1/' || true
+}
+
+recorded_tool_labels() { # recorded_tool_labels FILE -> "name (id), ..." for prompts
+  local f="$1" ids names out="" id name i=1
+  [ -f "$f" ] || return 0
+  ids="$(recorded_tool_ids "$f")"
+  names="$(grep '"name":' "$f" 2>/dev/null | sed 's/.*"name": *"\([^"]*\)".*/\1/' || true)"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    name="$(printf '%s\n' "$names" | sed -n "${i}p")"
+    [ -n "$name" ] || name="$id"
+    if [ -n "$out" ]; then out="${out}, "; fi
+    out="${out}${name} (${id})"
+    i=$((i + 1))
+  done <<EOF
+$ids
+EOF
+  printf '%s' "$out"
+}
+
+remove_external_tool() { # remove_external_tool ID -> best-effort removal of OUR recorded tool
+  local id="$1"
+  case "$(uname -s)" in
+    Darwin)
+      if ! have brew; then
+        warn "brew is not available; remove ${id} manually"
+        return 1
+      fi
+      case "$id" in
+        docker) brew uninstall --cask docker ;;
+        llama) brew uninstall llama.cpp ;;
+        ffmpeg) brew uninstall ffmpeg ;;
+        ollama) brew uninstall ollama ;;
+        lmstudio) brew uninstall --cask lm-studio ;;
+        postgres) brew uninstall postgresql@17 ;;
+        *) warn "no removal recipe for ${id}; remove it manually"; return 1 ;;
+      esac
+      ;;
+    *)
+      warn "no automatic removal on this OS for ${id}; remove it manually:"
+      case "$id" in
+        docker) info "  sudo apt-get remove -y docker.io docker-compose-v2 (or your distro equivalent)" ;;
+        llama) info "  remove the llama.cpp build directory recorded by the installer" ;;
+        ffmpeg) info "  sudo apt-get remove -y ffmpeg (or your distro equivalent)" ;;
+        ollama) info "  remove Ollama with its official uninstall instructions: https://ollama.com" ;;
+        lmstudio) info "  remove the LM Studio AppImage/application manually" ;;
+        postgres) info "  sudo apt-get remove -y postgresql-17 postgresql-17-pgvector (or your distro equivalent)" ;;
+        *) info "  winget/manual removal for: ${id}" ;;
+      esac
+      return 1
+      ;;
+  esac
+}
+
+offer_recorded_tools() { # offer_recorded_tools FILE -> offer removal of tools WE installed
+  local f="$1" ids labels approved=0 id failures=0
+  [ -f "$f" ] || return 0
+  ids="$(recorded_tool_ids "$f")"
+  [ -n "$ids" ] || return 0
+  labels="$(recorded_tool_labels "$f")"
+  if [ "$ASSUME_YES" = "1" ] || [ "$PURGE" = "1" ]; then
+    approved=1
+  elif confirm "Also uninstall external tools installed by sfoltire (${labels})? (default: keep them)"; then
+    approved=1
+  fi
+  if [ "$approved" != "1" ]; then
+    info "kept external tools installed by sfoltire: ${labels}"
+    return 0
+  fi
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    info "removing externally installed tool: ${id}"
+    if remove_external_tool "$id"; then
+      ok "removed ${id}"
+    else
+      warn "could not remove ${id} automatically (see above)"
+      failures=$((failures + 1))
+    fi
+  done <<EOF
+$ids
+EOF
+  if [ "$failures" = "0" ]; then
+    rm -f "$f" && ok "cleared ${f}"
+  else
+    info "kept ${f} for the tools that remain installed"
+  fi
+  return 0
 }
 
 safe_delete_path() { # safe_delete_path PATH -> 0 only for paths we may delete
@@ -285,7 +391,7 @@ remove_data_dir() { # remove_data_dir DATA_DIR -> rm -rf only with purge/yes/con
   fi
   if [ "$PURGE" = "1" ] || [ "$ASSUME_YES" = "1" ]; then
     : # approved via flags
-  elif ! confirm "Delete $dir (data, config, cache)?"; then
+  elif ! confirm "Delete $dir (data, config, cache)? (default: keep data)"; then
     info "kept $dir"
     return 0
   fi
@@ -326,6 +432,15 @@ main() {
   done
   if [ -t 0 ] || { [ -r /dev/tty ] && { : </dev/tty; } 2>/dev/null; }; then TTY=1; else TTY=0; fi
 
+  # Confirming the uninstall itself defaults to Yes: Enter proceeds.
+  # (User data further down keeps its safe [y/N] default.)
+  if [ "$ASSUME_YES" != "1" ] && [ "$PURGE" != "1" ]; then
+    if ! confirm_default_yes "Uninstall sfoltire?"; then
+      info "uninstall canceled; nothing was changed"
+      return 0
+    fi
+  fi
+
   printf '\n== stopping processes ==\n'
   stop_process_targets "$BIN_DIR"
   stop_embedder "$DATA_DIR"
@@ -350,6 +465,9 @@ main() {
 
   printf '\n== data ==\n'
   remove_data_dir "$DATA_DIR"
+
+  printf '\n== external tools installed by sfoltire ==\n'
+  offer_recorded_tools "$RECORDED_TOOLS_FILE"
 
   printf '\nuninstall complete\n'
   return 0

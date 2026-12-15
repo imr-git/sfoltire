@@ -54,6 +54,12 @@ pub fn powershell_path(system_root: &Path) -> PathBuf {
         .join("powershell.exe")
 }
 
+/// `--quiet`: console installers pass this so shortcut (un)install never
+/// blocks on the modal confirmation box. Errors are logged instead.
+pub fn wants_quiet(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--quiet")
+}
+
 /// Arguments for the uninstall shortcut: run the published uninstaller inside
 /// the console window that PowerShell opens for itself.
 pub fn uninstall_arguments() -> String {
@@ -96,6 +102,21 @@ mod tests {
             powershell_path(Path::new("C:/Windows")),
             PathBuf::from("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
         );
+    }
+
+    #[test]
+    fn quiet_flag_is_detected_only_when_present() {
+        let with_quiet: Vec<String> = ["--install-shortcuts", "--quiet"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(wants_quiet(&with_quiet));
+        let without: Vec<String> = ["--uninstall-shortcuts"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(!wants_quiet(&without));
+        assert!(!wants_quiet(&[]));
     }
 
     #[test]

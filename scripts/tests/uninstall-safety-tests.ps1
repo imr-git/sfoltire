@@ -54,6 +54,20 @@ try {
     Check 'safe delete: sibling outside roots denied' (-not (Test-SafeDeletePath -Path $outside))
     $parent = Split-Path -Parent $paths.InstallDir
     Check 'safe delete: install parent denied' (-not (Test-SafeDeletePath -Path $parent))
+
+    # Recorded external tools: object form and plain-string form both parse;
+    # a missing/corrupt file yields no entries (nothing offered for removal).
+    $recordedFile = Join-Path $tmpRoot 'installed-by-sfoltire.json'
+    Set-Content -Path $recordedFile -Encoding ASCII -Value '[{"id":"Docker.DockerDesktop","name":"Docker Desktop"},{"id":"Gyan.FFmpeg","name":"FFmpeg"}]'
+    $recorded = @(Get-RecordedExternalTools -Path $recordedFile)
+    Check 'recorded tools: object form parsed' (
+        ($recorded.Count -eq 2) -and (($recorded | ForEach-Object { $_.Id }) -contains 'Gyan.FFmpeg'))
+    Set-Content -Path $recordedFile -Encoding ASCII -Value '["ggml.llamacpp"]'
+    $recordedStrings = @(Get-RecordedExternalTools -Path $recordedFile)
+    Check 'recorded tools: string form parsed' (
+        ($recordedStrings.Count -eq 1) -and ($recordedStrings[0].Id -eq 'ggml.llamacpp'))
+    Check 'recorded tools: missing file yields none' (
+        @(Get-RecordedExternalTools -Path (Join-Path $tmpRoot 'nope.json')).Count -eq 0)
 } finally {
     Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item Env:SFOLTIRE_NO_MAIN -ErrorAction SilentlyContinue

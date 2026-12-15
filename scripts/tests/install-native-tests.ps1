@@ -112,6 +112,42 @@ try {
     Check 'Get-EnvValue: last wins, quotes stripped' `
         ((Get-EnvValue -Path $envFile -Key 'DATABASE_URL') -eq 'postgres://sfoltire:pw@127.0.0.1:5433/sfoltire')
 
+    # initdb argv: '--pwfile' and its path are separate tokens (regression:
+    # the old '--pwfile=' + path form split into two array elements and
+    # initdb rejected the path as a surplus positional argument on Win11).
+    $initArgs = @(Get-InitDbArguments -DataDirPath 'C:\a b\pgdata' -PwFilePath 'C:\a b\x.pwfile' -User 'sfoltire')
+    Check 'Get-InitDbArguments: --pwfile is its own token' ($initArgs[4] -eq '--pwfile')
+    Check 'Get-InitDbArguments: pwfile path is the next token' ($initArgs[5] -eq 'C:\a b\x.pwfile')
+    $initText = ($initArgs | ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
+    Check 'initdb command line quotes the pwfile path' ($initText.Contains('--pwfile "C:\a b\x.pwfile"'))
+    Check 'initdb command line quotes the data dir' ($initText.Contains('-D "C:\a b\pgdata"'))
+
+    # Optional-tools catalog: no winget PostgreSQL, exactly one LLM pick group.
+    $catalog = @(Get-ToolCatalog)
+    $catalogIds = @($catalog | ForEach-Object { $_.Id })
+    Check 'tool catalog has no PostgreSQL.PostgreSQL.17' ($catalogIds -notcontains 'PostgreSQL.PostgreSQL.17')
+    $llmGroup = @($catalog | Where-Object { $_.Group -match 'LLM runtime' })
+    Check 'tool catalog LLM group is llama.cpp/Ollama/LM Studio' (
+        ($llmGroup.Count -eq 3) -and
+        ($llmGroup.Name -contains 'llama.cpp') -and
+        ($llmGroup.Name -contains 'Ollama') -and
+        ($llmGroup.Name -contains 'LM Studio'))
+
+    # Recorded external tools: registration dedupes and persists ids.
+    Register-ExternalTool -Id 'Docker.DockerDesktop' -Name 'Docker Desktop'
+    Register-ExternalTool -Id 'Docker.DockerDesktop' -Name 'Docker Desktop'
+    Register-ExternalTool -Id 'ggml.llamacpp' -Name 'llama.cpp'
+    $recorded = @(Get-RecordedExternalTools -Path $InstalledToolsFile)
+    Check 'recorded tools dedupe by id' ($recorded.Count -eq 2)
+    Check 'recorded tools keep ids and names' (
+        (($recorded | ForEach-Object { $_.Id }) -contains 'ggml.llamacpp') -and
+        (($recorded | ForEach-Object { $_.Name }) -contains 'Docker Desktop'))
+
+    # Stop-before-replace: with nothing running from $InstallDir it is a no-op
+    # success (the live-stop path is covered by the Win11 VM run).
+    Check 'Stop-RunningInstalledBinaries: no-op success when nothing runs' `
+        (Stop-RunningInstalledBinaries)
+
     # Summary formatting.
     $summary = Format-NativeSummary -InstallDirPath $InstallDir -PgDataPath $PgDataDir -Port 5433 -WebUiUrl 'http://127.0.0.1:8083'
     Check 'Format-NativeSummary mentions port, data dir and uninstall' `

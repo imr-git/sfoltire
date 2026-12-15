@@ -37,7 +37,9 @@ use crate::managed::{
     data_dir, database_port, is_managed_pg, load_embedder_config, pg_runtime,
     resolve_embedder_paths, status_line, PgRuntime,
 };
-use crate::shortcuts::{powershell_path, shortcut_paths, uninstall_arguments, url_file_contents};
+use crate::shortcuts::{
+    powershell_path, shortcut_paths, uninstall_arguments, url_file_contents, wants_quiet,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -51,17 +53,41 @@ pub fn run() {
     let appdata = appdata_dir();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    // `--quiet` (console installers): no MessageBox at all, so the caller
+    // never blocks waiting for a mouse click. Errors go to the tray log and
+    // the exit code signals failure.
+    let quiet = wants_quiet(&args);
     if args.iter().any(|a| a == "--install-shortcuts") {
         match install_shortcuts(&exe_dir, &appdata, bind.port) {
-            Ok(()) => info_box("Start Menu shortcuts installed."),
-            Err(e) => fatal(&e),
+            Ok(()) => {
+                if !quiet {
+                    info_box("Start Menu shortcuts installed.");
+                }
+            }
+            Err(e) => {
+                if quiet {
+                    append_tray_log(&e);
+                    std::process::exit(1);
+                }
+                fatal(&e);
+            }
         }
         return;
     }
     if args.iter().any(|a| a == "--uninstall-shortcuts") {
         match uninstall_shortcuts(&appdata) {
-            Ok(()) => info_box("Start Menu shortcuts removed."),
-            Err(e) => fatal(&e),
+            Ok(()) => {
+                if !quiet {
+                    info_box("Start Menu shortcuts removed.");
+                }
+            }
+            Err(e) => {
+                if quiet {
+                    append_tray_log(&e);
+                    std::process::exit(1);
+                }
+                fatal(&e);
+            }
         }
         return;
     }

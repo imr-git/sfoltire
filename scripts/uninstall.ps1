@@ -69,6 +69,9 @@ $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\sfoltire'
 $DataDir = Join-Path $env:LOCALAPPDATA 'sfoltire'
 $GatewayExe = Join-Path $InstallDir 'sfoltire.exe'
 $TrayExe = Join-Path $InstallDir 'sfoltire-tray.exe'
+# Tools installed BY our installer (recorded by install.ps1). Only these are
+# ever offered for removal below - never tools the user already had.
+$InstalledToolsFile = Join-Path $DataDir 'installed-by-sfoltire.json'
 
 # --- output ----------------------------------------------------------------
 function Write-Step {
@@ -184,6 +187,40 @@ function Test-SafeDeletePath {
         if ($full.StartsWith($rootFull + $sep)) { return $true }
     }
     return $false
+}
+
+# Tools our installer recorded (winget ids). Accepts the object form the
+# installer writes plus a plain array of id strings.
+function Get-RecordedExternalTools {
+    param([string]$Path)
+    $entries = @()
+    if (-not (Test-Path $Path)) { return $entries }
+    try {
+        $parsed = Get-Content -Path $Path -Raw | ConvertFrom-Json
+        foreach ($item in @($parsed)) {
+            if ($null -eq $item) { continue }
+            if ($item -is [string]) {
+                $entries += [pscustomobject]@{ Id = $item; Name = $item }
+            } elseif ($item.id) {
+                $name = if ($item.name) { [string]$item.name } else { [string]$item.id }
+                $entries += [pscustomobject]@{ Id = [string]$item.id; Name = $name }
+            }
+        }
+    } catch {
+        Write-Warn "could not read $Path; ignoring recorded tools"
+    }
+    return $entries
+}
+
+function Set-RecordedExternalTools {
+    param([string]$Path, [object[]]$Entries)
+    if ($Entries.Count -eq 0) {
+        Remove-Item -Path $Path -Force -ErrorAction SilentlyContinue
+        return
+    }
+    $objects = @($Entries | ForEach-Object { [pscustomobject]@{ id = $_.Id; name = $_.Name } })
+    $json = ConvertTo-Json -InputObject $objects -Depth 3
+    [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 # --- process helpers ---------------------------------------------------------
@@ -375,6 +412,19 @@ function Invoke-DockerDownOffer {
 function Invoke-Uninstall {
     $paths = Resolve-UninstallPaths
     Write-Step 'Uninstall sfoltire (Windows)'
+    # Capture recorded tools NOW: step 7 may delete the data dir (and the
+    # tracking file inside it) before the step-9 offer below.
+    $recordedTools = @(Get-RecordedExternalTools -Path $InstalledToolsFile)
+
+    # 0) Confirming the uninstall itself defaults to Yes: Enter proceeds.
+    #    (User data further down keeps its safe [y/N] default.)
+    if (-not (Test-EveryDeleteConfirmed) -and (Test-UninstallInteractive)) {
+        $answer = Read-Choice -Prompt 'uninstall sfoltire from this machine? [Y/n]' -Default 'y'
+        if ($answer -match '^(n|no|b|back)$') {
+            Write-Info 'uninstall canceled; nothing was changed'
+            return
+        }
+    }
 
     # 1) Graceful process stop: tray first (it owns the gateway), then gateway.
     Stop-InstalledProcess -Name 'sfoltire-tray' -ExePath $paths.TrayExe | Out-Null
@@ -418,7 +468,8 @@ function Invoke-Uninstall {
     # 4) Start Menu + Startup shortcuts.
     if (Test-Path $paths.TrayExe) {
         try {
-            $process = Start-Process -FilePath $paths.TrayExe -ArgumentList '--uninstall-shortcuts' -Wait -PassThru
+            # --quiet: never block on the tray's modal MessageBox.
+            $process = Start-Process -FilePath $paths.TrayExe -ArgumentList '--uninstall-shortcuts', '--quiet' -Wait -PassThru
             if ($process.ExitCode -eq 0) {
                 Write-Ok 'Start Menu shortcuts removed'
             } else {
@@ -435,10 +486,11 @@ function Invoke-Uninstall {
     Remove-UserPathEntry -Dir $paths.InstallDir
 
     # 6) Install directory (binaries, portable pgsql, launchers, embedder.json).
+    #    Removing sfoltire itself defaults to Yes, like the gate above.
     $deleteInstall = (Test-EveryDeleteConfirmed)
     if (-not $deleteInstall -and (Test-UninstallInteractive)) {
-        $answer = Read-Choice -Prompt "delete $($paths.InstallDir) ? [y/N]" -Default 'n'
-        $deleteInstall = ($answer -match '^(y|yes)$')
+        $answer = Read-Choice -Prompt "delete $($paths.InstallDir) ? [Y/n]" -Default 'y'
+        $deleteInstall = ($answer -notmatch '^(n|no|b|back)$')
     }
     if ($deleteInstall) {
         Remove-Tree -Path $paths.InstallDir -Label 'install directory'
@@ -453,7 +505,7 @@ function Invoke-Uninstall {
     } elseif ($Yes -and -not $KeepData) {
         $deleteData = $true
     } elseif ((Test-UninstallInteractive) -and -not $KeepData) {
-        $answer = Read-Choice -Prompt "also delete user data in $($paths.DataDir) (pgdata, logs, .env, models)? [y/N]" -Default 'n'
+        $answer = Read-Choice -Prompt "also delete user data in $($paths.DataDir) (pgdata, logs, .env, models)? [y/N] (default: keep data)" -Default 'n'
         $deleteData = ($answer -match '^(y|yes)$')
     }
     if ($deleteData) {
@@ -464,6 +516,47 @@ function Invoke-Uninstall {
 
     # 8) Docker Compose stack, if present: offer down, never -v implicitly.
     Invoke-DockerDownOffer -ComposeDir $paths.DockerDir
+
+    # 9) External tools OUR installer installed (recorded at install time):
+    #    offer removal. Tools the user already had are never listed or touched.
+    $recorded = $recordedTools
+    if ($recorded.Count -gt 0) {
+        $labels = ($recorded | ForEach-Object { "$($_.Name) ($($_.Id))" }) -join ', '
+        $removeTools = $false
+        if ($Yes -or $Purge) {
+            $removeTools = $true
+        } elseif (Test-UninstallInteractive) {
+            $answer = Read-Choice -Prompt "also uninstall external tools installed by sfoltire ($labels)? [y/N]" -Default 'n'
+            $removeTools = ($answer -match '^(y|yes)$')
+        }
+        if ($removeTools) {
+            if (Get-Command 'winget' -ErrorAction SilentlyContinue) {
+                $remaining = @()
+                foreach ($tool in $recorded) {
+                    Write-Info "winget uninstall -e --id $($tool.Id)"
+                    $wingetArgs = @('uninstall', '-e', '--id', $tool.Id, '--silent',
+                        '--accept-source-agreements', '--accept-package-agreements')
+                    try {
+                        $process = Start-Process -FilePath 'winget' -ArgumentList $wingetArgs -Wait -PassThru -NoNewWindow
+                        if ($process.ExitCode -eq 0) {
+                            Write-Ok "uninstalled $($tool.Name)"
+                        } else {
+                            Write-Warn "winget uninstall of $($tool.Name) exited with $($process.ExitCode); keeping it recorded"
+                            $remaining += $tool
+                        }
+                    } catch {
+                        Write-Warn "could not uninstall $($tool.Name): $($_.Exception.Message)"
+                        $remaining += $tool
+                    }
+                }
+                Set-RecordedExternalTools -Path $InstalledToolsFile -Entries $remaining
+            } else {
+                Write-Warn "winget is not available; remove these tools manually: $labels"
+            }
+        } else {
+            Write-Info "kept external tools installed by sfoltire: $labels"
+        }
+    }
 
     Write-Step 'Uninstall sfoltire finished'
     Write-Info 'your other harnesses, models and PostgreSQL installs were not touched'
