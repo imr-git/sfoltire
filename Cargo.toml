@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/sfoltire-core", "crates/sfoltire-gateway"]
+# Windows-only tray companion: stays out of the main workspace so Docker,
+# Linux CI and `cargo test --workspace` never pull GUI/Windows dependencies.
+exclude = ["crates/sfoltire-tray"]
 
 [workspace.package]
 version = "0.1.1"

@@ -1,4 +1,5 @@
 /target
+/crates/sfoltire-tray/target
 .env
 .env.local
 *.log

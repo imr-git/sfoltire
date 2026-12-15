@@ -97,6 +97,7 @@ Docker Desktop ahora exige Windows 10 22H2 (build 19045) o Windows 11 23H2+, as�
    ```
 
 6. Abrí `http://127.0.0.1:8083`.
+7. Opcional: doble clic en **`sfoltire-tray.exe`** para modo silencioso en segundo plano. Muestra un ícono de bandeja con estado en vivo (verde = online + DB OK, ámbar = arrancando/degradado, rojo = detenido), supervisa `sfoltire.exe serve` sin dejar procesos huérfanos, y su menú contextual ofrece `Open Web UI`, `Run Doctor`, logs/`.env`, instalar/quitar accesos del Menú Inicio y el toggle **Start with Windows**.
 
 `ffmpeg` en el `PATH` solo hace falta para entradas de video. Si PostgreSQL, el LLM o el embedder están en otra máquina, apuntá las tres URLs a ese host y abrí los puertos `5433`, `8080` y `8082` en su firewall.
 
