@@ -49,16 +49,41 @@ flowchart LR
   M --> L
 ```
 
-## Inicio rápido en 60 segundos (Windows / macOS / Linux con Docker)
+## Inicio rápido (instalador, Docker o binario nativo)
+
+**Windows 10 / 11 / LTSC (PowerShell)** - el instalador detecta Docker/WSL, PostgreSQL, puertos de LLM locales y harnesses de código, verifica el SHA-256 del release y ofrece un menú numerado (binario nativo + bandeja, stack Docker, integración de harnesses, helper WSL2 para LTSC):
+
+```powershell
+irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex
+```
+
+Si preferís inspeccionarlo primero:
+
+```powershell
+irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 -OutFile install.ps1
+notepad install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+**Linux / macOS** - mismo menú (binario en `~/.local/bin`, stack Docker, integración de harnesses):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh | bash
+# inspeccionar primero:
+curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh -o install.sh
+less install.sh && bash install.sh
+```
+
+**Docker Compose (cualquier OS)**
 
 ```bash
 git clone https://github.com/jonidimo/sfoltire.git
 cd sfoltire
-cp .env.example .env   # set SFOLTIRE_UPSTREAM to your local LLM
+cp .env.example .env   # configurá SFOLTIRE_UPSTREAM con tu LLM local
 docker compose up -d
 ```
 
-**PowerShell (Windows)**
+**PowerShell (Windows, Docker Desktop)**
 
 ```powershell
 git clone https://github.com/jonidimo/sfoltire.git
@@ -108,6 +133,7 @@ Docker Desktop ahora exige Windows 10 22H2 (build 19045) o Windows 11 23H2+, as�
 ```bash
 sfoltire doctor   # solo lectura: DB + pgvector/pg_trgm, embedder, upstream, docker/ffmpeg
 sfoltire init     # asistente interactivo, escribe .env (solo con TTY)
+sfoltire integrate # conecta MCP + Agent Skill en los harnesses detectados
 ```
 
 `doctor` sale con `0` si está todo listo, `1` con advertencias (por ejemplo falta `ffmpeg` o el embedder es opcional) y `2` si PostgreSQL no es alcanzable. Nunca imprime claves: la URL de la base se muestra enmascarada.
@@ -123,7 +149,18 @@ sfoltire init     # asistente interactivo, escribe .env (solo con TTY)
 
 La topología 3 es el camino sin instalación: una laptop usa un servidor de la LAN sin instalar PostgreSQL, embedder ni modelo localmente. `init` se niega a correr sin TTY; `serve` y `mcp` nunca piden input.
 
-> **Windows 10 LTSC + Docker:** Docker Desktop no se instala en LTSC 2021. Usá WSL2 con Docker Engine dentro de la distro (corré `docker compose up -d` desde el repo montado), o el camino nativo `.exe` de arriba.
+### Conectar tu harness de código: `sfoltire integrate`
+
+```bash
+sfoltire integrate                          # menú numerado de harnesses detectados
+sfoltire integrate --all                     # todos los detectados
+sfoltire integrate --harness opencode --dry-run
+sfoltire integrate --uninstall               # quita solo las entradas de sfoltire
+```
+
+Detecta OpenCode, Claude Code, Pi, Hermes, Antigravity y Cursor en sus directorios de configuración estándar, instala el Agent Skill portable en `~/.agents/skills/sfoltire/SKILL.md` para pi/opencode (el mismo `skills/sfoltire/SKILL.md` del repo, embebido en el binario) y fusiona el servidor MCP de sfoltire (`sfoltire mcp`) en la configuración de cada harness sin pisar otros providers ni servidores MCP. Todo archivo modificado se respalda antes a `<archivo>.bak`; la edición es quirúrgica — solo se agrega o refresca la entrada `sfoltire`, así que los comentarios, las claves ajenas, el formato y cualquier campo extra que ya tuviera esa entrada (`environment`, `timeout`, ...) se conservan. Para Pi imprime el snippet de provider `http://127.0.0.1:8083/v1` (más el fallback CLI `sfoltire query`), y para Hermes imprime un snippet YAML no destructivo que lo enruta por sfoltire y sube/desactiva la compactación interna de Hermes para que los dos compresores no peleen. `--dry-run` muestra lo que cambiaría, `--uninstall` quita solo las entradas de sfoltire, y nunca pregunta si stdin no es una TTY.
+
+> **Windows 10 LTSC + Docker:** Docker Desktop no se instala en LTSC 2021. Usá WSL2 con Docker Engine dentro de la distro (corré `docker compose up -d` desde el repo montado), o el camino nativo `.exe` de arriba. La opción `[4]` de `scripts/install.ps1` automatiza WSL2 + Ubuntu 24.04 + Docker Engine.
 
 ## Comparación con el ecosistema
 

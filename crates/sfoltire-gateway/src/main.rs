@@ -6,6 +6,7 @@
 //! sfoltire migrate  # apply SQL migrations
 //! sfoltire doctor   # read-only environment diagnostics
 //! sfoltire init     # interactive .env setup wizard (TTY only)
+//! sfoltire integrate # wire MCP + Agent Skill into detected coding harnesses
 //! sfoltire index    # tree-sitter index of a project into memory
 //! sfoltire watch    # incremental reindex while you edit
 //! sfoltire query    # hybrid search from the terminal
@@ -72,6 +73,23 @@ enum Command {
         /// Overwrite an existing `.env` without asking (it is still backed up).
         #[arg(long)]
         force: bool,
+    },
+    /// Connect coding harnesses (OpenCode, Claude Code, Pi, Hermes, ...) to
+    /// sfoltire: MCP server entries and the portable Agent Skill.
+    Integrate {
+        /// Apply every detected harness without asking.
+        #[arg(long)]
+        all: bool,
+        /// Show the files that would change without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove the sfoltire entries instead of adding them.
+        #[arg(long)]
+        uninstall: bool,
+        /// Target one harness by id (skill, opencode, claude, pi, hermes,
+        /// antigravity, cursor).
+        #[arg(long, value_name = "NAME", conflicts_with = "all")]
+        harness: Option<String>,
     },
     /// Index a project with tree-sitter.
     Index {
@@ -254,9 +272,24 @@ fn init_tracing(filter: &str, stderr_only: bool) {
 }
 
 async fn run(cli: Cli) -> Result<i32, GatewayError> {
+    if let Command::Integrate {
+        all,
+        dry_run,
+        uninstall,
+        harness,
+    } = &cli.command
+    {
+        return Ok(sfoltire_gateway::integrate::run(
+            *all,
+            *dry_run,
+            *uninstall,
+            harness.as_deref(),
+        ));
+    }
     let mut cfg = Config::from_env()?;
 
     match cli.command {
+        Command::Integrate { .. } => unreachable!("integrate is handled before config loading"),
         Command::Migrate => {
             let pool = store::connect(&cfg.database_url, 2).await?;
             store::migrate(&pool).await?;

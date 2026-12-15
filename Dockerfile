@@ -9,6 +9,8 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
+# `integrate` embeds the Agent Skill with include_str!.
+COPY skills ./skills
 
 # `sqlx::migrate!` embeds the migrations at compile time; there are no
 # compile-time `query!` macros, so no live database is needed to build.

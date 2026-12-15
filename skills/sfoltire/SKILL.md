@@ -1,6 +1,6 @@
 ---
 name: sfoltire
-description: Use sfoltire MCP for folded-context surgical/batch recall (`mem:id`), 4-leg hybrid RAG (`search_hybrid`), and multi-agent Blackboard truth tracking (`CLAIMED`/`VERIFIED_TRUE`/`FALSIFIED`/`STALE`).
+description: Use sfoltire MCP for folded-context surgical/batch recall (`mem:id`), 4-leg hybrid RAG (`search_hybrid`), AST code inspection (`code_inspect`), and multi-agent Blackboard truth tracking (`CLAIMED`/`VERIFIED_TRUE`/`FALSIFIED`/`STALE`).
 ---
 
 # sfoltire Protocol
