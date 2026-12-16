@@ -87,9 +87,12 @@ enum Command {
         #[arg(long)]
         uninstall: bool,
         /// Target one harness by id (skill, opencode, claude, pi, hermes,
-        /// antigravity, cursor).
+        /// antigravity, cursor, lmstudio, minagent).
         #[arg(long, value_name = "NAME", conflicts_with = "all")]
         harness: Option<String>,
+        /// Do not install the universal Agent Skill bundled with opencode/pi.
+        #[arg(long)]
+        no_skill: bool,
     },
     /// Index a project with tree-sitter.
     Index {
@@ -276,6 +279,7 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
         all,
         dry_run,
         uninstall,
+        no_skill,
         harness,
     } = &cli.command
     {
@@ -283,6 +287,7 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
             *all,
             *dry_run,
             *uninstall,
+            *no_skill,
             harness.as_deref(),
         ));
     }

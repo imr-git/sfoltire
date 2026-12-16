@@ -29,7 +29,22 @@ description: Use sfoltire MCP for folded-context surgical/batch recall (`mem:id`
   - Live tail pin / watchdog datum -> `predicate: "pin"` or `"live_<name>"` with `"VERIFIED_TRUE"` (0% prefix-cache invalidation).
 - **Audit parallel work:** `blackboard_stats({ project })`.
 
-## 4. Pi `codemode` Batch Pattern
+## 4. OpenCode Code Mode (plain objects)
+
+OpenCode's Code Mode exposes tools under `tools.<server>.<tool>` and resolves
+each call directly to the tool's result (a plain JavaScript object). Do **not**
+unwrap `content[0].text` there:
+```js
+// OpenCode Code Mode: results are already objects.
+const [ledger, hits] = await Promise.all([
+  tools.sfoltire.truth_query({ project: "sfoltire" }),
+  tools.sfoltire.search_hybrid({ query: "CycleSentinel", top_k: 5 }),
+]);
+return { ledger, hits };
+```
+
+**Pi `codemode` note:** Pi exposes the same tools as `mcp__sfoltire__*` and
+wraps every result in MCP content, so parse the first text block:
 ```js
 const parse = (r) => JSON.parse(r.content[0].text);
 const [ledger, hits] = await Promise.all([

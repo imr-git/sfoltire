@@ -156,7 +156,8 @@ function Read-Choice {
 
 function Read-Confirm {
     param([string]$Prompt, [string]$Default = 'n')
-    return Read-Choice -Prompt "$Prompt [y/N, b=back]" -Default $Default
+    $suffix = if ($Default -match '^(y|yes)$') { '[Y/n, b=back]' } else { '[y/N, b=back]' }
+    return Read-Choice -Prompt "$Prompt $suffix" -Default $Default
 }
 
 function Wait-Menu {
@@ -196,6 +197,14 @@ function Set-EnvValue {
     if (-not $matched) { $lines = @($lines) + "$Key=$Value" }
     [System.IO.File]::WriteAllLines($Path, [string[]]$lines)
     return $true
+}
+
+# Write a default only when the key is absent, so an explicit user value (for
+# example a manual SFOLTIRE_UPSTREAM_MAX_CTX=<window>) is never clobbered.
+function Set-EnvDefault {
+    param([string]$Path, [string]$Key, [string]$Value)
+    if (Get-EnvValue -Path $Path -Key $Key) { return $false }
+    return [bool](Set-EnvValue -Path $Path -Key $Key -Value $Value)
 }
 
 # Run a native command with stderr discarded without tripping
@@ -353,6 +362,7 @@ function Get-Harness {
     $homeDir = $env:USERPROFILE
     if ((Test-Path (Join-Path $homeDir '.config\opencode\opencode.json')) -or
         (Test-Path (Join-Path $homeDir '.config\opencode\opencode.jsonc')) -or
+        ($env:LOCALAPPDATA -and (Test-Path (Join-Path $env:LOCALAPPDATA 'opencode'))) -or
         (Test-Command 'opencode')) {
         $found += 'opencode'
     }
@@ -368,6 +378,11 @@ function Get-Harness {
         $found += 'cursor'
     }
     if (Test-Path (Join-Path $homeDir '.gemini\antigravity')) { $found += 'antigravity' }
+    if ((Test-Path (Join-Path $homeDir '.lmstudio\mcp.json')) -or
+        (Test-Path (Join-Path $homeDir '.lmstudio'))) {
+        $found += 'lmstudio'
+    }
+    if (Test-Path (Join-Path (Get-Location) '.minagent')) { $found += 'minagent' }
     return $found
 }
 
@@ -615,11 +630,70 @@ function Register-ExternalTool {
     Write-Info "recorded externally installed tool: $Id ($InstalledToolsFile)"
 }
 
+# App Installer (which ships winget) is missing from some LTSC / debloated
+# images. Installing the official msixbundle is a per-user operation and does
+# not need Administrator rights.
+function Install-AppInstaller {
+    $bundle = Join-Path $env:TEMP 'Microsoft.DesktopAppInstaller.msixbundle'
+    try {
+        Get-File -Url 'https://aka.ms/getwinget' -Out $bundle
+        Add-AppxPackage -Path $bundle -ErrorAction Stop
+        Update-SessionPath
+        if (Test-Command 'winget') {
+            Write-Ok 'App Installer (winget) installed'
+            return $true
+        }
+        Write-Warn 'App Installer was installed but winget is not on PATH yet; open a new terminal and re-run'
+        return $false
+    } catch {
+        Write-Warn "could not install App Installer: $($_.Exception.Message)"
+        Write-Info 'download it manually: https://aka.ms/getwinget'
+        return $false
+    } finally {
+        Remove-Item -Path $bundle -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Ask once per run. Without winget the caller continues to a direct download
+# (llama.cpp zip) or prints the official URL instead of prompting per package.
+function Initialize-WingetFallback {
+    if (Test-Command 'winget') { return $true }
+    if ($null -ne $script:WingetFallbackOk) { return [bool]$script:WingetFallbackOk }
+    Write-Warn 'winget is not installed on this system (App Installer is missing)'
+    while ($true) {
+        $choice = Read-Choice -Prompt 'winget is not installed; attempt to install winget (App Installer) or open the official download URL? [i=install, o=open URL, s=skip]' -Default 'o'
+        if ($choice -match '^(i|install)$') {
+            $script:WingetFallbackOk = Install-AppInstaller
+            if ($script:WingetFallbackOk) { return $true }
+            # Install-AppInstaller failed (e.g. Windows 10 LTSC missing Store
+            # or VCLibs): degrade cleanly instead of looping back into the
+            # same prompt forever.
+            Write-Info 'App Installer could not be installed on this system'
+            Write-Info 'official download: https://aka.ms/getwinget'
+            Write-Info 'releases page: https://github.com/microsoft/winget-cli/releases/latest'
+            $script:WingetFallbackOk = $false
+            return $false
+        }
+        if ($choice -match '^(o|open)$') {
+            if (Test-InteractiveHost) {
+                try { Start-Process 'https://aka.ms/getwinget' | Out-Null } catch { Write-Verbose "could not open the browser: $_" }
+            }
+            Write-Info 'official download: https://aka.ms/getwinget'
+            $script:WingetFallbackOk = $false
+            return $false
+        }
+        if ($choice -match '^(s|skip|b|back)$') {
+            $script:WingetFallbackOk = $false
+            return $false
+        }
+        Write-Warn 'choose i, o or s'
+    }
+}
+
 function Install-WingetPackage {
     param([string]$Id, [string]$Name, [string]$Url, [bool]$Record = $true)
-    if (-not (Test-Command 'winget')) {
-        Write-Warn 'winget is not available on this system'
-        Write-Info "official download: $Url"
+    if (-not (Initialize-WingetFallback)) {
+        Write-Info "winget unavailable: install $Name manually from $Url"
         return $false
     }
     Write-Info "running: winget install -e --id $Id --silent"
@@ -705,14 +779,27 @@ function Resolve-DockerDaemon {
                     Write-Warn "Docker Desktop executable not found at $desktop; start the Docker engine manually, then re-run this option"
                 }
                 $deadline = (Get-Date).AddSeconds(90)
+                $attemptStart = Get-Date
+                $desktopExited = $false
                 while ((Get-Date) -lt $deadline) {
                     if (Test-DockerDaemon) {
                         Write-Ok 'Docker daemon is responding'
                         return $true
                     }
+                    # Docker Desktop owns the daemon: if the GUI exited (first-run
+                    # prompt dismissed, crash, license dialog), waiting the full
+                    # 90s is pointless. Give it 10s to register as a process.
+                    if (((Get-Date) - $attemptStart).TotalSeconds -ge 10 -and
+                        -not (Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue)) {
+                        Write-Warn 'Docker Desktop is no longer running; start it from the Start menu and re-run this option'
+                        $desktopExited = $true
+                        break
+                    }
                     Start-Sleep -Seconds 2
                 }
-                Write-Warn 'Docker daemon did not come online within 90s; start Docker Desktop and re-run this option'
+                if (-not $desktopExited) {
+                    Write-Warn 'Docker daemon did not come online within 90s; start Docker Desktop and re-run this option'
+                }
             }
             '2' {
                 Install-Wsl2DockerEngine | Out-Null
@@ -1096,9 +1183,14 @@ function Install-Binary {
     $step = 0
     while ($true) {
         if ($step -eq 0) {
-            $answer = Read-Confirm 'connect detected coding harnesses (MCP + Agent Skill) now?'
-            if ($answer -match '^(b|back)$') { return }
-            if ($answer -match '^(y|yes)$') { Invoke-Integrate }
+            $harnesses = @(Get-Harness)
+            if ($harnesses.Count -eq 0) {
+                Write-Info 'no coding harness detected; run "sfoltire integrate" later to connect one'
+            } else {
+                $answer = Read-Confirm ("connect detected coding harnesses (" + ($harnesses -join ', ') + ") now?")
+                if ($answer -match '^(b|back)$') { return }
+                if ($answer -match '^(y|yes)$') { Invoke-Integrate }
+            }
             $step = 1
             continue
         }
@@ -1319,6 +1411,8 @@ function Get-LlamaServer {
         if ($cmd) { return $cmd.Source }
     }
     $roots = @(
+        (Join-Path $InstallDir 'llama'),
+        $InstallDir,
         (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'),
         (Join-Path $env:LOCALAPPDATA 'Programs')
     )
@@ -1331,11 +1425,78 @@ function Get-LlamaServer {
     return $null
 }
 
+function Select-LlamaCppAsset {
+    # Prefer the portable CPU build (no AVX2 requirement), then AVX2, then any
+    # CPU-only Windows x64 zip. GPU/runtime builds (CUDA, Vulkan, ...) are
+    # deliberately skipped: the generic fallback below must never match them.
+    param($Assets)
+    $list = @($Assets)
+    # Matches any GPU/runtime zip name in any casing.
+    $gpuPattern = '(?i)(cuda|cudart|vulkan|sycl|hip|rocm|opencl|kompute)'
+    $asset = $list | Where-Object { $_.name -match '^llama-.*bin-win-cpu-x64\.zip$' } | Select-Object -First 1
+    if (-not $asset) {
+        $asset = $list | Where-Object { $_.name -match '^llama-.*bin-win-avx2-x64\.zip$' } | Select-Object -First 1
+    }
+    if (-not $asset) {
+        # Generic Windows x64 zip fallback, but anchored to llama- zips and
+        # filtered through the GPU exclusion: 'cudart-llama-bin-win-cuda-*'
+        # runtime zips must never be picked here.
+        $asset = $list | Where-Object {
+            $_.name -match '^llama-.*bin-win-.*x64\.zip$' -and $_.name -notmatch $gpuPattern
+        } | Select-Object -First 1
+    }
+    return $asset
+}
+
+function Install-LlamaCppZip {
+    # No winget (LTSC / debloated image): fetch the official Windows x64 CPU
+    # build straight from ggml-org/llama.cpp and keep it under <install>\llama.
+    $dest = Join-Path $InstallDir 'llama'
+    New-Item -ItemType Directory -Path $dest -Force | Out-Null
+    try {
+        Write-Info 'querying recent llama.cpp releases (GitHub API)'
+        # /releases/latest only carries the nightly tag file (no zip assets),
+        # so iterate the 10 most recent releases newest-first and take the
+        # first one whose assets include a Windows x64 CPU zip.
+        $releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10' -UseBasicParsing -Headers @{ 'User-Agent' = 'sfoltire-installer' }
+        $asset = $null
+        foreach ($release in @($releases)) {
+            $candidate = Select-LlamaCppAsset -Assets $release.assets
+            if ($candidate) { $asset = $candidate; break }
+        }
+        if (-not $asset) { throw 'no recent llama.cpp release has a Windows x64 CPU zip asset' }
+        $zip = Join-Path $env:TEMP $asset.name
+        Write-Info "downloading $($asset.name) (~$([math]::Round($asset.size / 1MB)) MB)"
+        Get-File -Url $asset.browser_download_url -Out $zip
+        Expand-Archive -Path $zip -DestinationPath $dest -Force
+        Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue
+        $exe = Get-ChildItem -Path $dest -Filter 'llama-server.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $exe) { throw 'llama-server.exe was not found after extracting the archive' }
+        Write-Ok "llama.cpp installed: $($exe.FullName)"
+        return $exe.FullName
+    } catch {
+        Write-Warn "could not download llama.cpp: $($_.Exception.Message)"
+        Write-Info "official release: $LlamaCppUrl"
+        return $null
+    }
+}
+
 function Install-LlamaCpp {
     $existing = Get-LlamaServer
     if ($existing) {
         Write-Ok "llama.cpp already installed: $existing"
         return $true
+    }
+    if (-not (Test-Command 'winget')) {
+        $answer = Read-Confirm "llama.cpp is missing and winget is unavailable: download the official Windows x64 CPU build into $InstallDir\llama now?"
+        if ($answer -match '^(b|back)$') { return $null }
+        if ($answer -match '^(y|yes)$') {
+            $exe = Install-LlamaCppZip
+            if ($exe) { return $true }
+            return $false
+        }
+        Write-Info "official release: $LlamaCppUrl"
+        return $false
     }
     $answer = Read-Confirm 'llama.cpp is missing: install it with winget now?'
     if ($answer -match '^(b|back)$') { return $null }
@@ -1520,7 +1681,7 @@ function Install-Embedder {
     if (-not $llama) {
         while (-not $llama) {
             Write-Warn 'llama-server (llama.cpp) was not found on PATH'
-            Write-Host '  1) install llama.cpp now (winget)'
+            Write-Host '  1) install llama.cpp now (winget, or the official CPU zip when winget is unavailable)'
             Write-Host '  2) show the official release page'
             Write-Host '  b) back'
             $choice = Read-Choice -Prompt 'choose [1-2, b]' -Default '1'
@@ -1554,7 +1715,7 @@ function Install-Embedder {
     Set-EmbedderEnv -Path $envPath -Url $url
     Write-Info "model page: $($model.Url)"
 
-    $answer = Read-Confirm 'start the embedder now? (the first run downloads the model)'
+    $answer = Read-Confirm 'start the embedder now? (the first run downloads the model)' -Default 'y'
     if ($answer -match '^(b|back)$') { return }
     if ($answer -match '^(y|yes)$') {
         try {
@@ -2060,6 +2221,7 @@ function Install-NativeStack {
             [System.IO.File]::WriteAllText($pwFile, $pgPassword, (New-Object System.Text.UTF8Encoding($false)))
             $initArgs = (Get-InitDbArguments -DataDirPath $PgDataDir -PwFilePath $pwFile -User $PgUser |
                 ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
+            Write-Host '-- initializing PostgreSQL 17 cluster (this may take 1-2 minutes)...' -ForegroundColor DarkGray
             $process = Start-Process -FilePath $initdb -ArgumentList $initArgs -Wait -PassThru -NoNewWindow
             if ($process.ExitCode -ne 0) {
                 # Brand-new cluster only (PG_VERSION did not exist before this
@@ -2151,12 +2313,19 @@ function Install-NativeStack {
         Write-Warn "no DATABASE_URL found in $envPath`: set it before migrate can reach PostgreSQL"
     }
     $llmPorts = @(Get-LlmPort)
-    if ($llmPorts.Count -gt 0) {
-        $upstreamNow = Get-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM'
-        if ((-not $upstreamNow) -or ($upstreamNow -match 'host\.docker\.internal')) {
-            Set-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM' -Value "http://127.0.0.1:$($llmPorts[0])/v1" | Out-Null
-            Write-Ok "SFOLTIRE_UPSTREAM=http://127.0.0.1:$($llmPorts[0])/v1"
-        }
+    $localLlmPort = if ($llmPorts.Count -gt 0) { $llmPorts[0] } else { 8080 }
+    $upstreamNow = Get-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM'
+    if ((-not $upstreamNow) -or ($upstreamNow -match 'host\.docker\.internal')) {
+        # Native install: the gateway and the LLM share this machine, so a
+        # Docker-only hostname would never resolve. Keep any explicit LAN URL.
+        Set-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM' -Value "http://127.0.0.1:$localLlmPort/v1" | Out-Null
+        Write-Ok "SFOLTIRE_UPSTREAM=http://127.0.0.1:$localLlmPort/v1"
+    }
+    # 0 = auto-detect: the gateway probes the upstream context window at boot
+    # instead of trusting a hardcoded ceiling. Only written when absent, so an
+    # explicit SFOLTIRE_UPSTREAM_MAX_CTX=<window> in .env is preserved.
+    if (Set-EnvDefault -Path $envPath -Key 'SFOLTIRE_UPSTREAM_MAX_CTX' -Value '0') {
+        Write-Ok 'SFOLTIRE_UPSTREAM_MAX_CTX=0 (auto-detect)'
     }
     if (Test-Path $GatewayExe) {
         Push-Location $InstallDir
@@ -2189,8 +2358,13 @@ function Install-NativeStack {
     } else {
         Write-Warn 'health check did not confirm db.ok within 8s; the tray may still be starting'
     }
-    $answer = Read-Confirm 'connect detected coding harnesses (MCP + Agent Skill) now?'
-    if ($answer -match '^(y|yes)$') { Invoke-Integrate }
+    $harnesses = @(Get-Harness)
+    if ($harnesses.Count -eq 0) {
+        Write-Info 'no coding harness detected; run "sfoltire integrate" after installing your client'
+    } else {
+        $answer = Read-Confirm ("connect detected coding harnesses (" + ($harnesses -join ', ') + ") now?")
+        if ($answer -match '^(y|yes)$') { Invoke-Integrate }
+    }
     if ($dbOk) {
         Open-WebUi
     }

@@ -21,7 +21,7 @@ $env:SFOLTIRE_NO_MAIN = '1'
 
 try {
     $installPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'install.ps1'
-    . $installPath
+    . $installPath -NoMain -NonInteractive
     if (-not (Get-Command New-PgPassword -ErrorAction SilentlyContinue)) {
         Write-Host '[fail] dot-source defines New-PgPassword'
         exit 1
@@ -112,6 +112,21 @@ try {
     Check 'Get-EnvValue: last wins, quotes stripped' `
         ((Get-EnvValue -Path $envFile -Key 'DATABASE_URL') -eq 'postgres://sfoltire:pw@127.0.0.1:5433/sfoltire')
 
+    # .env defaults: Set-EnvDefault writes only when the key is absent, so an
+    # explicit user value (e.g. SFOLTIRE_UPSTREAM_MAX_CTX=<window>) survives.
+    $defaultFile = Join-Path $tmpRoot '.env.defaults'
+    Set-Content -Path $defaultFile -Encoding ASCII -Value 'SFOLTIRE_UPSTREAM_MAX_CTX=65536'
+    $keptExisting = Set-EnvDefault -Path $defaultFile -Key 'SFOLTIRE_UPSTREAM_MAX_CTX' -Value '0'
+    Check 'Set-EnvDefault: absent-key default written' `
+        ((Set-EnvDefault -Path $defaultFile -Key 'SFOLTIRE_NEW_DEFAULT' -Value '1') -and
+            ((Get-EnvValue -Path $defaultFile -Key 'SFOLTIRE_NEW_DEFAULT') -eq '1'))
+    Check 'Set-EnvDefault: existing value preserved (no clobber)' `
+        ((-not $keptExisting) -and
+            ((Get-EnvValue -Path $defaultFile -Key 'SFOLTIRE_UPSTREAM_MAX_CTX') -eq '65536'))
+    $missingFile = Join-Path $tmpRoot '.env.missing'
+    Check 'Set-EnvDefault: false when the env file does not exist' `
+        (-not (Set-EnvDefault -Path $missingFile -Key 'SFOLTIRE_UPSTREAM_MAX_CTX' -Value '0'))
+
     # initdb argv: '--pwfile' and its path are separate tokens (regression:
     # the old '--pwfile=' + path form split into two array elements and
     # initdb rejected the path as a surplus positional argument on Win11).
@@ -142,6 +157,101 @@ try {
     Check 'recorded tools keep ids and names' (
         (($recorded | ForEach-Object { $_.Id }) -contains 'ggml.llamacpp') -and
         (($recorded | ForEach-Object { $_.Name }) -contains 'Docker Desktop'))
+
+    # winget fallback: a missing App Installer is asked about once, never by
+    # package, and the non-interactive default only prints the official URL.
+    if (-not (Get-Command 'winget' -ErrorAction SilentlyContinue)) {
+        Check 'Initialize-WingetFallback: false without winget' (-not (Initialize-WingetFallback))
+        Check 'Install-WingetPackage: no install attempt without winget' `
+            (-not (Install-WingetPackage -Id 'Test.Package' -Name 'Test' -Url 'https://example.invalid'))
+    }
+
+    # winget fallback: a failed Install-AppInstaller degrades once (prints the
+    # official URL) instead of looping back into the same prompt.
+    if (-not (Get-Command 'winget' -ErrorAction SilentlyContinue)) {
+        $script:WingetFallbackOk = $null
+        $script:WingetPromptCount = 0
+        $origReadChoice = (Get-Command Read-Choice).ScriptBlock
+        $origInstallAppInstaller = (Get-Command Install-AppInstaller).ScriptBlock
+        function Install-AppInstaller { return $false }
+        function Read-Choice { param([string]$Prompt, [string]$Default = '') $script:WingetPromptCount++; if ($script:WingetPromptCount -le 1) { return 'i' } return 's' }
+        $wingetResult = @(Initialize-WingetFallback 6>&1)
+        $wingetText = (($wingetResult | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { [string]$_.MessageData }) -join "`n")
+        $wingetReturns = @($wingetResult | Where-Object { $_ -isnot [System.Management.Automation.InformationRecord] })
+        Check 'Initialize-WingetFallback: failed install returns false' `
+            (($wingetReturns.Count -ge 1) -and (-not [bool]$wingetReturns[-1]))
+        Check 'Initialize-WingetFallback: failed install does not re-prompt (no loop)' `
+            ($script:WingetPromptCount -eq 1)
+        Check 'Initialize-WingetFallback: failed install prints the official download URL' `
+            ($wingetText -match 'aka\.ms/getwinget')
+        Set-Item -Path Function:Read-Choice -Value $origReadChoice
+        Set-Item -Path Function:Install-AppInstaller -Value $origInstallAppInstaller
+        $script:WingetFallbackOk = $null
+    }
+
+    # llama.cpp release asset preference: portable CPU zip, then AVX2, never CUDA.
+    $picked = Select-LlamaCppAsset -Assets @(
+        [pscustomobject]@{ name = 'llama-b1-bin-win-cuda-x64.zip' }
+        [pscustomobject]@{ name = 'llama-b1-bin-win-cpu-x64.zip' }
+        [pscustomobject]@{ name = 'llama-b1-bin-win-avx2-x64.zip' })
+    Check 'Select-LlamaCppAsset: portable CPU zip wins' ($picked.name -eq 'llama-b1-bin-win-cpu-x64.zip')
+    $pickedAvx = Select-LlamaCppAsset -Assets @(
+        [pscustomobject]@{ name = 'llama-b1-bin-win-cuda-x64.zip' }
+        [pscustomobject]@{ name = 'llama-b1-bin-win-avx2-x64.zip' })
+    Check 'Select-LlamaCppAsset: AVX2 fallback' ($pickedAvx.name -eq 'llama-b1-bin-win-avx2-x64.zip')
+
+    # GPU/runtime zips must never win, even via the generic fallback (the old
+    # 3rd fallback `bin-win-.*x64\.zip$` matched cudart-llama-bin-win-cuda-*).
+    Check 'Select-LlamaCppAsset: CUDA runtime zip alone returns null' `
+        ($null -eq (Select-LlamaCppAsset -Assets @(
+            [pscustomobject]@{ name = 'cudart-llama-bin-win-cuda-12.4-x64.zip' })))
+    Check 'Select-LlamaCppAsset: vulkan/rocm/sycl zips never win' `
+        ($null -eq (Select-LlamaCppAsset -Assets @(
+            [pscustomobject]@{ name = 'llama-b1-bin-win-vulkan-x64.zip' },
+            [pscustomobject]@{ name = 'llama-b1-bin-win-rocm-10.0-x64.zip' },
+            [pscustomobject]@{ name = 'llama-b1-bin-win-sycl-x64.zip' })))
+    Check 'Select-LlamaCppAsset: anchored fallback still accepts a non-GPU llama zip' `
+        ((Select-LlamaCppAsset -Assets @(
+            [pscustomobject]@{ name = 'llama-b1-bin-win-cpu-avx2-x64.zip' })).name -eq 'llama-b1-bin-win-cpu-avx2-x64.zip')
+
+    # Release iteration: /releases/latest only carries nightly-tag.txt, so the
+    # lookup walks recent releases and takes the first CPU zip. Stubs shadow
+    # Invoke-RestMethod/Get-File in this scope and are restored afterwards.
+    $env:TEMP = $tmpRoot
+    # Keep the extraction target inside the test temp dir, never a real profile.
+    $origInstallDir = $InstallDir
+    $InstallDir = Join-Path $tmpRoot 'llama-install'
+    $origGetFile = (Get-Command Get-File).ScriptBlock
+    function Invoke-RestMethod {
+        param([string]$Uri, [switch]$UseBasicParsing, $Headers)
+        # Reality today: /releases/latest carries only nightly-tag.txt (no zips);
+        # the zip assets live in the recent-releases feed.
+        if ($Uri -match 'releases/latest') {
+            return @([pscustomobject]@{ tag_name = 'v1.1.1'; assets = @([pscustomobject]@{ name = 'nightly-tag.txt' }) })
+        }
+        return $script:LlamaReleasesStub
+    }
+    function Get-File { param([string]$Url, [string]$Out) $script:LlamaDownloadedUrls += $Url; throw 'stub: download intercepted' }
+    $script:LlamaDownloadedUrls = @()
+    $script:LlamaReleasesStub = @(
+        [pscustomobject]@{ tag_name = 'b13359'; assets = @([pscustomobject]@{ name = 'nightly-tag.txt' }) },
+        [pscustomobject]@{ tag_name = 'b13358'; assets = @(
+            [pscustomobject]@{ name = 'cudart-llama-bin-win-cuda-12.4-x64.zip' },
+            [pscustomobject]@{ name = 'llama-b13358-bin-win-cpu-x64.zip'; size = 26MB; browser_download_url = 'https://example.invalid/llama-b13358-bin-win-cpu-x64.zip' }) })
+    $null = Install-LlamaCppZip
+    Check 'Install-LlamaCppZip: nightly-only release skipped, CPU zip of next release downloaded' `
+        (($script:LlamaDownloadedUrls.Count -eq 1) -and
+            ($script:LlamaDownloadedUrls[0] -eq 'https://example.invalid/llama-b13358-bin-win-cpu-x64.zip'))
+    $script:LlamaReleasesStub = @(
+        [pscustomobject]@{ tag_name = 'b13359'; assets = @(
+            [pscustomobject]@{ name = 'cudart-llama-bin-win-cuda-12.4-x64.zip'; size = 373MB; browser_download_url = 'https://example.invalid/cudart.zip' }) })
+    $script:LlamaDownloadedUrls = @()
+    $cudaOnlyResult = Install-LlamaCppZip
+    Check 'Install-LlamaCppZip: CUDA-only release downloads nothing and returns null' `
+        (($script:LlamaDownloadedUrls.Count -eq 0) -and ($null -eq $cudaOnlyResult))
+    Remove-Item -Path Function:Invoke-RestMethod -Force
+    Set-Item -Path Function:Get-File -Value $origGetFile
+    $InstallDir = $origInstallDir
 
     # Stop-before-replace: with nothing running from $InstallDir it is a no-op
     # success (the live-stop path is covered by the Win11 VM run).

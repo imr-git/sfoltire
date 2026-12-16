@@ -55,6 +55,7 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/index.html", get(web::index))
         .route("/styles.css", get(web::styles))
         .route("/app.js", get(web::app_js))
+        .route("/skills/sfoltire/SKILL.md", get(web::skill_md))
         .route("/favicon.ico", get(web::favicon))
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
@@ -68,6 +69,7 @@ pub fn router(gateway: Gateway) -> Router {
         )
         .route("/v1/db/reset", post(reset_db))
         .route("/v1/activity", get(activity_get))
+        .route("/v1/runtime", get(runtime_info))
         .route("/v1/settings", get(settings_get).post(settings_post))
         .route("/v1/settings/test", post(settings_test))
         .route("/v1/sessions", get(list_sessions).post(create_session))
@@ -105,7 +107,12 @@ pub fn router(gateway: Gateway) -> Router {
 fn public_path(path: &str) -> bool {
     matches!(
         path,
-        "/" | "/index.html" | "/styles.css" | "/app.js" | "/favicon.ico" | "/health"
+        "/" | "/index.html"
+            | "/styles.css"
+            | "/app.js"
+            | "/skills/sfoltire/SKILL.md"
+            | "/favicon.ico"
+            | "/health"
     )
 }
 
@@ -248,7 +255,6 @@ async fn health(State(gw): State<Gateway>) -> Response {
                 "space_signature": embed_tel.space_signature,
                 "last_error": embed_tel.last_error,
                 "failed_batches": embed_tel.gateway_failed_batches,
-                "runtime": embed_tel.runtime,
                 "device": embed_tel.device,
                 "threads": embed_tel.threads,
                 "rss_mb": embed_tel.rss_mb,
@@ -356,6 +362,121 @@ fn model_from_value(value: &Value) -> Option<String> {
         .or_else(|| value.get("model_name").and_then(|v| v.as_str()))
         .or_else(|| value.get("model").and_then(|v| v.as_str()))
         .map(str::to_string)
+}
+
+/// First positive runtime context window carried by a probe payload. Mirrors
+/// the candidate order of `fetch_upstream_max_ctx` in `service.rs` so the
+/// settings Test probe reports the same ceiling the health probe does.
+fn ctx_from_probe_value(value: &Value) -> Option<usize> {
+    for candidate in [
+        value.pointer("/parameters/max_seq_len"),
+        value.pointer("/default_generation_settings/n_ctx"),
+        value.get("loaded_context_length"),
+        value.get("max_seq_len"),
+        value.get("n_ctx"),
+        value.pointer("/meta/n_ctx"),
+        value.get("max_model_len"),
+        value.get("context_length"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(n) = candidate.as_u64().filter(|n| *n > 0) {
+            return Some(n as usize);
+        }
+    }
+    None
+}
+
+/// Probe the runtime context window of a candidate upstream URL with the same
+/// ladder as `fetch_upstream_max_ctx` (TabbyAPI `/v1/model`, llama.cpp
+/// `/props`, LM Studio `/api/v0/models`, OpenAI-compatible `/v1/models`,
+/// Ollama `/api/ps`). The settings Test button runs against a URL the user is
+/// typing, so it must not consult the cached active-model name or the live
+/// config; each step is bounded and failures simply fall through.
+async fn probe_detected_max_ctx(http: &reqwest::Client, upstream_url: &str) -> Option<usize> {
+    let timeout = Duration::from_millis(1500);
+    let root = upstream_url
+        .strip_suffix("/v1")
+        .unwrap_or(upstream_url)
+        .trim_end_matches('/')
+        .to_string();
+    async fn get_json(http: &reqwest::Client, url: &str, timeout: Duration) -> Option<Value> {
+        let resp = http
+            .get(url)
+            .timeout(timeout)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        resp.json::<Value>().await.ok()
+    }
+
+    // 1. TabbyAPI `/v1/model` -> `parameters.max_seq_len`
+    if let Some(ctx) = get_json(http, &format!("{upstream_url}/model"), timeout)
+        .await
+        .and_then(|v| ctx_from_probe_value(&v))
+    {
+        return Some(ctx);
+    }
+    // 2. llama.cpp `/props` -> `default_generation_settings.n_ctx`
+    if let Some(ctx) = get_json(http, &format!("{root}/props"), timeout)
+        .await
+        .and_then(|v| ctx_from_probe_value(&v))
+    {
+        return Some(ctx);
+    }
+    // 3. LM Studio `/api/v0/models` (`loaded_context_length`)
+    if let Some(ctx) = get_json(http, &format!("{root}/api/v0/models"), timeout)
+        .await
+        .and_then(|v| {
+            v.get("data")
+                .or_else(|| v.get("models"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().find_map(ctx_from_probe_value))
+        })
+    {
+        return Some(ctx);
+    }
+    // 4. OpenAI-compatible `/v1/models` — loaded runtime window on any entry.
+    if let Some(ctx) = get_json(http, &format!("{upstream_url}/models"), timeout)
+        .await
+        .and_then(|v| {
+            v.get("data")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().find_map(ctx_from_probe_value))
+        })
+    {
+        return Some(ctx);
+    }
+    // 5. Ollama `/api/ps` — loaded runtime window (`context_length`), the
+    //    only source when the OpenAI facade reports nothing. Without an
+    //    active-model name there is nothing to match against, so any
+    //    non-embedding-looking entry may answer.
+    if let Some(ctx) = get_json(http, &format!("{root}/api/ps"), timeout)
+        .await
+        .and_then(|v| {
+            let models = v
+                .get("models")
+                .or_else(|| v.get("data"))
+                .and_then(Value::as_array)?;
+            models
+                .iter()
+                .filter(|entry| {
+                    let name = entry
+                        .get("name")
+                        .or_else(|| entry.get("model"))
+                        .or_else(|| entry.get("id"))
+                        .and_then(Value::as_str);
+                    name.is_none_or(|name| !crate::embed::looks_like_embedding_model(name))
+                })
+                .find_map(ctx_from_probe_value)
+        })
+    {
+        return Some(ctx);
+    }
+    None
 }
 
 /// Health is polled continuously by the UI, so upstream metadata and embedder
@@ -878,6 +999,35 @@ async fn settings_get(State(gw): State<Gateway>) -> Result<Response, GatewayErro
     Ok(Json(crate::settings::view_from_config(&cfg, detected_max_ctx)).into_response())
 }
 
+/// Host/runtime details for the Connect modal. Deliberately NOT in
+/// `public_path`: it leaks filesystem paths, so it stays behind the bearer
+/// token while `/health` remains the unauthenticated minimal payload.
+async fn runtime_info(State(gw): State<Gateway>) -> Response {
+    let cfg = gw.config();
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let in_docker = std::path::Path::new("/.dockerenv").exists()
+        || std::env::var("SFOLTIRE_IN_DOCKER")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    Json(json!({
+        "exe_path": exe_path.map(|p| p.to_string_lossy().into_owned()),
+        "exe_dir": exe_dir,
+        "cwd": cwd,
+        "in_docker": in_docker,
+        "gateway_url": format!("http://127.0.0.1:{}/v1", cfg.bind.port()),
+        "skill_url": "/skills/sfoltire/SKILL.md",
+    }))
+    .into_response()
+}
+
 async fn settings_post(
     State(gw): State<Gateway>,
     Json(patch): Json<crate::settings::SettingsPatch>,
@@ -897,6 +1047,8 @@ struct TestSettingsBody {
     embed_url: Option<String>,
     embed_model: Option<String>,
     embed_dim: Option<usize>,
+    /// `upstream` or `embedder` probes only that side; absent probes both.
+    scope: Option<String>,
 }
 
 async fn settings_test(
@@ -921,40 +1073,61 @@ async fn settings_test(
         probe_cfg.embed_dim = d.clamp(1, 4096);
     }
 
-    let up_start = Instant::now();
+    let scope = body.scope.as_deref().unwrap_or("all");
+    let test_upstream = scope != "embedder";
+    let test_embed = scope != "upstream";
+
     let mut up_model: Option<String> = None;
-    for path in ["/model", "/models"] {
-        if let Ok(r) = gw
-            .http
-            .get(format!("{}{path}", probe_cfg.upstream_url))
-            .timeout(Duration::from_millis(2500))
-            .send()
-            .await
-        {
-            if r.status().is_success() {
-                if let Ok(v) = r.json::<Value>().await {
-                    up_model = model_from_value(&v).or_else(|| {
-                        v.get("data")
-                            .and_then(Value::as_array)
-                            .and_then(|a| a.first())
-                            .and_then(model_from_value)
-                    });
-                    if up_model.is_none() {
-                        up_model = Some("(reachable)".to_string());
+    let upstream_ms = if test_upstream {
+        let up_start = Instant::now();
+        for path in ["/model", "/models"] {
+            if let Ok(r) = gw
+                .http
+                .get(format!("{}{path}", probe_cfg.upstream_url))
+                .timeout(Duration::from_millis(2500))
+                .send()
+                .await
+            {
+                if r.status().is_success() {
+                    if let Ok(v) = r.json::<Value>().await {
+                        up_model = model_from_value(&v).or_else(|| {
+                            v.get("data")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.first())
+                                .and_then(model_from_value)
+                        });
+                        if up_model.is_none() {
+                            up_model = Some("(reachable)".to_string());
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
-    }
-    let upstream_ms = round2(up_start.elapsed().as_secs_f64() * 1000.0);
-
-    let em_start = Instant::now();
-    let embed_tel = match crate::embed::EmbedClient::from_config(&probe_cfg) {
-        Ok(c) => c.probe_telemetry().await,
-        Err(_) => crate::embed::EmbedderTelemetry::default(),
+        round2(up_start.elapsed().as_secs_f64() * 1000.0)
+    } else {
+        0.0
     };
-    let embed_ms = round2(em_start.elapsed().as_secs_f64() * 1000.0);
+
+    let (embed_tel, embed_ms) = if test_embed {
+        let em_start = Instant::now();
+        let tel = match crate::embed::EmbedClient::from_config(&probe_cfg) {
+            Ok(c) => c.probe_telemetry().await,
+            Err(_) => crate::embed::EmbedderTelemetry::default(),
+        };
+        (tel, round2(em_start.elapsed().as_secs_f64() * 1000.0))
+    } else {
+        (crate::embed::EmbedderTelemetry::default(), 0.0)
+    };
+
+    // Context-window probe for the upstream scope only: the UI compares it
+    // against `Max Context Override` and warns when the override exceeds the
+    // runtime window (e.g. 131072 set against a 32768 Ollama load).
+    let detected_max_ctx = if test_upstream {
+        probe_detected_max_ctx(&gw.http, &probe_cfg.upstream_url).await
+    } else {
+        None
+    };
 
     Ok(Json(json!({
         "upstream": {
@@ -971,7 +1144,8 @@ async fn settings_test(
             "rss_mb": embed_tel.rss_mb,
             "native_dim": embed_tel.native_dim,
             "latency_ms": embed_ms,
-        }
+        },
+        "detected_max_ctx": detected_max_ctx,
     }))
     .into_response())
 }

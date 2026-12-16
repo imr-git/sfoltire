@@ -4630,3 +4630,214 @@ async fn non_pin_tail_truth_matches_english_token_overlap_and_skips_unrelated_sp
         "spanish pin failed: {m2}"
     );
 }
+
+/// Recursively collect every object key in a parsed JSON tree.
+fn json_keys_walk(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                out.push(key.clone());
+                json_keys_walk(child, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                json_keys_walk(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// S1: the public /health payload must not leak host runtime paths anywhere
+/// in the JSON tree, nor as raw substrings of the body.
+#[sqlx::test(migrations = "../../migrations")]
+async fn health_does_not_leak_runtime_paths(pool: PgPool) {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "test-model"
+        })))
+        .mount(&mock)
+        .await;
+
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", mock.uri()),
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool);
+    let base = spawn_router(gw).await;
+    let http = reqwest::Client::new();
+
+    let resp = http.get(format!("{base}/health")).send().await.unwrap();
+    let raw = resp.text().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+
+    assert!(
+        body.get("runtime").is_none(),
+        "/health must not expose a top-level runtime block"
+    );
+    let mut keys = Vec::new();
+    json_keys_walk(&body, &mut keys);
+    for forbidden in ["exe_path", "exe_dir", "cwd", "runtime"] {
+        assert!(
+            !keys.iter().any(|k| k == forbidden),
+            "/health must not expose the {forbidden} key anywhere in the tree"
+        );
+        assert!(
+            !raw.contains(forbidden),
+            "/health raw body must not contain the substring {forbidden}"
+        );
+    }
+}
+
+/// S1: /v1/runtime is authenticated — 401 without a bearer token, 200 with it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn v1_runtime_requires_token(pool: PgPool) {
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        api_token: Some("test-token".to_string()),
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool);
+    let base = spawn_router(gw).await;
+    let http = reqwest::Client::new();
+
+    let unauthenticated = http.get(format!("{base}/v1/runtime")).send().await.unwrap();
+    assert_eq!(
+        unauthenticated.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "/v1/runtime must require the bearer token"
+    );
+
+    let resp = http
+        .get(format!("{base}/v1/runtime"))
+        .header("Authorization", "Bearer test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    for key in [
+        "exe_path",
+        "exe_dir",
+        "cwd",
+        "in_docker",
+        "gateway_url",
+        "skill_url",
+    ] {
+        assert!(body.get(key).is_some(), "/v1/runtime must expose {key}");
+    }
+    assert!(
+        body["in_docker"].is_boolean(),
+        "in_docker must be a JSON boolean, got {}",
+        body["in_docker"]
+    );
+}
+
+/// S6: POST /v1/settings/test with an explicit scope probes only that side.
+#[sqlx::test(migrations = "../../migrations")]
+async fn settings_test_scope_isolates_backends(pool: PgPool) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "scope-upstream-model"
+        })))
+        .mount(&upstream)
+        .await;
+    // Context-window probe ladder (Fix 1): the TabbyAPI-shaped `/v1/model`
+    // answer above carries no `parameters.max_seq_len`, so the probe falls
+    // through to `/v1/models`, where the loaded runtime window is exposed.
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "id": "scope-upstream-model", "n_ctx": 8192 }]
+        })))
+        .mount(&upstream)
+        .await;
+
+    let embedder = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "model": "nomic-embed-text",
+            "dimensions": 768
+        })))
+        .mount(&embedder)
+        .await;
+
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: true,
+        upstream_url: format!("{}/v1", upstream.uri()),
+        embed_url: format!("{}/v1", embedder.uri()),
+        embed_model: "nomic-embed-text".to_string(),
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool);
+    let base = spawn_router(gw).await;
+    let http = reqwest::Client::new();
+
+    // scope=upstream: only the upstream mock may receive a request.
+    let resp = http
+        .post(format!("{base}/v1/settings/test"))
+        .json(&serde_json::json!({
+            "scope": "upstream",
+            "upstream_url": format!("{}/v1", upstream.uri()),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["upstream"]["ok"], true, "upstream probe must succeed");
+    assert_eq!(
+        body["detected_max_ctx"],
+        serde_json::json!(8192),
+        "scope=upstream must return the probed detected_max_ctx so the UI can warn on overrides above the runtime window"
+    );
+    let upstream_hits = upstream.received_requests().await.unwrap().len();
+    let embedder_hits = embedder.received_requests().await.unwrap().len();
+    assert!(
+        upstream_hits >= 1,
+        "scope=upstream must probe upstream at least once (probe + context-window ladder)"
+    );
+    assert_eq!(
+        embedder_hits, 0,
+        "scope=upstream must not touch the embedder mock"
+    );
+
+    // scope=embedder: only the embedder mock may receive a request.
+    let resp = http
+        .post(format!("{base}/v1/settings/test"))
+        .json(&serde_json::json!({
+            "scope": "embedder",
+            "embed_url": format!("{}/v1", embedder.uri()),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["embedder"]["ok"], true, "embedder probe must succeed");
+    assert!(
+        body["detected_max_ctx"].is_null(),
+        "scope=embedder must not probe the upstream context window, got {}",
+        body["detected_max_ctx"]
+    );
+    let upstream_hits_after = upstream.received_requests().await.unwrap().len();
+    let embedder_hits_after = embedder.received_requests().await.unwrap().len();
+    assert_eq!(
+        upstream_hits_after, upstream_hits,
+        "scope=embedder must not add any request to the upstream mock"
+    );
+    assert!(
+        embedder_hits_after > embedder_hits,
+        "scope=embedder must probe the embedder at least once"
+    );
+}

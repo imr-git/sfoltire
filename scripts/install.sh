@@ -995,6 +995,17 @@ setup_native_postgres() {
   else
     info "keeping the existing DATABASE_URL in $env_file"
   fi
+  # 0 = auto-detect: the gateway probes the upstream context window at boot
+  # instead of trusting a hardcoded ceiling. Only written when absent, so an
+  # explicit SFOLTIRE_UPSTREAM_MAX_CTX=<window> in .env is preserved.
+  ensure_env_file "$env_file"
+  if [ -z "$(env_value_of "$env_file" SFOLTIRE_UPSTREAM_MAX_CTX)" ]; then
+    if set_env_value "$env_file" SFOLTIRE_UPSTREAM_MAX_CTX 0; then
+      ok "SFOLTIRE_UPSTREAM_MAX_CTX=0 (auto-detect)"
+    else
+      warn "could not write SFOLTIRE_UPSTREAM_MAX_CTX to $env_file"
+    fi
+  fi
   if [ -x "$BIN_DIR/sfoltire" ]; then
     ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" migrate <"$INPUT" ) \
       || { warn "sfoltire migrate failed; check DATABASE_URL in $env_file"; return 1; }

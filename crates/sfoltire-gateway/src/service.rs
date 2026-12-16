@@ -193,6 +193,10 @@ type SharedProjectCache = Arc<std::sync::Mutex<Option<(Instant, Option<String>)>
 type ProjectRootsCache = Arc<std::sync::Mutex<Option<(Instant, Vec<(String, String)>)>>>;
 
 const UPSTREAM_CTX_TTL: Duration = Duration::from_secs(60);
+/// A probe that found no upstream context window (`None`) is cached only briefly:
+/// after an Ollama cold start the model loads within seconds, and a 60s negative
+/// cache would pin the fallback window for the whole first minute.
+const UPSTREAM_CTX_NEGATIVE_TTL: Duration = Duration::from_secs(3);
 const EMBED_TELEMETRY_TTL: Duration = Duration::from_millis(2000);
 const SHARED_PROJECT_TTL: Duration = Duration::from_millis(1500);
 const PROJECT_ROOTS_TTL: Duration = Duration::from_millis(2000);
@@ -788,14 +792,15 @@ impl Gateway {
     }
 
     /// Detect the upstream context ceiling (`max_seq_len` / `n_ctx` / `context_length`),
-    /// cached with a 60s TTL. Explicit `SFOLTIRE_UPSTREAM_MAX_CTX` overrides probing.
+    /// cached with a 60s TTL for a detected window and a short 3s negative TTL
+    /// for a missed probe. Explicit `SFOLTIRE_UPSTREAM_MAX_CTX` overrides probing.
     pub async fn upstream_max_ctx(&self) -> Option<usize> {
         if let Some(configured) = self.config().upstream_max_ctx {
             return (configured > 0).then_some(configured);
         }
         if let Ok(guard) = self.upstream_ctx_cache.lock() {
             if let Some((at, value)) = guard.as_ref() {
-                if at.elapsed() < UPSTREAM_CTX_TTL {
+                if at.elapsed() < upstream_ctx_cache_ttl(value) {
                     return *value;
                 }
             }
@@ -2812,23 +2817,23 @@ async fn fetch_upstream_max_ctx(gw: &Gateway) -> Option<usize> {
             }
         }
     }
-    // 3. LM Studio `/api/v0/models` (`loaded_context_length`) or Ollama `/api/ps` (`context_length`)
-    for path in ["/api/v0/models", "/api/ps"] {
-        if let Ok(resp) = gw
-            .http
-            .get(format!("{}{path}", gw.config().upstream_root()))
-            .timeout(timeout)
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(val) = resp.json::<Value>().await {
-                    for arr_key in ["data", "models"] {
-                        if let Some(arr) = val.get(arr_key).and_then(|v| v.as_array()) {
-                            for item in arr {
-                                if let Some(ctx) = extract_runtime_ctx_from_json(item) {
-                                    return Some(ctx);
-                                }
+    // 3. LM Studio `/api/v0/models` (`loaded_context_length`). Ollama's OpenAI
+    //    facade never reports the runtime window, so `/api/ps` is handled after
+    //    the `/v1/models` scan below.
+    if let Ok(resp) = gw
+        .http
+        .get(format!("{}/api/v0/models", gw.config().upstream_root()))
+        .timeout(timeout)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>().await {
+                for arr_key in ["data", "models"] {
+                    if let Some(arr) = val.get(arr_key).and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(ctx) = extract_runtime_ctx_from_json(item) {
+                                return Some(ctx);
                             }
                         }
                     }
@@ -2873,7 +2878,24 @@ async fn fetch_upstream_max_ctx(gw: &Gateway) -> Option<usize> {
             }
         }
     }
-    // 5. Ollama `/api/show`
+    // 5. Ollama `/api/ps` — loaded runtime window (`context_length`). Only runs
+    //    when `/v1/models` above did not expose a max_context/n_ctx and no
+    //    explicit override is configured (`upstream_max_ctx` returns early).
+    let active_model = gw
+        .upstream_model_cache
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|(_, model)| model.clone()));
+    if let Some(ctx) = fetch_ollama_ps_context(
+        &gw.http,
+        &gw.config().upstream_root(),
+        active_model.as_deref(),
+    )
+    .await
+    {
+        return Some(ctx);
+    }
+    // 6. Ollama `/api/show`
     if let Some(name) = model_name {
         if let Ok(resp) = gw
             .http
@@ -2902,6 +2924,76 @@ async fn fetch_upstream_max_ctx(gw: &Gateway) -> Option<usize> {
         }
     }
     train_fallback
+}
+
+fn ollama_loaded_model_name(entry: &Value) -> Option<&str> {
+    entry
+        .get("name")
+        .or_else(|| entry.get("model"))
+        .or_else(|| entry.get("id"))
+        .and_then(Value::as_str)
+}
+
+/// Cache lifetime for one upstream context-window probe result: a detected
+/// window lives the full `UPSTREAM_CTX_TTL`; a missed probe (`None`) only the
+/// short negative TTL, so a cold-starting Ollama model is picked up quickly.
+fn upstream_ctx_cache_ttl(value: &Option<usize>) -> Duration {
+    if value.is_some() {
+        UPSTREAM_CTX_TTL
+    } else {
+        UPSTREAM_CTX_NEGATIVE_TTL
+    }
+}
+
+/// Read the runtime context window from Ollama's native `GET /api/ps`.
+///
+/// `/v1/models` on `:11434/v1` does not expose a window, so without this the
+/// gateway assumes 131K (watermark ~59K) and Ollama returns HTTP 400 long
+/// before ReFold fires. Prefer the active/loaded chat model and ignore loaded
+/// embedding models when it is not the active one.
+async fn fetch_ollama_ps_context(
+    http: &reqwest::Client,
+    origin: &str,
+    active_model: Option<&str>,
+) -> Option<usize> {
+    let resp = http
+        .get(format!("{origin}/api/ps"))
+        .timeout(Duration::from_millis(1500))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let models = val
+        .get("models")
+        .or_else(|| val.get("data"))
+        .and_then(Value::as_array)?;
+    let entry_name = ollama_loaded_model_name;
+    let matches_active = |entry: &Value| {
+        let Some(active) = active_model else {
+            return false;
+        };
+        entry_name(entry).is_some_and(|name| {
+            name.eq_ignore_ascii_case(active)
+                || name.starts_with(active)
+                || active.starts_with(name)
+        })
+    };
+    if let Some(ctx) = models
+        .iter()
+        .find(|entry| matches_active(entry))
+        .and_then(extract_runtime_ctx_from_json)
+    {
+        return Some(ctx);
+    }
+    models
+        .iter()
+        .filter(|entry| {
+            entry_name(entry).is_none_or(|name| !crate::embed::looks_like_embedding_model(name))
+        })
+        .find_map(extract_runtime_ctx_from_json)
 }
 
 fn extract_runtime_ctx_from_json(val: &Value) -> Option<usize> {
@@ -3130,7 +3222,237 @@ pub async fn report_and_propagate(
 
 #[cfg(test)]
 mod tests {
-    use super::estimate_messages_prompt_chars;
+    use std::time::Duration;
+
+    use sqlx::PgPool;
+
+    use super::{estimate_messages_prompt_chars, Config, Gateway};
+
+    #[tokio::test]
+    async fn ollama_ps_reports_loaded_context_and_skips_embedding_models() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [
+                    {
+                        "name": "nomic-embed-text:latest",
+                        "model": "nomic-embed-text:latest",
+                        "context_length": 2048
+                    },
+                    {
+                        "name": "qwen3.5:4b",
+                        "model": "qwen3.5:4b",
+                        "context_length": 32768
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        assert_eq!(
+            super::fetch_ollama_ps_context(&http, &server.uri(), Some("qwen3.5:4b")).await,
+            Some(32768)
+        );
+        assert_eq!(
+            super::fetch_ollama_ps_context(&http, &server.uri(), None).await,
+            Some(32768),
+            "without an active model the first non-embedding entry must win"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_ps_embedding_only_payload_returns_none_not_2048() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [
+                    {
+                        "name": "nomic-embed-text:latest",
+                        "model": "nomic-embed-text:latest",
+                        "context_length": 2048
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        assert_eq!(
+            super::fetch_ollama_ps_context(&http, &server.uri(), Some("qwen3.5:4b")).await,
+            None,
+            "an embedding-only /api/ps must not re-admit nomic-embed-text as the chat window"
+        );
+        assert_eq!(
+            super::fetch_ollama_ps_context(&http, &server.uri(), None).await,
+            None
+        );
+    }
+
+    /// Counting responder so a cache test can tell a re-probe from a cache hit.
+    struct CountingProbe {
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        response: wiremock::ResponseTemplate,
+    }
+
+    impl wiremock::Respond for CountingProbe {
+        fn respond(&self, _req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.response.clone()
+        }
+    }
+
+    fn lazy_pool() -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/nope")
+            .expect("lazy pool builds without connecting")
+    }
+
+    /// Cold-start pin for `SFOLTIRE_UPSTREAM_MAX_CTX=0` (auto-detect): an
+    /// explicit 0 means "probe later", never a hardcoded window. While the
+    /// window is unknown (`max_ctx_tokens = 0`, `watermark_tokens = 0`,
+    /// `preserve_prefix = false`), turn 1 must be untouched and early CoT
+    /// must survive (capped only past the size thresholds), not be stripped.
+    #[tokio::test]
+    async fn cold_start_unknown_max_ctx_keeps_early_cot_instead_of_stripping() {
+        let mut cfg = Config {
+            upstream_max_ctx: Some(0),
+            ..Config::default()
+        };
+        // Hermetic unit test: the CoT pruning under audit runs unconditionally,
+        // while these guards only append notes via DB/upstream calls.
+        cfg.tail_truth = false;
+        cfg.contract_guard = false;
+        cfg.syntax_alerts = false;
+        let gw = Gateway::for_tests(cfg, lazy_pool());
+        assert_eq!(
+            gw.upstream_max_ctx().await,
+            None,
+            "explicit 0 must mean auto-detect (probe), never a hardcoded window"
+        );
+
+        // Turn 1: no assistant/CoT messages yet -> pruning must be a no-op.
+        let mut turn1 = serde_json::json!({ "model": "qwen4", "messages": [
+            { "role": "system", "content": "Be concise." },
+            { "role": "user", "content": "Turn 1 question" }
+        ]});
+        let before = turn1.to_string();
+        gw.prune_chat_request_session(&mut turn1, "cold-start", None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            turn1.to_string(),
+            before,
+            "turn 1 with no CoT yet must not be altered while max_ctx is unknown"
+        );
+
+        // Early turns with CoT while the window is unknown: the newest CoT
+        // must be preserved verbatim (small CoT is under every threshold),
+        // never stripped, and the visible answer kept.
+        let mut body = serde_json::json!({ "model": "qwen4", "messages": [
+            { "role": "system", "content": "Be concise." },
+            { "role": "user", "content": "Turn 1 question" },
+            {
+                "role": "assistant",
+                "reasoning_content": "Early CoT while the upstream window is unknown.",
+                "content": "First answer"
+            },
+            { "role": "user", "content": "Turn 2 question" }
+        ]});
+        gw.prune_chat_request_session(&mut body, "cold-start", None, None)
+            .await
+            .unwrap();
+        let out = body["messages"].as_array().unwrap();
+        assert_eq!(
+            out[2]["reasoning_content"].as_str(),
+            Some("Early CoT while the upstream window is unknown."),
+            "early CoT must be preserved while max_ctx is unknown"
+        );
+        assert_eq!(out[2]["content"].as_str(), Some("First answer"));
+    }
+
+    #[tokio::test]
+    async fn upstream_ctx_negative_cache_expires_after_short_ttl_while_positive_stays() {
+        use wiremock::matchers::{method, path};
+        use wiremock::MockServer;
+        use wiremock::ResponseTemplate;
+
+        // Deterministic half of the contract: the TTL picked per cache shape.
+        assert_eq!(super::upstream_ctx_cache_ttl(&None), Duration::from_secs(3));
+        assert_eq!(
+            super::upstream_ctx_cache_ttl(&Some(32768)),
+            Duration::from_secs(60)
+        );
+
+        // Negative cache: a missed probe is re-probed once the 3s TTL lapses.
+        let neg_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let neg_server = MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v1/model"))
+            .respond_with(CountingProbe {
+                hits: neg_hits.clone(),
+                response: ResponseTemplate::new(404),
+            })
+            .mount(&neg_server)
+            .await;
+        let cfg = Config {
+            upstream_url: format!("{}/v1", neg_server.uri()),
+            ..Config::default()
+        };
+        let gw = Gateway::for_tests(cfg, lazy_pool());
+        assert_eq!(gw.upstream_max_ctx().await, None);
+        assert_eq!(neg_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        assert_eq!(
+            gw.upstream_max_ctx().await,
+            None,
+            "negative cache must hold under 3s"
+        );
+        assert_eq!(neg_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(2_300)).await;
+        assert_eq!(gw.upstream_max_ctx().await, None);
+        assert_eq!(
+            neg_hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the None entry must re-probe after the 3s negative TTL"
+        );
+
+        // Positive cache: a detected window survives well past 3s (60s TTL).
+        let pos_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pos_server = MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v1/model"))
+            .respond_with(CountingProbe {
+                hits: pos_hits.clone(),
+                response: ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "qwen3.5:4b",
+                    "parameters": { "max_seq_len": 32768 }
+                })),
+            })
+            .mount(&pos_server)
+            .await;
+        let cfg = Config {
+            upstream_url: format!("{}/v1", pos_server.uri()),
+            ..Config::default()
+        };
+        let gw = Gateway::for_tests(cfg, lazy_pool());
+        assert_eq!(gw.upstream_max_ctx().await, Some(32768));
+        tokio::time::sleep(Duration::from_millis(3_500)).await;
+        assert_eq!(gw.upstream_max_ctx().await, Some(32768));
+        assert_eq!(
+            pos_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a Some(ctx) entry must stay cached past the 3s negative TTL"
+        );
+    }
 
     #[test]
     fn extract_relevant_snippet_surfaces_deep_fatal_lines_and_cjk_crosslingual() {

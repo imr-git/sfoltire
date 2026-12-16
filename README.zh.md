@@ -76,6 +76,17 @@ docker compose up -d
 
 **原生二进制：** 在 [GitHub Releases](https://github.com/jonidimo/sfoltire/releases) 提供 `.exe`（Windows）、Linux 与 macOS 压缩包。先用 `docker compose up -d postgres embedder` 启动 Postgres 与嵌入服务，再执行 `sfoltire migrate && sfoltire serve`。
 
+```text
+ Cline · Roo Code · OpenCode · Pi · MinAgent · Cherry Studio · Open WebUI
+        └──► sfoltire :8083  (context gateway · RAG · ReFold · blackboard)
+                └──► Ollama · LM Studio · llama.cpp · TabbyAPI (:8080 / :1234 / :11434)
+        将每个客户端的 OpenAI base URL 指向 http://127.0.0.1:8083/v1
+```
+
+> **OpenCode + Ollama：** 保持 OpenCode 原生 `ollama` provider 不变，另外添加一个 `sfoltire` provider，并将其 `baseURL` 设为 `http://127.0.0.1:8083/v1`；覆盖 `ollama` 自身的 `baseURL` 会破坏 `/api/tags` 发现（`UnsupportedPackageError`）。已有会话需运行一次 `/models` 以选择新 provider。
+>
+> **Ollama 对长对话返回 HTTP 400：** 其 OpenAI 接口无论模型窗口多大都默认使用 4096 tokens，因此请使用 `OLLAMA_CONTEXT_LENGTH=32768`（或你的实际窗口大小）启动 `ollama serve`；sfoltire 会从 `/api/ps` 读取实时值。
+
 ## 与生态方案的对比
 
 | 层级 | 示例 | 工作方式 | 关系 |

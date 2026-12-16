@@ -35,11 +35,13 @@ pub enum Harness {
     Hermes,
     Antigravity,
     Cursor,
+    LmStudio,
+    MinAgent,
 }
 
 impl Harness {
     /// Every harness, in presentation order.
-    pub const ALL: [Harness; 7] = [
+    pub const ALL: [Harness; 9] = [
         Harness::Skill,
         Harness::OpenCode,
         Harness::Claude,
@@ -47,6 +49,8 @@ impl Harness {
         Harness::Hermes,
         Harness::Antigravity,
         Harness::Cursor,
+        Harness::LmStudio,
+        Harness::MinAgent,
     ];
 
     /// Stable CLI id (`--harness <id>`).
@@ -59,6 +63,8 @@ impl Harness {
             Harness::Hermes => "hermes",
             Harness::Antigravity => "antigravity",
             Harness::Cursor => "cursor",
+            Harness::LmStudio => "lmstudio",
+            Harness::MinAgent => "minagent",
         }
     }
 
@@ -72,6 +78,8 @@ impl Harness {
             Harness::Hermes => "Hermes",
             Harness::Antigravity => "Antigravity",
             Harness::Cursor => "Cursor",
+            Harness::LmStudio => "LM Studio",
+            Harness::MinAgent => "MinAgent",
         }
     }
 
@@ -85,6 +93,8 @@ impl Harness {
             "hermes" => Some(Harness::Hermes),
             "antigravity" | "gemini" => Some(Harness::Antigravity),
             "cursor" => Some(Harness::Cursor),
+            "lmstudio" | "lm-studio" | "lm_studio" => Some(Harness::LmStudio),
+            "minagent" | "min-agent" | "min_agent" => Some(Harness::MinAgent),
             _ => None,
         }
     }
@@ -124,6 +134,10 @@ pub enum ApplyOutcome {
 pub struct IntegrateContext {
     pub home: PathBuf,
     pub xdg_config: Option<PathBuf>,
+    pub local_app_data: Option<PathBuf>,
+    /// Current working directory, used to detect project-local harnesses
+    /// (`.minagent/`).
+    pub cwd: PathBuf,
     pub exe: PathBuf,
     pub path_dirs: Vec<PathBuf>,
 }
@@ -143,6 +157,10 @@ impl IntegrateContext {
         let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty());
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
+        let cwd = std::env::current_dir().unwrap_or_default();
         let raw_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sfoltire"));
         // `canonicalize` adds a `\\?\` verbatim prefix on Windows, which is
         // ugly (and sometimes unspawnable) inside harness config files.
@@ -157,6 +175,8 @@ impl IntegrateContext {
         Some(Self {
             home,
             xdg_config,
+            local_app_data,
+            cwd,
             exe,
             path_dirs,
         })
@@ -166,6 +186,19 @@ impl IntegrateContext {
         self.xdg_config
             .clone()
             .unwrap_or_else(|| self.home.join(".config"))
+    }
+
+    /// OpenCode data directory (`auth.json`, installed plugins). It exists as
+    /// soon as OpenCode has ever run, even before `opencode.json` is written.
+    pub fn opencode_share_dir(&self) -> PathBuf {
+        if cfg!(windows) {
+            self.local_app_data
+                .clone()
+                .unwrap_or_else(|| self.home.join("AppData/Local"))
+                .join("opencode")
+        } else {
+            self.home.join(".local/share/opencode")
+        }
     }
 
     /// OpenCode config: prefer an existing `.jsonc`, otherwise `opencode.json`.
@@ -200,6 +233,14 @@ impl IntegrateContext {
         self.home.join(".pi/agent")
     }
 
+    pub fn lmstudio_config(&self) -> PathBuf {
+        self.home.join(".lmstudio/mcp.json")
+    }
+
+    pub fn minagent_config(&self) -> PathBuf {
+        self.cwd.join(".minagent/mcp.json")
+    }
+
     pub fn skill_path(&self) -> PathBuf {
         self.home.join(".agents/skills/sfoltire/SKILL.md")
     }
@@ -231,13 +272,17 @@ pub struct Detected {
 /// Detect installed harnesses using platform-appropriate config directories.
 pub fn detect(ctx: &IntegrateContext) -> Vec<Detected> {
     let opencode_path = ctx.opencode_config();
-    let opencode = opencode_path.is_file() || ctx.find_binary("opencode").is_some();
+    let opencode = opencode_path.is_file()
+        || ctx.find_binary("opencode").is_some()
+        || ctx.opencode_share_dir().is_dir();
     let pi = ctx.pi_agent_dir().is_dir() || ctx.find_binary("pi").is_some();
     let claude = ctx.claude_config().is_file() || ctx.home.join(".claude").is_dir();
     let hermes = ctx.hermes_config().is_file() || ctx.home.join(".hermes").is_dir();
     let antigravity =
         ctx.antigravity_config().is_file() || ctx.home.join(".gemini/antigravity").is_dir();
     let cursor = ctx.cursor_config().is_file() || ctx.home.join(".cursor").is_dir();
+    let lmstudio = ctx.lmstudio_config().is_file() || ctx.home.join(".lmstudio").is_dir();
+    let minagent = ctx.cwd.join(".minagent").is_dir();
 
     let mut found = Vec::new();
     if pi || opencode {
@@ -293,6 +338,20 @@ pub fn detect(ctx: &IntegrateContext) -> Vec<Detected> {
             harness: Harness::Cursor,
             target: ctx.cursor_config(),
             detail: "MCP server (mcpServers.sfoltire)".to_string(),
+        });
+    }
+    if lmstudio {
+        found.push(Detected {
+            harness: Harness::LmStudio,
+            target: ctx.lmstudio_config(),
+            detail: "MCP server (mcpServers.sfoltire)".to_string(),
+        });
+    }
+    if minagent {
+        found.push(Detected {
+            harness: Harness::MinAgent,
+            target: ctx.minagent_config(),
+            detail: "MCP server (.minagent/mcp.json)".to_string(),
         });
     }
     found
@@ -707,22 +766,30 @@ fn eol(text: &str) -> &'static str {
     }
 }
 
-fn render_entry(exe: &str, schema: Schema, indent: &str, unit: &str, newline: &str) -> String {
+fn render_entry(
+    exe: &str,
+    exe_dir: &str,
+    schema: Schema,
+    indent: &str,
+    unit: &str,
+    newline: &str,
+) -> String {
     let exe = serde_json::to_string(exe).unwrap_or_else(|_| "\"sfoltire\"".to_string());
+    let cwd = serde_json::to_string(exe_dir).unwrap_or_else(|_| "\".\"".to_string());
     let inner = format!("{indent}{unit}");
     match schema {
         Schema::OpenCode => format!(
-            "{{{newline}{inner}\"type\": \"local\",{newline}{inner}\"command\": [{exe}, \"mcp\"],{newline}{inner}\"enabled\": true{newline}{indent}}}"
+            "{{{newline}{inner}\"type\": \"local\",{newline}{inner}\"command\": [{exe}, \"mcp\"],{newline}{inner}\"cwd\": {cwd},{newline}{inner}\"enabled\": true{newline}{indent}}}"
         ),
         Schema::McpServers => format!(
-            "{{{newline}{inner}\"command\": {exe},{newline}{inner}\"args\": [\"mcp\"]{newline}{indent}}}"
+            "{{{newline}{inner}\"command\": {exe},{newline}{inner}\"args\": [\"mcp\"],{newline}{inner}\"cwd\": {cwd}{newline}{indent}}}"
         ),
     }
 }
 
 /// The keys `integrate` owns inside the sfoltire entry. Anything else the user
-/// added there (`environment`, `timeout`, `cwd`, ...) is left untouched.
-fn entry_fields(exe: &str, schema: Schema) -> Vec<(&'static str, Value)> {
+/// added there (`environment`, `timeout`, ...) is left untouched.
+fn entry_fields(exe: &str, exe_dir: &str, schema: Schema) -> Vec<(&'static str, Value)> {
     let mcp = || Value::Array(vec![Value::String("mcp".to_string())]);
     match schema {
         Schema::OpenCode => vec![
@@ -734,9 +801,14 @@ fn entry_fields(exe: &str, schema: Schema) -> Vec<(&'static str, Value)> {
                     Value::String("mcp".to_string()),
                 ]),
             ),
+            ("cwd", Value::String(exe_dir.to_string())),
             ("enabled", Value::Bool(true)),
         ],
-        Schema::McpServers => vec![("command", Value::String(exe.to_string())), ("args", mcp())],
+        Schema::McpServers => vec![
+            ("command", Value::String(exe.to_string())),
+            ("args", mcp()),
+            ("cwd", Value::String(exe_dir.to_string())),
+        ],
     }
 }
 
@@ -750,8 +822,8 @@ fn render_compact(value: &Value) -> String {
     }
 }
 
-fn fresh_document(exe: &str, schema: Schema) -> String {
-    let entry = render_entry(exe, schema, "    ", "  ", "\n");
+fn fresh_document(exe: &str, exe_dir: &str, schema: Schema) -> String {
+    let entry = render_entry(exe, exe_dir, schema, "    ", "  ", "\n");
     format!(
         "{{\n  \"{}\": {{\n    \"{}\": {entry}\n  }}\n}}\n",
         schema.parent_key(),
@@ -798,12 +870,17 @@ pub fn merge_mcp_json(
     exe: &Path,
     schema: Schema,
 ) -> Result<String, String> {
+    let exe_dir = exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".".to_string());
     let exe = exe.to_string_lossy().into_owned();
     let Some(text) = existing else {
-        return Ok(fresh_document(&exe, schema));
+        return Ok(fresh_document(&exe, &exe_dir, schema));
     };
     if text.trim_start_matches('\u{feff}').trim().is_empty() {
-        return Ok(fresh_document(&exe, schema));
+        return Ok(fresh_document(&exe, &exe_dir, schema));
     }
     let masked = mask_jsonc(text);
     serde_json::from_str::<Value>(&masked[bom_len(text)..])
@@ -822,7 +899,7 @@ pub fn merge_mcp_json(
             let indent = members_indent(text, &root, &unit, None);
             let child_indent = format!("{indent}{unit}");
             let newline = eol(text);
-            let entry = render_entry(&exe, schema, &child_indent, &unit, newline);
+            let entry = render_entry(&exe, &exe_dir, schema, &child_indent, &unit, newline);
             let container =
                 format!("{{{newline}{child_indent}\"{MCP_NAME}\": {entry}{newline}{indent}}}");
             edits.extend(append_fields(
@@ -844,7 +921,7 @@ pub fn merge_mcp_json(
             let indent = members_indent(text, &container, &unit, Some(parent.key_start));
             match container.members.iter().find(|m| m.key == MCP_NAME) {
                 None => {
-                    let entry = render_entry(&exe, schema, &indent, &unit, eol(text));
+                    let entry = render_entry(&exe, &exe_dir, schema, &indent, &unit, eol(text));
                     edits.extend(append_fields(
                         text,
                         &container,
@@ -855,7 +932,8 @@ pub fn merge_mcp_json(
                 Some(entry) if bytes.get(entry.value.start) != Some(&b'{') => {
                     // Not an object: nothing worth preserving inside.
                     let entry_indent = line_indent(text, entry.key_start);
-                    let rendered = render_entry(&exe, schema, &entry_indent, "  ", eol(text));
+                    let rendered =
+                        render_entry(&exe, &exe_dir, schema, &entry_indent, "  ", eol(text));
                     edits.push((entry.value.start, entry.value.end, rendered));
                 }
                 Some(entry) => {
@@ -864,7 +942,7 @@ pub fn merge_mcp_json(
                     let inner_indent =
                         members_indent(text, &current, &inner_unit, Some(entry.key_start));
                     let mut missing: Vec<(&str, String)> = Vec::new();
-                    for (name, value) in entry_fields(&exe, schema) {
+                    for (name, value) in entry_fields(&exe, &exe_dir, schema) {
                         match current.members.iter().find(|m| m.key == name) {
                             Some(found) => {
                                 let same = serde_json::from_str::<Value>(
@@ -1221,6 +1299,32 @@ fn print_pi_snippet(ctx: &IntegrateContext) {
     println!("    #   sfoltire query \"text\" --project <name>");
 }
 
+/// Copy-ready OpenCode provider block. A *separate* provider is required:
+/// overriding the built-in `ollama` provider's `baseURL` makes OpenCode derive
+/// `/api/tags` discovery from the sfoltire proxy, which answers with
+/// `UnsupportedPackageError`.
+fn print_opencode_provider_snippet(_ctx: &IntegrateContext) {
+    println!("    # OpenCode: add a SEPARATE provider (keep the native ollama one untouched);");
+    println!(
+        "    # merge this into ~/.config/opencode/opencode.json (or a project opencode.json):"
+    );
+    println!("    {{");
+    println!("      \"$schema\": \"https://opencode.ai/config.json\",");
+    println!("      \"providers\": {{");
+    println!("        \"sfoltire\": {{");
+    println!("          \"name\": \"sfoltire\",");
+    println!("          \"package\": \"@opencode/ai/providers/openai-compatible\",");
+    println!("          \"settings\": {{ \"baseURL\": \"{LOCAL_URL}\" }},");
+    println!("          \"models\": {{ \"<model-id>\": {{}} }}");
+    println!("        }}");
+    println!("      }}");
+    println!("    }}");
+    println!("    # 1) Do NOT change the native `ollama` provider's baseURL: `/api/tags`");
+    println!("    #    discovery is derived from it and fails with UnsupportedPackageError.");
+    println!("    # 2) Existing OpenCode sessions keep their original provider until you");
+    println!("    #    switch with /models (or restart and pick sfoltire/<model-id>).");
+}
+
 fn print_hermes_snippet(ctx: &IntegrateContext) {
     let exe = ctx.exe.to_string_lossy();
     let quoted = serde_json::to_string(exe.as_ref()).unwrap_or_else(|_| "\"sfoltire\"".to_string());
@@ -1257,37 +1361,60 @@ fn json_action(
     Ok(())
 }
 
+fn apply_skill(
+    ctx: &IntegrateContext,
+    dry_run: bool,
+    uninstall: bool,
+    done: &mut bool,
+) -> Result<(), String> {
+    if *done {
+        return Ok(());
+    }
+    *done = true;
+    let path = ctx.skill_path();
+    let outcome = if uninstall {
+        remove_skill_file(&path, &ctx.home, dry_run)?
+    } else {
+        apply_skill_file(&path, dry_run)?
+    };
+    report(Harness::Skill, &path, outcome);
+    Ok(())
+}
+
 fn apply_one(
     ctx: &IntegrateContext,
     harness: Harness,
     dry_run: bool,
     uninstall: bool,
+    no_skill: bool,
     skill_done: &mut bool,
 ) -> Result<(), String> {
+    // OpenCode and Pi consume the portable Agent Skill, so selecting them
+    // installs it in the same run (opt out with --no-skill).
+    let bundles_skill = matches!(harness, Harness::Skill | Harness::OpenCode | Harness::Pi);
+    if bundles_skill && !(no_skill && harness != Harness::Skill) {
+        apply_skill(ctx, dry_run, uninstall, skill_done)?;
+    }
     match harness {
-        Harness::Skill | Harness::Pi => {
-            if !*skill_done {
-                *skill_done = true;
-                let path = ctx.skill_path();
-                let outcome = if uninstall {
-                    remove_skill_file(&path, &ctx.home, dry_run)?
-                } else {
-                    apply_skill_file(&path, dry_run)?
-                };
-                report(Harness::Skill, &path, outcome);
-            }
-            if harness == Harness::Pi && !uninstall {
+        Harness::Skill => {}
+        Harness::Pi => {
+            if !uninstall {
                 print_pi_snippet(ctx);
             }
         }
-        Harness::OpenCode => json_action(
-            harness,
-            ctx.opencode_config(),
-            Schema::OpenCode,
-            &ctx.exe,
-            dry_run,
-            uninstall,
-        )?,
+        Harness::OpenCode => {
+            json_action(
+                harness,
+                ctx.opencode_config(),
+                Schema::OpenCode,
+                &ctx.exe,
+                dry_run,
+                uninstall,
+            )?;
+            if !uninstall {
+                print_opencode_provider_snippet(ctx);
+            }
+        }
         Harness::Claude => json_action(
             harness,
             ctx.claude_config(),
@@ -1312,6 +1439,22 @@ fn apply_one(
             dry_run,
             uninstall,
         )?,
+        Harness::LmStudio => json_action(
+            harness,
+            ctx.lmstudio_config(),
+            Schema::McpServers,
+            &ctx.exe,
+            dry_run,
+            uninstall,
+        )?,
+        Harness::MinAgent => json_action(
+            harness,
+            ctx.minagent_config(),
+            Schema::McpServers,
+            &ctx.exe,
+            dry_run,
+            uninstall,
+        )?,
         Harness::Hermes => {
             if uninstall {
                 println!(
@@ -1331,7 +1474,13 @@ fn apply_one(
 }
 
 /// Entry point for `sfoltire integrate`. Returns a process exit code.
-pub fn run(all: bool, dry_run: bool, uninstall: bool, harness: Option<&str>) -> i32 {
+pub fn run(
+    all: bool,
+    dry_run: bool,
+    uninstall: bool,
+    no_skill: bool,
+    harness: Option<&str>,
+) -> i32 {
     let Some(ctx) = IntegrateContext::from_env() else {
         eprintln!("sfoltire integrate: cannot locate the home directory (HOME / USERPROFILE)");
         return 1;
@@ -1399,7 +1548,7 @@ pub fn run(all: bool, dry_run: bool, uninstall: bool, harness: Option<&str>) -> 
     let mut failures = 0;
     let mut skill_done = false;
     for harness in selected {
-        if let Err(e) = apply_one(&ctx, harness, dry_run, uninstall, &mut skill_done) {
+        if let Err(e) = apply_one(&ctx, harness, dry_run, uninstall, no_skill, &mut skill_done) {
             eprintln!("  {:<12} error: {e}", harness.id());
             failures += 1;
         }
@@ -1455,6 +1604,10 @@ mod tests {
         assert_eq!(entry["enabled"], true);
         assert_eq!(entry["command"][1], "mcp");
         assert!(entry.get("args").is_none());
+        assert_eq!(
+            entry["cwd"],
+            Value::String(exe().parent().unwrap().to_string_lossy().into_owned())
+        );
         assert_eq!(
             entry["command"][0],
             Value::String(exe().to_string_lossy().into_owned())
@@ -1983,6 +2136,8 @@ mod tests {
         let ctx = IntegrateContext {
             home: home.clone(),
             xdg_config: None,
+            local_app_data: None,
+            cwd: home.clone(),
             exe: exe(),
             path_dirs: Vec::new(),
         };
@@ -1995,6 +2150,98 @@ mod tests {
             ctx.opencode_config(),
             home.join(".config/opencode/opencode.json")
         );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    fn test_ctx(home: &Path, cwd: &Path) -> IntegrateContext {
+        IntegrateContext {
+            home: home.to_path_buf(),
+            xdg_config: None,
+            local_app_data: None,
+            cwd: cwd.to_path_buf(),
+            exe: exe(),
+            path_dirs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn selecting_opencode_installs_the_bundled_skill() {
+        let home = temp_dir("bundle-skill-home");
+        let ctx = test_ctx(&home, &home);
+
+        let mut done = false;
+        apply_one(&ctx, Harness::OpenCode, false, false, false, &mut done).unwrap();
+
+        assert!(ctx.skill_path().is_file(), "SKILL.md must be installed");
+        assert_eq!(fs::read_to_string(ctx.skill_path()).unwrap(), SKILL_MD);
+        assert!(ctx.opencode_config().is_file(), "opencode.json must exist");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn no_skill_skips_the_bundled_skill_for_opencode() {
+        let home = temp_dir("no-skill-home");
+        let ctx = test_ctx(&home, &home);
+
+        let mut done = false;
+        apply_one(&ctx, Harness::OpenCode, false, false, true, &mut done).unwrap();
+
+        assert!(!ctx.skill_path().exists(), "SKILL.md must not be installed");
+        assert!(ctx.opencode_config().is_file(), "opencode.json must exist");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn merge_sets_cwd_for_both_schemas() {
+        let expected = exe().parent().unwrap().to_string_lossy().into_owned();
+        let opencode =
+            merge_mcp_json(Some("{}"), &exe(), Schema::OpenCode).expect("opencode merge");
+        let value: Value = serde_json::from_str(&opencode).unwrap();
+        assert_eq!(value["mcp"]["sfoltire"]["cwd"], Value::String(expected));
+
+        let claude =
+            merge_mcp_json(Some("{}"), &exe(), Schema::McpServers).expect("mcpServers merge");
+        let value: Value = serde_json::from_str(&claude).unwrap();
+        assert_eq!(
+            value["mcpServers"]["sfoltire"]["cwd"],
+            Value::String(exe().parent().unwrap().to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn detection_finds_lm_studio_and_project_local_minagent() {
+        let home = temp_dir("detect-new-home");
+        let project = temp_dir("detect-new-project");
+        fs::create_dir_all(home.join(".lmstudio")).unwrap();
+        fs::write(home.join(".lmstudio/mcp.json"), "{\"mcpServers\":{}}").unwrap();
+        fs::create_dir_all(project.join(".minagent")).unwrap();
+
+        let ctx = test_ctx(&home, &project);
+        let found = detect(&ctx);
+        let ids: Vec<&str> = found.iter().map(|item| item.harness.id()).collect();
+        assert!(ids.contains(&"lmstudio"), "{ids:?}");
+        assert!(ids.contains(&"minagent"), "{ids:?}");
+        assert_eq!(
+            ctx.minagent_config(),
+            project.join(".minagent/mcp.json"),
+            "MinAgent config is project-local"
+        );
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn detection_finds_opencode_from_its_data_directory() {
+        let home = temp_dir("detect-opencode-data");
+        let share = home.join(".local/share/opencode");
+        fs::create_dir_all(&share).unwrap();
+        let ctx = test_ctx(&home, &home);
+        let found = detect(&ctx);
+        assert!(found.iter().any(|item| item.harness == Harness::OpenCode));
 
         let _ = fs::remove_dir_all(&home);
     }

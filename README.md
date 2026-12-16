@@ -87,6 +87,17 @@ Then open `http://localhost:8083` (Web UI) and point your coding agent (`pi`, `o
 
 **Native binaries:** `.exe` (Windows), Linux and macOS archives are published in [GitHub Releases](https://github.com/jonidimo/sfoltire/releases). Run Postgres + embedder with `docker compose up -d postgres embedder`, then `sfoltire migrate && sfoltire serve`.
 
+```text
+ Cline · Roo Code · OpenCode · Pi · MinAgent · Cherry Studio · Open WebUI
+        └──► sfoltire :8083  (context gateway · RAG · ReFold · blackboard)
+                └──► Ollama · LM Studio · llama.cpp · TabbyAPI (:8080 / :1234 / :11434)
+        point every client's OpenAI base URL at http://127.0.0.1:8083/v1
+```
+
+> **OpenCode + Ollama:** keep OpenCode's native `ollama` provider untouched and add a separate `sfoltire` provider whose `baseURL` is `http://127.0.0.1:8083/v1`; overriding `ollama`'s own `baseURL` breaks `/api/tags` discovery (`UnsupportedPackageError`). Existing sessions must run `/models` once to pick the new provider.
+>
+> **Ollama returns HTTP 400 for long chats:** its OpenAI facade defaults to 4096 tokens whatever the model window, so start `ollama serve` with `OLLAMA_CONTEXT_LENGTH=32768` (or your real window); sfoltire reads the live value from `/api/ps`.
+
 ## How sfoltire Compares to the Ecosystem
 
 | Layer | Examples | How it works | Relationship |
@@ -271,7 +282,7 @@ sfoltire integrate --harness opencode --dry-run
 sfoltire integrate --uninstall               # remove only the sfoltire entries
 ```
 
-It detects OpenCode, Claude Code, Pi, Hermes, Antigravity and Cursor in their standard config directories, installs the portable Agent Skill at `~/.agents/skills/sfoltire/SKILL.md` for pi/opencode (the same `skills/sfoltire/SKILL.md` shipped in this repo, embedded in the binary), and merges the `sfoltire` MCP server (`sfoltire mcp`) into each harness config without clobbering other providers or MCP servers. Every modified file is backed up to `<file>.bak` first; the edit is surgical — only the `sfoltire` entry is added or refreshed, so comments, unrelated keys, formatting and any extra fields already inside that entry (`environment`, `timeout`, ...) are preserved. For Pi it prints the `http://127.0.0.1:8083/v1` provider snippet (plus the `sfoltire query` CLI fallback), and for Hermes it prints a non-destructive YAML snippet that routes it through sfoltire and raises/disables Hermes' internal compaction so the two compressors do not fight. `--dry-run` previews, `--uninstall` removes only the sfoltire entries, and it never prompts when stdin is not a TTY.
+It detects OpenCode, Claude Code, Pi, Hermes, Antigravity, Cursor, LM Studio and a project-local MinAgent (`.minagent/mcp.json`) in their standard config directories, installs the portable Agent Skill at `~/.agents/skills/sfoltire/SKILL.md` for pi/opencode (the same `skills/sfoltire/SKILL.md` shipped in this repo, embedded in the binary; `--no-skill` skips it), and merges the `sfoltire` MCP server (`sfoltire mcp`, with `cwd` pinned to the binary directory) into each harness config without clobbering other providers or MCP servers. Every modified file is backed up to `<file>.bak` first; the edit is surgical — only the `sfoltire` entry is added or refreshed, so comments, unrelated keys, formatting and any extra fields already inside that entry (`environment`, `timeout`, ...) are preserved. For Pi it prints the `http://127.0.0.1:8083/v1` provider snippet (plus the `sfoltire query` CLI fallback). For OpenCode it prints a copy-ready `sfoltire` provider block for that same URL and warns not to touch the native `ollama` provider. For Hermes it prints a non-destructive YAML snippet that routes it through sfoltire and raises/disables Hermes' internal compaction so the two compressors do not fight. `--dry-run` previews, `--uninstall` removes only the sfoltire entries, and it never prompts when stdin is not a TTY.
 
 > **Windows 10/11 LTSC + Docker:** Docker Desktop does not install on LTSC 2021. Use WSL2 with Docker Engine inside the distro (run `docker compose up -d` from the mounted repo), or the native `.exe` path above. `scripts/install.ps1` option `[6]` (only shown on builds that cannot run Docker Desktop: Windows 10 before 22H2, Windows 11 before 23H2) automates the WSL2 + Ubuntu 24.04 + Docker Engine setup.
 
@@ -286,7 +297,7 @@ sfoltire serve    [--bind 127.0.0.1:8083] [--no-migrate] [--watch DIR[:PROJECT]]
 sfoltire migrate
 sfoltire doctor
 sfoltire init     [--force]
-sfoltire integrate [--all] [--dry-run] [--uninstall] [--harness NAME]
+sfoltire integrate [--all] [--dry-run] [--uninstall] [--harness NAME] [--no-skill]
 sfoltire index    <root> [--project P] [--no-embed] [--prune] [--force]
 sfoltire watch    <root> [--project P] [--no-embed] [--debounce-ms 300] [--no-initial]
 sfoltire mcp

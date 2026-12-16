@@ -105,6 +105,17 @@ Luego abrí `http://localhost:8083` (interfaz web) y apuntá tu agente de códig
 
 **Binarios nativos:** `.exe` (Windows) y paquetes Linux y macOS en [GitHub Releases](https://github.com/jonidimo/sfoltire/releases). Levantá Postgres + embedder con `docker compose up -d postgres embedder` y luego `sfoltire migrate && sfoltire serve`.
 
+```text
+ Cline · Roo Code · OpenCode · Pi · MinAgent · Cherry Studio · Open WebUI
+        └──► sfoltire :8083  (gateway de contexto · RAG · ReFold · pizarra)
+                └──► Ollama · LM Studio · llama.cpp · TabbyAPI (:8080 / :1234 / :11434)
+        apuntá la base URL OpenAI de cada cliente a http://127.0.0.1:8083/v1
+```
+
+> **OpenCode + Ollama:** dejá intacto el provider nativo `ollama` de OpenCode y agregá un provider `sfoltire` separado con `baseURL` en `http://127.0.0.1:8083/v1`; pisar el `baseURL` de `ollama` rompe el descubrimiento por `/api/tags` (`UnsupportedPackageError`). Las sesiones abiertas necesitan `/models` una vez para tomar el provider nuevo.
+>
+> **Ollama devuelve HTTP 400 en chats largos:** su fachada OpenAI usa 4096 tokens por defecto sin importar la ventana del modelo; arrancá `ollama serve` con `OLLAMA_CONTEXT_LENGTH=32768` (o tu ventana real); sfoltire lee el valor vivo desde `/api/ps`.
+
 ## Windows sin Docker (Windows 10 LTSC / `.exe` nativo)
 
 Docker Desktop ahora exige Windows 10 22H2 (build 19045) o Windows 11 23H2+, así que en **Windows 10 LTSC 2021** (`21H2`, build `19044`) el instalador muestra *"We've detected that you have an incompatible version of Windows"*, y LTSC no tiene actualización a 22H2. Alternativa nativa:
@@ -162,7 +173,7 @@ sfoltire integrate --harness opencode --dry-run
 sfoltire integrate --uninstall               # quita solo las entradas de sfoltire
 ```
 
-Detecta OpenCode, Claude Code, Pi, Hermes, Antigravity y Cursor en sus directorios de configuración estándar, instala el Agent Skill portable en `~/.agents/skills/sfoltire/SKILL.md` para pi/opencode (el mismo `skills/sfoltire/SKILL.md` del repo, embebido en el binario) y fusiona el servidor MCP de sfoltire (`sfoltire mcp`) en la configuración de cada harness sin pisar otros providers ni servidores MCP. Todo archivo modificado se respalda antes a `<archivo>.bak`; la edición es quirúrgica — solo se agrega o refresca la entrada `sfoltire`, así que los comentarios, las claves ajenas, el formato y cualquier campo extra que ya tuviera esa entrada (`environment`, `timeout`, ...) se conservan. Para Pi imprime el snippet de provider `http://127.0.0.1:8083/v1` (más el fallback CLI `sfoltire query`), y para Hermes imprime un snippet YAML no destructivo que lo enruta por sfoltire y sube/desactiva la compactación interna de Hermes para que los dos compresores no peleen. `--dry-run` muestra lo que cambiaría, `--uninstall` quita solo las entradas de sfoltire, y nunca pregunta si stdin no es una TTY.
+Detecta OpenCode, Claude Code, Pi, Hermes, Antigravity, Cursor, LM Studio y un MinAgent local al proyecto (`.minagent/mcp.json`) en sus directorios de configuración estándar, instala el Agent Skill portable en `~/.agents/skills/sfoltire/SKILL.md` para pi/opencode (el mismo `skills/sfoltire/SKILL.md` del repo, embebido en el binario; `--no-skill` lo omite) y fusiona el servidor MCP de sfoltire (`sfoltire mcp`, con `cwd` fijado al directorio del binario) en la configuración de cada harness sin pisar otros providers ni servidores MCP. Todo archivo modificado se respalda antes a `<archivo>.bak`; la edición es quirúrgica — solo se agrega o refresca la entrada `sfoltire`, así que los comentarios, las claves ajenas, el formato y cualquier campo extra que ya tuviera esa entrada (`environment`, `timeout`, ...) se conservan. Para Pi imprime el snippet de provider `http://127.0.0.1:8083/v1` (más el fallback CLI `sfoltire query`). Para OpenCode imprime un bloque de provider `sfoltire` listo para copiar con esa misma URL y advierte que no se debe tocar el provider nativo `ollama`. Para Hermes imprime un snippet YAML no destructivo que lo enruta por sfoltire y sube/desactiva la compactación interna de Hermes para que los dos compresores no peleen. `--dry-run` muestra lo que cambiaría, `--uninstall` quita solo las entradas de sfoltire, y nunca pregunta si stdin no es una TTY.
 
 > **Windows 10 LTSC + Docker:** Docker Desktop no se instala en LTSC 2021. Usá WSL2 con Docker Engine dentro de la distro (corré `docker compose up -d` desde el repo montado), o el camino nativo `.exe` de arriba. La opción `[4]` de `scripts/install.ps1` automatiza WSL2 + Ubuntu 24.04 + Docker Engine.
 

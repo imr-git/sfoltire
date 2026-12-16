@@ -94,6 +94,59 @@ pub fn supports_task_instruction(model: &str) -> bool {
     )
 }
 
+/// True when an OpenAI `/v1/models` id looks like an embedding model instead of
+/// a chat LLM. Multi-model servers (Ollama, LM Studio, vLLM) list chat models
+/// first, so `auto` discovery must prefer these patterns.
+pub fn looks_like_embedding_model(id: &str) -> bool {
+    let m = id.to_ascii_lowercase();
+    [
+        "embed",
+        "bge",
+        "harrier",
+        "e5-",
+        "nomic",
+        "minilm",
+        "gte-",
+        "gte_",
+        "arctic-embed",
+        "jina-embed",
+        "sfr-embedding",
+    ]
+    .iter()
+    .any(|pattern| m.contains(pattern))
+}
+
+/// Pick the entry that represents the embedder from a `/v1/models` list.
+///
+/// * Explicit configuration: the entry matching the configured id (or its
+///   quantization-invariant signature) when present, otherwise the first one
+///   (kept only for dimensions; its id never replaces the configured model).
+/// * `auto`: the first id that looks like an embedding model, falling back to
+///   the first entry on all-chat servers.
+fn select_models_entry<'a>(data: &'a [Value], configured: &str) -> Option<&'a Value> {
+    let id = |entry: &'a Value| {
+        entry
+            .get("id")
+            .or_else(|| entry.get("model"))
+            .and_then(Value::as_str)
+    };
+    let auto = configured.is_empty() || configured.eq_ignore_ascii_case("auto");
+    if auto {
+        data.iter()
+            .find(|entry| id(entry).is_some_and(looks_like_embedding_model))
+            .or_else(|| data.first())
+    } else {
+        data.iter()
+            .find(|entry| {
+                id(entry).is_some_and(|served| {
+                    served.eq_ignore_ascii_case(configured)
+                        || embed_space_signature(served) == embed_space_signature(configured)
+                })
+            })
+            .or_else(|| data.first())
+    }
+}
+
 /// Canonical, quantization-invariant vector-space signature for an embedding
 /// model id. Same model across ONNX / INT8 / FP16 / GGUF quantizations keeps
 /// the same signature; switching to a different model or parameter size changes
@@ -476,15 +529,19 @@ impl EmbedClient {
         {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(first) = v
+                    if let Some(entry) = v
                         .get("data")
                         .and_then(Value::as_array)
-                        .and_then(|a| a.first())
+                        .and_then(|a| select_models_entry(a, &self.configured_model))
                     {
-                        if let Some(id) = first.get("id").and_then(Value::as_str) {
-                            let dim = first
+                        if let Some(id) = entry
+                            .get("id")
+                            .or_else(|| entry.get("model"))
+                            .and_then(Value::as_str)
+                        {
+                            let dim = entry
                                 .get("dimensions")
-                                .or_else(|| first.get("dim"))
+                                .or_else(|| entry.get("dim"))
                                 .and_then(Value::as_u64)
                                 .map(|n| n as usize);
                             if let Some(d) = dim {
@@ -627,13 +684,21 @@ impl EmbedClient {
     /// and falls back to OpenAI-compatible `<base>/models`.
     pub async fn probe_telemetry(&self) -> EmbedderTelemetry {
         let resolved_now = self.resolved_model_name();
+        let explicit = !self.configured_model.is_empty()
+            && !self.configured_model.eq_ignore_ascii_case("auto");
         let last_err = self.last_error();
         let mut tel = EmbedderTelemetry {
             ok: false,
             url: self.url.clone(),
             requested_dim: self.dim,
             storage_dim: PG_EMBED_DIM,
-            model: Some(resolved_now.clone()),
+            // Keep `model` unresolved under `auto` so the TEI `/info` and
+            // `/v1/models` fallbacks below can fill it in.
+            model: if explicit {
+                Some(resolved_now.clone())
+            } else {
+                None
+            },
             configured_model: Some(self.configured_model.clone()),
             resolved_model: Some(resolved_now.clone()),
             model_family: Some(
@@ -661,16 +726,17 @@ impl EmbedClient {
                 tel.ok = true;
                 if let Ok(v) = resp.json::<Value>().await {
                     if let Some(m) = v.get("model").and_then(Value::as_str) {
-                        if self.configured_model.eq_ignore_ascii_case("auto")
-                            || self.configured_model.is_empty()
-                        {
+                        // An explicit model id always wins: multi-model servers
+                        // (Ollama/LM Studio) answer `/health` with their default
+                        // chat LLM, which must never become the embedder.
+                        if !explicit {
                             self.set_resolved_model(m);
+                            tel.resolved_model = Some(m.to_string());
+                            tel.model_family =
+                                Some(EmbedModelFamily::from_model_id(m).as_str().to_string());
+                            tel.space_signature = Some(embed_space_signature(m));
+                            tel.model = Some(m.to_string());
                         }
-                        tel.model = Some(m.to_string());
-                        tel.resolved_model = Some(m.to_string());
-                        tel.model_family =
-                            Some(EmbedModelFamily::from_model_id(m).as_str().to_string());
-                        tel.space_signature = Some(embed_space_signature(m));
                     }
                     tel.runtime = v.get("runtime").and_then(Value::as_str).map(str::to_string);
                     tel.device = v.get("device").and_then(Value::as_str).map(str::to_string);
@@ -697,16 +763,14 @@ impl EmbedClient {
                 }
                 if tel.model.is_none() {
                     if let Some(m) = self.probe_tei_info().await {
-                        if self.configured_model.eq_ignore_ascii_case("auto")
-                            || self.configured_model.is_empty()
-                        {
+                        if !explicit {
                             self.set_resolved_model(&m);
+                            tel.resolved_model = Some(m.clone());
+                            tel.model_family =
+                                Some(EmbedModelFamily::from_model_id(&m).as_str().to_string());
+                            tel.space_signature = Some(embed_space_signature(&m));
+                            tel.model = Some(m);
                         }
-                        tel.resolved_model = Some(m.clone());
-                        tel.model_family =
-                            Some(EmbedModelFamily::from_model_id(&m).as_str().to_string());
-                        tel.space_signature = Some(embed_space_signature(&m));
-                        tel.model = Some(m);
                     }
                 }
                 if tel.last_error.is_some() {
@@ -727,29 +791,28 @@ impl EmbedClient {
             if resp.status().is_success() {
                 tel.ok = true;
                 if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(first) = v
+                    if let Some(entry) = v
                         .get("data")
                         .and_then(Value::as_array)
-                        .and_then(|a| a.first())
+                        .and_then(|a| select_models_entry(a, &self.configured_model))
                     {
-                        if let Some(first_id) = first.get("id").and_then(Value::as_str) {
-                            if self.configured_model.eq_ignore_ascii_case("auto")
-                                || self.configured_model.is_empty()
-                            {
-                                self.set_resolved_model(first_id);
+                        if let Some(id) = entry
+                            .get("id")
+                            .or_else(|| entry.get("model"))
+                            .and_then(Value::as_str)
+                        {
+                            if !explicit {
+                                self.set_resolved_model(id);
+                                tel.model = Some(id.to_string());
+                                tel.resolved_model = Some(id.to_string());
+                                tel.model_family =
+                                    Some(EmbedModelFamily::from_model_id(id).as_str().to_string());
+                                tel.space_signature = Some(embed_space_signature(id));
                             }
-                            tel.model = Some(first_id.to_string());
-                            tel.resolved_model = Some(first_id.to_string());
-                            tel.model_family = Some(
-                                EmbedModelFamily::from_model_id(first_id)
-                                    .as_str()
-                                    .to_string(),
-                            );
-                            tel.space_signature = Some(embed_space_signature(first_id));
                         }
-                        if let Some(nd) = first
+                        if let Some(nd) = entry
                             .get("dimensions")
-                            .or_else(|| first.get("dim"))
+                            .or_else(|| entry.get("dim"))
                             .and_then(Value::as_u64)
                             .map(|n| n as usize)
                         {
@@ -1061,5 +1124,86 @@ mod tests {
         let (hv, raw_dim) = to_storage_halfvec(&vec);
         assert_eq!(raw_dim, 768);
         assert_eq!(hv.as_slice().len(), PG_EMBED_DIM);
+    }
+
+    async fn spawn_ollama_models_mock(
+        models: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, json_body) = if first_line.starts_with("GET /v1/models ") {
+                        ("200 OK", models.to_string())
+                    } else {
+                        ("404 Not Found", r#"{"detail":"not found"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                        json_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[tokio::test]
+    async fn probe_telemetry_preserves_an_explicit_model_on_a_mixed_ollama_endpoint() {
+        let (embed_url, server) = spawn_ollama_models_mock(
+            r#"{"object":"list","data":[{"id":"qwen3.5:4b"},{"id":"nomic-embed-text"},{"id":"mxbai-embed-large"}]}"#,
+        )
+        .await;
+        let cfg = Config {
+            embed_url,
+            embed_model: "BAAI/bge-m3".to_string(),
+            embed_dim: 1024,
+            ..Config::default()
+        };
+        let client = EmbedClient::from_config(&cfg).expect("client");
+        let tel = client.probe_telemetry().await;
+        server.abort();
+
+        assert!(tel.ok);
+        assert_eq!(tel.resolved_model.as_deref(), Some("BAAI/bge-m3"));
+        assert_eq!(tel.model.as_deref(), Some("BAAI/bge-m3"));
+        assert_eq!(tel.model_family.as_deref(), Some("symmetric"));
+        assert_eq!(
+            tel.space_signature.as_deref(),
+            Some(embed_space_signature("BAAI/bge-m3").as_str())
+        );
+        assert_eq!(client.resolved_model_name(), "BAAI/bge-m3");
+    }
+
+    #[tokio::test]
+    async fn probe_telemetry_auto_selects_the_embedding_model_from_a_mixed_list() {
+        let (embed_url, server) = spawn_ollama_models_mock(
+            r#"{"object":"list","data":[{"id":"qwen3.5:4b"},{"id":"nomic-embed-text","dimensions":768},{"id":"mxbai-embed-large"}]}"#,
+        )
+        .await;
+        let cfg = Config {
+            embed_url,
+            embed_model: "auto".to_string(),
+            embed_dim: 1024,
+            ..Config::default()
+        };
+        let client = EmbedClient::from_config(&cfg).expect("client");
+        let tel = client.probe_telemetry().await;
+        server.abort();
+
+        assert!(tel.ok);
+        assert_eq!(tel.resolved_model.as_deref(), Some("nomic-embed-text"));
+        assert_eq!(tel.model_family.as_deref(), Some("nomic-asymmetric"));
+        assert_eq!(client.resolved_model_name(), "nomic-embed-text");
+        assert_eq!(tel.native_dim, Some(768));
     }
 }

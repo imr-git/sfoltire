@@ -12,6 +12,7 @@ const I18N = {
     tagline: "gateway de contexto · RAG híbrido 4 patas · pizarra multi-agente",
     project_label: "KB",
     btn_settings: "Configuración",
+    btn_connect: "Conectar clientes",
     btn_selfcheck: "Auto-Check",
     btn_report: "Informe",
     auto_label: "Auto",
@@ -22,6 +23,7 @@ const I18N = {
     btn_selfcheck_tip: "Auto-chequeo no destructivo de PostgreSQL HNSW, embedder CPU, LLM upstream y búsqueda RRF de 4 patas",
     btn_report_tip: "Descargar un informe Markdown con estadísticas de la DB, flags activos, ahorro por sesión y Ledger de Verdad",
     btn_settings_tip: "URLs de upstream/embedder, idioma, formato de fecha y parámetros de ReFold",
+    btn_connect_tip: "URL del proxy y JSON listo para copiar (MCP, OpenCode, Open WebUI) más descarga de SKILL.md",
     policies_label: "Políticas",
     theme_to_light: "Claro",
     theme_to_dark: "Oscuro",
@@ -115,11 +117,41 @@ const I18N = {
     ctx_select_all: "Seleccionar todo",
     ctx_clear_field: "Eliminar / Limpiar campo",
     ctx_delete: "Eliminar",
+    watermark: "marca de agua",
+    btn_test: "Probar",
+    btn_testing: "Probando…",
+    probe_ok: "OK — {{model}}",
+    probe_unreachable: "INALCANZABLE — revisá la URL, el servicio y cualquier firewall",
+    probe_failed: "Falló la sonda — {{error}}",
+    probe_model_missing: "(modelo no reportado)",
+    probe_ctx: "ctx: {{ctx}}",
+    probe_ctx_mismatch: "Aviso: Max Context Override ({{override}}) supera el contexto detectado ({{detected}}) — el runtime descartará todo lo que exceda la ventana real.",
+    settings_db_note: "La configuración guardada aquí se almacena en PostgreSQL y sobrescribe .env.",
+    connect_modal_title: "Conectar clientes y MCP",
+    connect_flow_hint: "Cliente → sfoltire {{endpoint}} → Ollama / LM Studio / llama.cpp",
+    connect_tab_mcp: "Clientes MCP (mcpServers)",
+    connect_tab_opencode: "OpenCode",
+    connect_tab_openwebui: "Open WebUI",
+    connect_note_mcp_native: "Integrá esto en el JSON MCP del cliente — Cline, Roo Code, Claude Code, LM Studio, MinAgent, Cherry Studio. `cwd` fija el directorio de trabajo para que `sfoltire mcp` encuentre el mismo .env.",
+    connect_note_mcp_docker: "Integrá esto en el JSON MCP del cliente — Cline, Roo Code, Claude Code, LM Studio, MinAgent, Cherry Studio. El comando usa `docker exec` contra el contenedor en ejecución.",
+    connect_note_opencode: "Agregá un proveedor sfoltire SEPARADO y dejá intacto el proveedor ollama nativo — cambiar su baseURL rompe el descubrimiento /api/tags con UnsupportedPackageError. Las sesiones existentes conservan su proveedor viejo hasta que ejecutás /models y elegís sfoltire/<model>.",
+    connect_note_openwebui: "Configuración de administración → Conexiones → OpenAI API → agregá esta URL y clave, y después seleccioná el modelo.",
+    connect_proxy_url: "URL del proxy",
+    connect_copy_url: "Copiar URL",
+    connect_copy_json: "Copiar JSON",
+    connect_copied: "{{label}} copiado al portapapeles.",
+    connect_copy_failed: "Falló la copia — {{error}}",
+    connect_docker_note: "sfoltire se está ejecutando dentro de Docker — los comandos usan `docker exec` contra el contenedor. Si renombraste el contenedor, reemplazá `sfoltire` por el nombre real.",
+    connect_runtime_failed: "No se pudo obtener la información de runtime del gateway — {{error}}; se usan valores derivados de la URL.",
+    connect_skill_download: "Descargar SKILL.md",
+    connect_endpoint_line: "Endpoint activo {{endpoint}}/v1 · binario {{exe}} · directorio de trabajo {{cwd}}",
+    connect_endpoint_line_docker: "Endpoint activo {{endpoint}}/v1 · ejecutando dentro de Docker (comando `docker exec`)",
   },
   en: {
     tagline: "context gateway · 4-leg hybrid RAG · multi-agent blackboard",
     project_label: "KB",
     btn_settings: "Settings",
+    btn_connect: "Connect Clients",
     btn_selfcheck: "Self-Check",
     btn_report: "Report",
     auto_label: "Auto",
@@ -130,6 +162,7 @@ const I18N = {
     btn_selfcheck_tip: "Non-destructive live self-check of PostgreSQL HNSW, CPU embedder, upstream LLM and 4-way RRF search",
     btn_report_tip: "Download a Markdown report with DB stats, active flags, per-session savings and the Truth Ledger",
     btn_settings_tip: "Upstream/embedder URLs, language, date format and ReFold parameters",
+    btn_connect_tip: "Proxy URL plus copy-ready JSON (MCP, OpenCode, Open WebUI) and the SKILL.md download",
     policies_label: "Policies",
     theme_to_light: "Light",
     theme_to_dark: "Dark",
@@ -223,11 +256,41 @@ const I18N = {
     ctx_select_all: "Select all",
     ctx_clear_field: "Clear field",
     ctx_delete: "Delete",
+    watermark: "watermark",
+    btn_test: "Test",
+    btn_testing: "Testing…",
+    probe_ok: "OK — {{model}}",
+    probe_unreachable: "UNREACHABLE — check the URL, the service and any firewall",
+    probe_failed: "Probe failed — {{error}}",
+    probe_model_missing: "(model not reported)",
+    probe_ctx: "ctx: {{ctx}}",
+    probe_ctx_mismatch: "Warning: Max Context Override ({{override}}) exceeds the detected context ({{detected}}) — the runtime will drop anything beyond the real window.",
+    settings_db_note: "Settings saved here are stored in PostgreSQL and override .env.",
+    connect_modal_title: "Connect Clients & MCP",
+    connect_flow_hint: "Client → sfoltire {{endpoint}} → Ollama / LM Studio / llama.cpp",
+    connect_tab_mcp: "MCP Clients (mcpServers)",
+    connect_tab_opencode: "OpenCode",
+    connect_tab_openwebui: "Open WebUI",
+    connect_note_mcp_native: "Merge into the client's MCP JSON — Cline, Roo Code, Claude Code, LM Studio, MinAgent, Cherry Studio. `cwd` pins the working directory so `sfoltire mcp` finds the same .env.",
+    connect_note_mcp_docker: "Merge into the client's MCP JSON — Cline, Roo Code, Claude Code, LM Studio, MinAgent, Cherry Studio. The command uses `docker exec` against the running container.",
+    connect_note_opencode: "Add a SEPARATE sfoltire provider and leave the native ollama provider untouched — changing its baseURL breaks /api/tags discovery with UnsupportedPackageError. Existing sessions keep their old provider until you run /models and pick sfoltire/<model>.",
+    connect_note_openwebui: "Admin Settings → Connections → OpenAI API → add this URL and key, then select the model.",
+    connect_proxy_url: "Proxy URL",
+    connect_copy_url: "Copy URL",
+    connect_copy_json: "Copy JSON",
+    connect_copied: "{{label}} copied to clipboard.",
+    connect_copy_failed: "Copy failed — {{error}}",
+    connect_docker_note: "sfoltire is running inside Docker — commands use `docker exec` against the container. If you customized the container name, replace `sfoltire` with your container name.",
+    connect_runtime_failed: "Could not load runtime info from the gateway — {{error}}; falling back to URL-derived values.",
+    connect_skill_download: "Download SKILL.md",
+    connect_endpoint_line: "Active endpoint {{endpoint}}/v1 · binary {{exe}} · working directory {{cwd}}",
+    connect_endpoint_line_docker: "Active endpoint {{endpoint}}/v1 · running inside Docker (`docker exec` command)",
   },
   zh: {
     tagline: "上下文网关 · 四路混合 RAG · 多智能体黑板",
     project_label: "知识库",
     btn_settings: "设置",
+    btn_connect: "连接客户端",
     btn_selfcheck: "实时自检",
     btn_report: "导出报告",
     auto_label: "自动",
@@ -238,6 +301,7 @@ const I18N = {
     btn_selfcheck_tip: "对 PostgreSQL HNSW、CPU 嵌入器、上游 LLM 与四路 RRF 检索进行非破坏性实时自检",
     btn_report_tip: "下载包含数据库统计、生效开关、会话节省与真值账本的 Markdown 报告",
     btn_settings_tip: "上游/嵌入器地址、语言、日期格式与 ReFold 参数",
+    btn_connect_tip: "代理地址与可复制 JSON（MCP、OpenCode、Open WebUI）及 SKILL.md 下载",
     policies_label: "策略",
     theme_to_light: "浅色",
     theme_to_dark: "深色",
@@ -331,6 +395,35 @@ const I18N = {
     ctx_select_all: "全选",
     ctx_clear_field: "清空输入框",
     ctx_delete: "删除",
+    watermark: "水位线",
+    btn_test: "测试",
+    btn_testing: "测试中…",
+    probe_ok: "OK — {{model}}",
+    probe_unreachable: "无法访问 — 请检查 URL、服务以及防火墙设置",
+    probe_failed: "探测失败 — {{error}}",
+    probe_model_missing: "（未报告模型）",
+    probe_ctx: "ctx: {{ctx}}",
+    probe_ctx_mismatch: "警告：Max Context Override（{{override}}）超过检测到的上下文（{{detected}}）——运行时会丢弃超出实际窗口的内容。",
+    settings_db_note: "在此保存的设置存储在 PostgreSQL 中，并会覆盖 .env。",
+    connect_modal_title: "连接客户端与 MCP",
+    connect_flow_hint: "客户端 → sfoltire {{endpoint}} → Ollama / LM Studio / llama.cpp",
+    connect_tab_mcp: "MCP 客户端 (mcpServers)",
+    connect_tab_opencode: "OpenCode",
+    connect_tab_openwebui: "Open WebUI",
+    connect_note_mcp_native: "合并到客户端的 MCP JSON — Cline、Roo Code、Claude Code、LM Studio、MinAgent、Cherry Studio。`cwd` 固定工作目录，使 `sfoltire mcp` 能找到同一个 .env。",
+    connect_note_mcp_docker: "合并到客户端的 MCP JSON — Cline、Roo Code、Claude Code、LM Studio、MinAgent、Cherry Studio。命令通过 `docker exec` 调用运行中的容器。",
+    connect_note_opencode: "添加一个独立的 sfoltire 提供商，保持原生 ollama 提供商不变 — 更改其 baseURL 会导致 /api/tags 发现出现 UnsupportedPackageError。现有会话在运行 /models 并选择 sfoltire/<model> 之前仍使用旧提供商。",
+    connect_note_openwebui: "管理设置 → 连接 → OpenAI API → 添加此 URL 和密钥，然后选择模型。",
+    connect_proxy_url: "代理地址",
+    connect_copy_url: "复制 URL",
+    connect_copy_json: "复制 JSON",
+    connect_copied: "{{label}} 已复制到剪贴板。",
+    connect_copy_failed: "复制失败 — {{error}}",
+    connect_docker_note: "sfoltire 正在 Docker 容器内运行 — 命令通过 `docker exec` 调用容器。如果自定义了容器名，请将 `sfoltire` 替换为你的容器名。",
+    connect_runtime_failed: "无法从网关获取运行时信息 — {{error}}；已回退为从 URL 派生的值。",
+    connect_skill_download: "下载 SKILL.md",
+    connect_endpoint_line: "当前端点 {{endpoint}}/v1 · 二进制文件 {{exe}} · 工作目录 {{cwd}}",
+    connect_endpoint_line_docker: "当前端点 {{endpoint}}/v1 · 在 Docker 容器内运行（`docker exec` 命令）",
   },
 };
 
@@ -1000,7 +1093,7 @@ function renderPills() {
         : `${emb.dim || "?"}d${pendGlobal > 0 ? ` · ${num(pendGlobal)}p` : ""}`,
       embHealthy,
       [
-        `Embedder at ${emb.url || ""} (${emb.device || "cpu"} / ${emb.runtime || "http"})`,
+        `Embedder at ${emb.url || ""} (${emb.device || "cpu"})`,
         `Resolved Model: ${emb.resolved_model || emb.model || "?"} (configured: ${emb.configured_model || "auto"} · family: ${emb.model_family || "?"})`,
         emb.space_signature ? `Vector Space Signature: ${emb.space_signature} -> PG halfvec(${emb.storage_dim || 1024})` : "",
         emb.rss_mb ? `RAM RSS: ${Number(emb.rss_mb).toFixed(1)} MB · Threads: ${emb.threads || "?"}` : "",
@@ -3296,7 +3389,7 @@ function renderSystem() {
           ["Model", emb.resolved_model && emb.configured_model && emb.resolved_model !== emb.configured_model ? `${emb.resolved_model} (auto-resolved from ${emb.configured_model})` : (emb.model || "—")],
           ["Family / Space", `${emb.model_family || "—"} · sig=${emb.space_signature || "—"}`],
           ["Last Embed Error", emb.last_error || "none"],
-          ["Device / Runtime", `${emb.device || "cpu"} · ${emb.runtime || "openai-http"}`],
+          ["Device", `${emb.device || "cpu"}`],
           ["RAM (RSS)", emb.rss_mb != null ? `${Number(emb.rss_mb).toFixed(1)} MB (${(Number(emb.rss_mb) / 1024).toFixed(2)} GB)` : "—"],
           ["CPU Threads", emb.threads != null ? num(emb.threads) : "—"],
           ["Vector Geometry", `${emb.requested_dim || 1024}d requested · ${emb.native_dim || 1024}d native -> PG halfvec(${emb.storage_dim || 1024})`],
@@ -3426,7 +3519,6 @@ function renderSystem() {
 
 async function openSettingsModal() {
   const s = await api("/v1/settings");
-  const probeBox = h("div", { class: "hint-box", style: "display:none" });
 
   const inUpstream = h("input", { type: "text", value: s.upstream_url || "", placeholder: "http://10.0.0.50:8080/v1" });
   const inMaxCtx = h("input", { type: "number", min: "0", value: String(s.upstream_max_ctx || 0), title: "0 = auto-detect from upstream server" });
@@ -3465,34 +3557,64 @@ async function openSettingsModal() {
   const inLoop = h("input", { type: "checkbox", checked: Boolean(s.loop_break) });
   const inCoord = h("input", { type: "checkbox", checked: Boolean(s.coordinated_epoch) });
 
-  const testBtn = h(
-    "button",
-    {
-      type: "button",
-      onclick: async () => {
-        probeBox.style.display = "block";
-        probeBox.textContent = "Testing connections…";
-        try {
-          const res = await api("/v1/settings/test", {
-            method: "POST",
-            body: JSON.stringify({
-              upstream_url: inUpstream.value.trim(),
-              embed_url: inEmbedUrl.value.trim(),
-              embed_model: inEmbedModel.value.trim(),
-              embed_dim: Number(inEmbedDim.value) || 1024,
-            }),
-          });
-          const u = res.upstream || {};
-          const e = res.embedder || {};
-          probeBox.textContent =
-            `LLM (${u.url}): ${u.ok ? "OK — " + u.model + " (" + u.latency_ms + " ms)" : "UNREACHABLE"} | ` +
-            `Embedder (${e.url}): ${e.ok ? "OK — " + (e.model || "ready") + (e.rss_mb ? " · " + Number(e.rss_mb).toFixed(0) + " MB RSS" : "") + " (" + e.latency_ms + " ms)" : "UNREACHABLE"}`;
-        } catch (err) {
-          probeBox.textContent = "Probe failed: " + err.message;
+  const upHint = h("div", { class: "hint-box probe-hint", style: "display:none" });
+  const embedHint = h("div", { class: "hint-box probe-hint", style: "display:none" });
+
+  const probe = async (target) => {
+    const box = target === "upstream" ? upHint : embedHint;
+    box.style.display = "block";
+    box.classList.remove("bad", "warn");
+    box.textContent = t("btn_testing");
+    const body =
+      target === "upstream"
+        ? { scope: target, upstream_url: inUpstream.value.trim() }
+        : {
+            scope: target,
+            embed_url: inEmbedUrl.value.trim(),
+            embed_model: inEmbedModel.value.trim(),
+            embed_dim: Number(inEmbedDim.value) || 1024,
+          };
+    try {
+      const res = await api("/v1/settings/test", { method: "POST", body: JSON.stringify(body) });
+      const r = (target === "upstream" ? res.upstream : res.embedder) || {};
+      const model = r.model || t("probe_model_missing");
+      box.textContent = r.ok
+        ? t("probe_ok").replace("{{model}}", model) + (r.latency_ms != null ? " · " + r.latency_ms + " ms" : "")
+        : t("probe_unreachable");
+      box.classList.toggle("bad", !r.ok);
+      if (target === "upstream" && r.ok) {
+        const detected = Number(res.detected_max_ctx) || 0;
+        if (detected > 0) {
+          box.textContent += " · " + t("probe_ctx").replace("{{ctx}}", num(detected));
         }
-      },
-    },
-    "Test Connections"
+        // Context-mismatch feedback: a non-zero Max Context Override above the
+        // probed runtime window (e.g. 131072 vs an Ollama load of 32768) means
+        // the runtime will reject prompts past its real ceiling.
+        const override = Number(inMaxCtx.value) || 0;
+        if (override > 0 && detected > 0 && override > detected) {
+          box.classList.add("warn");
+          box.textContent +=
+            " · " +
+            t("probe_ctx_mismatch")
+              .replace("{{override}}", num(override))
+              .replace("{{detected}}", num(detected));
+        }
+      }
+    } catch (err) {
+      box.textContent = t("probe_failed").replace("{{error}}", err.message);
+      box.classList.add("bad");
+    }
+  };
+
+  const testUpstream = h(
+    "button",
+    { type: "button", class: "sm", onclick: () => probe("upstream").catch(report) },
+    t("btn_test")
+  );
+  const testEmbed = h(
+    "button",
+    { type: "button", class: "sm", onclick: () => probe("embedder").catch(report) },
+    t("btn_test")
   );
 
   const form = h(
@@ -3549,22 +3671,33 @@ async function openSettingsModal() {
         ["PG Vector Column", `halfvec(${s.storage_embed_dim || 1024}) (smaller models auto zero-padded)`],
       ])
     ),
-    probeBox,
     h(
       "div",
       { class: "settings-section" },
       h("h3", {}, "1. LAN / Local Service Connections"),
+      h("p", { class: "muted settings-note" }, t("settings_db_note")),
       h(
         "div",
         { class: "form-grid" },
-        h("label", { class: "field" }, "Upstream OpenAI URL (TabbyAPI / llama.cpp / vLLM / Ollama)", inUpstream),
+        h(
+          "div",
+          { class: "field" },
+          h("span", {}, "Upstream OpenAI URL (TabbyAPI / llama.cpp / vLLM / Ollama)"),
+          h("div", { class: "input-row" }, inUpstream, testUpstream),
+          upHint
+        ),
         h("label", { class: "field" }, "Max Context Override (0 = auto-detect)", inMaxCtx),
-        h("label", { class: "field" }, "Embedder URL (Harrier / Qwen3 / Ollama, local or LAN)", inEmbedUrl),
+        h(
+          "div",
+          { class: "field" },
+          h("span", {}, "Embedder URL (Harrier / Qwen3 / Ollama, local or LAN)"),
+          h("div", { class: "input-row" }, inEmbedUrl, testEmbed),
+          embedHint
+        ),
         h("label", { class: "field" }, "Embedder Model ID", inEmbedModel),
         h("label", { class: "field" }, "Embedder Dimension (1024 native recommended)", inEmbedDim),
         h("label", { class: "field" }, "Browser Bearer Token (SFOLTIRE_API_TOKEN / SFOLTIRE_API_KEY)", inToken),
-        h("label", { class: "toggle inline" }, inEmbedEn, "Enable Vector Embedder"),
-        testBtn
+        h("label", { class: "toggle inline" }, inEmbedEn, "Enable Vector Embedder")
       )
     ),
     h(
@@ -3605,6 +3738,201 @@ async function openSettingsModal() {
   );
 
   openModal(t("settings_modal_title"), form);
+}
+
+// ── connect clients & MCP modal ────────────────────────────────────────────
+
+async function openConnectModal() {
+  let health = state.health;
+  if (!health) {
+    try {
+      health = await api("/health");
+    } catch {
+      // keep whatever cached health is available
+    }
+  }
+  // S1: runtime info (exe_path, exe_dir, cwd, in_docker, gateway_url,
+  // skill_url) now lives behind the authenticated GET /v1/runtime endpoint;
+  // /health no longer carries any of it. Degrade gracefully on failure.
+  let runtime = null;
+  let runtimeError = "";
+  try {
+    runtime = await api("/v1/runtime");
+  } catch (err) {
+    runtimeError = err && err.message ? err.message : String(err);
+  }
+  runtime = runtime || {};
+
+  // S2: prefer the origin-derived proxy URL (correct on custom ports and LAN
+  // access); only fall back to the server-reported gateway_url when the page
+  // is not served over http(s). The hardcoded :8083 fallback is removed.
+  const origin = window.location && window.location.origin ? String(window.location.origin) : "";
+  const originProxy = origin.startsWith("http") ? origin + "/v1" : "";
+  const gatewayUrl = originProxy || runtime.gateway_url || "";
+  const endpoint = gatewayUrl.replace(/^https?:\/\//, "").replace(/\/v1$/, "");
+  const inDocker = runtime.in_docker === true;
+  const exe = runtime.exe_path || "<path to sfoltire>";
+  // JD-A-002: prefer exe_dir over cwd — the MCP JSON must pin the directory
+  // holding sfoltire.exe and .env (matching integrate.rs), even when `serve`
+  // was launched from an unrelated directory such as C:\Windows\System32.
+  const cwd = runtime.exe_dir || runtime.cwd || "<sfoltire directory>";
+  const model =
+    (health && (health.upstream_model || (health.upstream && health.upstream.model))) ||
+    "<model-id>";
+
+  const mcpJson = JSON.stringify(
+    inDocker
+      ? { mcpServers: { sfoltire: { command: "docker", args: ["exec", "-i", "sfoltire", "sfoltire", "mcp"] } } }
+      : { mcpServers: { sfoltire: { command: exe, args: ["mcp"], cwd } } },
+    null,
+    2
+  );
+  const openCodeJson = JSON.stringify(
+    {
+      mcp: inDocker
+        ? { sfoltire: { type: "local", command: ["docker", "exec", "-i", "sfoltire", "sfoltire", "mcp"], enabled: true } }
+        : { sfoltire: { type: "local", command: [exe, "mcp"], cwd } },
+      providers: {
+        sfoltire: {
+          name: "sfoltire",
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: gatewayUrl },
+          models: { [model]: {} },
+        },
+      },
+    },
+    null,
+    2
+  );
+  const openWebUiJson = JSON.stringify(
+    { base_url: gatewayUrl, api_key: "local", model },
+    null,
+    2
+  );
+
+  const tabs = [
+    {
+      id: "mcp",
+      label: t("connect_tab_mcp"),
+      note: t(inDocker ? "connect_note_mcp_docker" : "connect_note_mcp_native"),
+      json: mcpJson,
+    },
+    {
+      id: "opencode",
+      label: t("connect_tab_opencode"),
+      note: t("connect_note_opencode"),
+      json: openCodeJson,
+    },
+    {
+      id: "openwebui",
+      label: t("connect_tab_openwebui"),
+      note: t("connect_note_openwebui"),
+      json: openWebUiJson,
+    },
+  ];
+
+  const copyText = async (text, label) => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand("copy");
+        area.remove();
+      }
+      toast(t("connect_copied").replace("{{label}}", label));
+    } catch (err) {
+      toast(t("connect_copy_failed").replace("{{error}}", err.message), true);
+    }
+  };
+
+  const stage = h("div", {});
+  const tabBar = h("div", { class: "tab-strip" });
+  const buttons = tabs.map((tab) =>
+    h("button", { type: "button", "data-tab": tab.id }, tab.label)
+  );
+  const render = (tab) => {
+    buttons.forEach((b) => b.classList.toggle("active", b.dataset.tab === tab.id));
+    stage.replaceChildren(
+      h("p", { class: "muted" }, tab.note),
+      h("pre", { class: "code-block" }, tab.json),
+      h(
+        "div",
+        { class: "row mt-16" },
+        h(
+          "button",
+          { type: "button", class: "primary", onclick: () => copyText(tab.json, tab.label).catch(report) },
+          t("connect_copy_json")
+        )
+      )
+    );
+  };
+  buttons.forEach((button, index) => {
+    button.addEventListener("click", () => render(tabs[index]));
+  });
+  tabBar.replaceChildren(...buttons);
+
+  const body = h(
+    "div",
+    {},
+    h(
+      "div",
+      { class: "hint-box" },
+      h(
+        "div",
+        { class: "row" },
+        h("strong", {}, t("connect_proxy_url") + ": "),
+        h("span", { class: "mono" }, gatewayUrl),
+        h(
+          "button",
+          { type: "button", class: "sm", onclick: () => copyText(gatewayUrl, t("connect_proxy_url")).catch(report) },
+          t("connect_copy_url")
+        )
+      ),
+      h("br"),
+      h("span", { class: "mono" }, t("connect_flow_hint").replace("{{endpoint}}", endpoint))
+    ),
+    runtimeError
+      ? h(
+          "p",
+          { class: "muted settings-note" },
+          t("connect_runtime_failed").replace("{{error}}", runtimeError)
+        )
+      : null,
+    inDocker
+      ? h("p", { class: "muted settings-note" }, t("connect_docker_note"))
+      : null,
+    h(
+      "p",
+      { class: "muted" },
+      inDocker
+        ? t("connect_endpoint_line_docker").replace("{{endpoint}}", endpoint)
+        : t("connect_endpoint_line")
+            .replace("{{endpoint}}", endpoint)
+            .replace("{{exe}}", exe)
+            .replace("{{cwd}}", cwd)
+    ),
+    tabBar,
+    stage,
+    h(
+      "div",
+      { class: "row mt-16" },
+      h(
+        "a",
+        { class: "button-like", href: "/skills/sfoltire/SKILL.md", download: "SKILL.md" },
+        t("connect_skill_download")
+      )
+    )
+  );
+
+  openModal(t("connect_modal_title"), body);
+  render(tabs[0]);
 }
 
 // ── live diagnostics ───────────────────────────────────────────────────────
@@ -3869,6 +4197,8 @@ function wire() {
   });
 
   $("#open-settings").addEventListener("click", () => openSettingsModal().catch(report));
+  const connectBtn = $("#connect-clients");
+  if (connectBtn) connectBtn.addEventListener("click", () => openConnectModal().catch(report));
   $("#sb-flags-btn").addEventListener("click", () => openSettingsModal().catch(report));
   $("#activity-pill").addEventListener("click", () => activateTab("system"));
   $("#live-status")?.addEventListener("click", () => refreshVisible().catch(report));

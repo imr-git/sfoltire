@@ -2178,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "sfoltire-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "hex",
  "serde",
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "sfoltire-gateway"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axum",
  "bytes",

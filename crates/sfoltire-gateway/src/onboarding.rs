@@ -94,6 +94,9 @@ pub fn render_env(answers: &Answers, detected: &DetectedEnv) -> String {
     let _ = writeln!(out, "SFOLTIRE_PROJECT={}", answers.project);
     let _ = writeln!(out, "SFOLTIRE_BIND=127.0.0.1:8083");
     let _ = writeln!(out, "SFOLTIRE_UPSTREAM={}", answers.upstream_url);
+    // 0 = auto-detect: the gateway probes the upstream context window at boot
+    // instead of trusting a hardcoded ceiling (the wizard has no override step).
+    let _ = writeln!(out, "SFOLTIRE_UPSTREAM_MAX_CTX=0");
 
     if answers.embed_disabled {
         let _ = writeln!(out, "SFOLTIRE_EMBED_DISABLED=true");
@@ -1061,6 +1064,10 @@ mod tests {
         assert!(env.contains("SFOLTIRE_EMBED_URL=http://127.0.0.1:8082"));
         assert!(!env.contains("SFOLTIRE_EMBED_DISABLED"));
         assert!(env.contains("SFOLTIRE_BIND=127.0.0.1:8083"));
+        // No explicit override was entered, so the wizard writes the auto-detect
+        // default (0), never a hardcoded context ceiling.
+        assert!(env.contains("SFOLTIRE_UPSTREAM_MAX_CTX=0"));
+        assert!(!env.contains("SFOLTIRE_UPSTREAM_MAX_CTX=131072"));
     }
 
     #[test]

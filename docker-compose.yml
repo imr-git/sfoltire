@@ -65,7 +65,9 @@ services:
       SFOLTIRE_BIND: 0.0.0.0:8083
       SFOLTIRE_PROJECT: ${SFOLTIRE_PROJECT:-sfoltire}
       SFOLTIRE_UPSTREAM: ${SFOLTIRE_UPSTREAM:-http://host.docker.internal:8080/v1}
-      SFOLTIRE_UPSTREAM_MAX_CTX: ${SFOLTIRE_UPSTREAM_MAX_CTX:-131072}
+      # 0 = auto-detect: the gateway probes the upstream context window at boot
+      # (a cold upstream simply falls back to conservative CoT pruning).
+      SFOLTIRE_UPSTREAM_MAX_CTX: ${SFOLTIRE_UPSTREAM_MAX_CTX:-0}
       SFOLTIRE_EMBED_URL: ${SFOLTIRE_EMBED_URL:-http://embedder:80}
       SFOLTIRE_EMBED_MODEL: ${SFOLTIRE_EMBED_MODEL:-auto}
       SFOLTIRE_EMBED_DIM: "1024"
