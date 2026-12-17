@@ -168,9 +168,18 @@ function Wait-Menu {
 }
 
 # --- downloads / verification ----------------------------------------------
+# Downloads show the built-in Invoke-WebRequest progress bar (percent, speed,
+# ETA) on PS 5.1: $ProgressPreference is script-wide and starts as
+# SilentlyContinue, so it is flipped to Continue only while a download runs.
 function Get-File {
     param([string]$Url, [string]$Out)
-    Invoke-WebRequest -Uri $Url -OutFile $Out -UseBasicParsing
+    $previousProgress = $ProgressPreference
+    $ProgressPreference = 'Continue'
+    try {
+        Invoke-WebRequest -Uri $Url -OutFile $Out -UseBasicParsing
+    } finally {
+        $ProgressPreference = $previousProgress
+    }
 }
 
 function Get-FileWithBackup {
@@ -207,7 +216,7 @@ function Set-EnvDefault {
     return [bool](Set-EnvValue -Path $Path -Key $Key -Value $Value)
 }
 
-# Run a native command with stderr discarded without tripping
+# Run a native command with stdout/stderr discarded without tripping
 # $ErrorActionPreference = 'Stop' (Windows PowerShell 5.1 turns redirected native
 # stderr into terminating NativeCommandError records). Returns the exit code.
 function Invoke-NativeQuiet {
@@ -220,6 +229,25 @@ function Invoke-NativeQuiet {
     } finally {
         $ErrorActionPreference = $previous
     }
+}
+
+# Run a native command with its stdout/stderr going straight to the console
+# (CONIN$/CONOUT$): Start-Process -NoNewWindow inherits the parent console and
+# -Wait blocks until the child exits, so inline prompts that lack a trailing
+# newline render immediately. NEVER use a pipeline (`| Out-Host`) for this:
+# pipes buffer inline prompts lacking `\n`, and a captured pipeline swallows
+# all child stdout into the return value (PowerShell 5.1 root cause of the
+# hung Option [3] screen: `& $GatewayExe init` inside a function whose return
+# value callers capture). Returns the exit code.
+function Invoke-NativeConsole {
+    param(
+        [string]$FilePath,
+        [string]$WorkingDirectory,
+        [string[]]$Arguments
+    )
+    $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments `
+        -WorkingDirectory $WorkingDirectory -NoNewWindow -Wait -PassThru
+    return $process.ExitCode
 }
 
 # Run a daemonizing native command (pg_ctl start) with stdout/stderr
@@ -242,7 +270,22 @@ function Invoke-NativeNoPipe {
         $quoted = ($Arguments | ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
         $cmdLine = '{0} {1} >"{2}" 2>"{3}"' -f (Split-Path -Leaf $FilePath), $quoted, $outFile, $errFile
         $process = Start-Process -FilePath 'cmd.exe' -ArgumentList "/c $cmdLine" -WorkingDirectory (Split-Path -Parent $FilePath) -PassThru -WindowStyle Hidden
-        if (-not $process.WaitForExit(90000)) {
+        # Poll instead of a single 90s WaitForExit so elapsed-seconds ticks keep
+        # rendering while the native command runs (a silent minute looks frozen).
+        $started = Get-Date
+        $tick = 15
+        $exited = $false
+        while (-not $exited) {
+            $exited = $process.WaitForExit(1000)
+            if ($exited) { break }
+            $elapsed = [int]((Get-Date) - $started).TotalSeconds
+            if ($elapsed -ge 90) { break }
+            if ($elapsed -ge $tick) {
+                Write-Info "native command still running... ${elapsed}s"
+                $tick += 15
+            }
+        }
+        if (-not $exited) {
             Write-Warn "native command timed out after 90s; killing cmd pid $($process.Id)"
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
             return -1
@@ -538,15 +581,22 @@ function Invoke-Init {
     if ([System.IO.File]::Exists($envPath)) {
         $before = [System.IO.File]::GetLastWriteTimeUtc($envPath)
     }
-    Push-Location $InstallDir
-    try {
-        & $GatewayExe init
-    } finally {
-        Pop-Location
+    # Interactive child: launch via Start-Process -NoNewWindow so sfoltire.exe
+    # writes directly to CONIN$/CONOUT$ (prompts visible, stdin interactive) and
+    # nothing lands in this function's output stream. Never use `& $exe` here:
+    # callers capture Invoke-Init's return value, and a captured pipeline
+    # swallows ALL of the child's stdout into it (PowerShell 5.1), which both
+    # blanks the console and makes `return $false` evaluate truthy.
+    # The exit code is captured in $rc and used ONLY to refine the user-facing
+    # message (a crashed init exits non-zero, a clean cancel exits 0); the
+    # [bool] success signal stays the .env rewrite below.
+    $rc = Invoke-NativeConsole -FilePath $GatewayExe -WorkingDirectory $InstallDir -Arguments @('init')
+    if ($rc -ne 0) {
+        Write-Warn "init exited with code $rc (crashed or aborted; not a clean cancel)"
     }
     if ([System.IO.File]::Exists($envPath)) {
         $after = [System.IO.File]::GetLastWriteTimeUtc($envPath)
-        return ($null -eq $before -or $after -ne $before)
+        return [bool]($null -eq $before -or $after -ne $before)
     }
     return $false
 }
@@ -555,14 +605,25 @@ function Invoke-Integrate {
     if (-not (Test-Path $GatewayExe)) {
         $cmd = Get-Command 'sfoltire.exe' -ErrorAction SilentlyContinue
         if ($cmd) {
-            $exe = $cmd.Source
-            & $exe integrate
+            # Same interactive-child treatment as Invoke-Init: `sfoltire
+            # integrate` prompts on stdin (selection: ...) with an inline prompt
+            # lacking a trailing newline. Route its stdout straight to the
+            # console so no pipeline capture can swallow it or buffer the prompt.
+            # The exit code is captured in $rc and only used for the warning
+            # below; it never changes Invoke-Integrate's control flow.
+            $rc = Invoke-NativeConsole -FilePath $cmd.Source -WorkingDirectory (Split-Path -Parent $cmd.Source) -Arguments @('integrate')
+            if ($rc -ne 0) {
+                Write-Warn "integrate exited with code $rc"
+            }
             return
         }
         Write-Warn 'sfoltire is not installed; run the native binary option first'
         return
     }
-    & $GatewayExe integrate
+    $rc = Invoke-NativeConsole -FilePath $GatewayExe -WorkingDirectory $InstallDir -Arguments @('integrate')
+    if ($rc -ne 0) {
+        Write-Warn "integrate exited with code $rc"
+    }
 }
 
 # `sfoltire doctor` returns 2 only when DATABASE_URL is unreachable or auth
@@ -780,6 +841,8 @@ function Resolve-DockerDaemon {
                 }
                 $deadline = (Get-Date).AddSeconds(90)
                 $attemptStart = Get-Date
+                $desktopStart = Get-Date
+                $nextTick = 15
                 $desktopExited = $false
                 while ((Get-Date) -lt $deadline) {
                     if (Test-DockerDaemon) {
@@ -796,6 +859,10 @@ function Resolve-DockerDaemon {
                         break
                     }
                     Start-Sleep -Seconds 2
+                    if (((Get-Date) - $desktopStart).TotalSeconds -ge $nextTick) {
+                        Write-Info ("still waiting for the Docker daemon... {0}s" -f [int](Get-Date).Subtract($desktopStart).TotalSeconds)
+                        $nextTick += 15
+                    }
                 }
                 if (-not $desktopExited) {
                     Write-Warn 'Docker daemon did not come online within 90s; start Docker Desktop and re-run this option'
@@ -1150,6 +1217,8 @@ function Install-Binary {
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
     try {
         $base = "https://github.com/$Repo/releases/download/$tag"
+        $asset = 'sfoltire-windows-x86_64.zip'
+        Write-Info "downloading $asset (the sfoltire release binary)..."
         Get-File -Url "$base/$asset" -Out (Join-Path $tmp $asset)
         Get-File -Url "$base/SHA256SUMS.txt" -Out (Join-Path $tmp 'SHA256SUMS.txt')
         Test-Sha256 -File (Join-Path $tmp $asset) -Sums (Join-Path $tmp 'SHA256SUMS.txt')
@@ -1175,6 +1244,7 @@ function Install-Binary {
     Write-Ok "installed $InstallDir"
     Add-UserPath -Dir $InstallDir
     Install-Shortcuts
+    Write-Info 'note: option [3] expects an existing local or LAN Postgres; option [1] upgrades an existing Full Native install and keeps pgdata'
     if (-not (Invoke-Init)) {
         Write-Warn 'init was canceled or did not finish; returning to the menu'
         return
@@ -1944,7 +2014,9 @@ function Install-ReleaseBinaries {
     try {
         $base = "https://github.com/$Repo/releases/download/$tag"
         $asset = 'sfoltire-windows-x86_64.zip'
+        Write-Info "downloading $asset (the sfoltire release binary)..."
         Get-File -Url "$base/$asset" -Out (Join-Path $tmp $asset)
+        Write-Info "downloading $PgVectorAsset (pgvector for PostgreSQL 17)..."
         Get-File -Url "$base/$PgVectorAsset" -Out (Join-Path $tmp $PgVectorAsset)
         Get-File -Url "$base/SHA256SUMS.txt" -Out (Join-Path $tmp 'SHA256SUMS.txt')
         Test-Sha256 -File (Join-Path $tmp $asset) -Sums (Join-Path $tmp 'SHA256SUMS.txt')
@@ -2015,6 +2087,7 @@ function Get-EmbedderModelFile {
     $leaf = ($pick -split '/')[-1]
     $out = Join-Path $ModelsDir $leaf
     if (Test-Path $out) { return $out }
+    Write-Info "downloading embedder model $leaf (the first run can take several minutes)..."
     Get-File -Url "https://huggingface.co/$Repo/resolve/main/$pick" -Out $out
     Write-Ok "downloaded embedder model: $out"
     return $out
@@ -2194,6 +2267,7 @@ function Install-NativeStack {
     if ((Test-Path $cacheFile) -and ((Get-Sha256 -Path $cacheFile) -eq $PgZipSha256)) {
         Write-Info "using cached $cacheFile"
     } else {
+        Write-Info "downloading $PgZipName (~386 MB, the portable PostgreSQL 17 binaries)..."
         Get-File -Url $PgZipUrl -Out $cacheFile
         $actual = Get-Sha256 -Path $cacheFile
         if ($actual -ne $PgZipSha256) {
@@ -2221,8 +2295,20 @@ function Install-NativeStack {
             [System.IO.File]::WriteAllText($pwFile, $pgPassword, (New-Object System.Text.UTF8Encoding($false)))
             $initArgs = (Get-InitDbArguments -DataDirPath $PgDataDir -PwFilePath $pwFile -User $PgUser |
                 ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
-            Write-Host '-- initializing PostgreSQL 17 cluster (this may take 1-2 minutes)...' -ForegroundColor DarkGray
-            $process = Start-Process -FilePath $initdb -ArgumentList $initArgs -Wait -PassThru -NoNewWindow
+            Write-Host '-- initializing PostgreSQL 17 cluster (this may take 1-3 minutes)...' -ForegroundColor DarkGray
+            # Poll instead of a single -Wait so elapsed-seconds ticks keep
+            # rendering while initdb runs (a silent 1-3 minutes looks frozen).
+            $initdbProcess = Start-Process -FilePath $initdb -ArgumentList $initArgs -PassThru -NoNewWindow
+            $initdbStart = Get-Date
+            $initdbTick = 15
+            while (-not $initdbProcess.WaitForExit(1000)) {
+                $initdbElapsed = [int](Get-Date).Subtract($initdbStart).TotalSeconds
+                if ($initdbElapsed -ge $initdbTick) {
+                    Write-Host "   ... ${initdbElapsed}s" -ForegroundColor DarkGray
+                    $initdbTick += 15
+                }
+            }
+            $process = $initdbProcess
             if ($process.ExitCode -ne 0) {
                 # Brand-new cluster only (PG_VERSION did not exist before this
                 # run): delete the half-created data dir so a retry works.
@@ -2328,9 +2414,36 @@ function Install-NativeStack {
         Write-Ok 'SFOLTIRE_UPSTREAM_MAX_CTX=0 (auto-detect)'
     }
     if (Test-Path $GatewayExe) {
+        Write-Info "running: sfoltire migrate (the first run creates the schema; this can take a while)..."
         Push-Location $InstallDir
         try {
-            $code = Invoke-NativeQuiet { & $GatewayExe migrate }
+            # Elapsed-tick wait (same style as Invoke-NativeNoPipe): a
+            # multi-minute first-run migrate must not render nothing after the
+            # pre-step line. The child's stdout stays discarded (temp file,
+            # deleted below) exactly as Invoke-NativeQuiet did; only the ticks
+            # are new. Arguments and exit-code handling are unchanged.
+            # GUID name: the file must NOT exist beforehand (Start-Process
+            # -RedirectStandardOutput fails on an existing file).
+            $outFile = Join-Path $env:TEMP ("sfoltire-migrate-" + [guid]::NewGuid().ToString('N') + '.out.log')
+            $process = Start-Process -FilePath $GatewayExe -ArgumentList @('migrate') `
+                -WorkingDirectory $InstallDir -NoNewWindow -PassThru `
+                -RedirectStandardOutput $outFile
+            $tick = 15
+            $elapsed = 0
+            while ($true) {
+                if ($process.WaitForExit(1000)) { break }
+                $elapsed++
+                if ($elapsed -ge $tick) {
+                    Write-Info "sfoltire migrate still running... ${elapsed}s"
+                    $tick += 15
+                }
+            }
+            # PS 5.1 guard: with -RedirectStandardOutput the returned Process
+            # object's ExitCode can be null until a handle-forcing WaitForExit()
+            # runs; the process has already exited, so this returns immediately.
+            $null = $process.WaitForExit()
+            $code = $process.ExitCode
+            Remove-Item -Path $outFile -Force -ErrorAction SilentlyContinue
         } finally {
             Pop-Location
         }
@@ -2342,6 +2455,7 @@ function Install-NativeStack {
     }
     Install-Shortcuts
     Start-Tray | Out-Null
+    Write-Info 'waiting for the Web UI health check (up to 8s)...'
     $dbOk = $false
     $deadline = (Get-Date).AddSeconds(8)
     while ((Get-Date) -lt $deadline) {

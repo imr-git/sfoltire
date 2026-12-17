@@ -282,7 +282,22 @@ function Invoke-NativeNoPipe {
         $quoted = ($Arguments | ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
         $cmdLine = '{0} {1} >"{2}" 2>"{3}"' -f (Split-Path -Leaf $FilePath), $quoted, $outFile, $errFile
         $process = Start-Process -FilePath 'cmd.exe' -ArgumentList "/c $cmdLine" -WorkingDirectory (Split-Path -Parent $FilePath) -PassThru -WindowStyle Hidden
-        if (-not $process.WaitForExit(90000)) {
+        # Poll instead of a single 90s WaitForExit so elapsed-seconds ticks keep
+        # rendering while the native command runs (a silent minute looks frozen).
+        $started = Get-Date
+        $tick = 15
+        $exited = $false
+        while (-not $exited) {
+            $exited = $process.WaitForExit(1000)
+            if ($exited) { break }
+            $elapsed = [int]((Get-Date) - $started).TotalSeconds
+            if ($elapsed -ge 90) { break }
+            if ($elapsed -ge $tick) {
+                Write-Info "native command still running... ${elapsed}s"
+                $tick += 15
+            }
+        }
+        if (-not $exited) {
             Write-Warn "native command timed out after 90s; killing cmd pid $($process.Id)"
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
             return -1

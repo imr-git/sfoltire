@@ -145,10 +145,16 @@ port_open() { # port_open HOST PORT
 }
 
 wait_for_port() { # wait_for_port HOST PORT [SECONDS]
-  local host=$1 port=$2 tries=${3:-30} i=0
+  local host=$1 port=$2 tries=${3:-30} i=0 start tick=15
+  start="$SECONDS"
   while [ "$i" -lt "$tries" ]; do
     if port_open "$host" "$port"; then return 0; fi
     i=$((i + 1))
+    # Elapsed-seconds tick every 15s: a silent multi-second wait looks frozen.
+    if [ $((SECONDS - start)) -ge "$tick" ]; then
+      info "still waiting for ${host}:${port}... $((SECONDS - start))s"
+      tick=$((tick + 15))
+    fi
     sleep 1
   done
   return 1
@@ -200,8 +206,11 @@ header() {
 
 # -- download / verify ----------------------------------------------------
 fetch() { # fetch URL OUT
+  # NOTE: no `-s` on curl: the silent flag suppresses the progress bar, so
+  # multi-MB downloads looked frozen. `-fSL` keeps failure + redirects and
+  # shows the progress meter on stderr (TTY only; harmless when piped).
   if have curl; then
-    curl -fsSL "$1" -o "$2"
+    curl -fSL "$1" -o "$2"
   elif have wget; then
     wget -qO "$2" "$1"
   else
@@ -342,10 +351,16 @@ docker_daemon_ok() { # -> 0 when `docker info` answers (bounded where timeout ex
 }
 
 wait_docker_daemon() { # wait_docker_daemon SECONDS -> 0 once the daemon answers
-  local tries=$(( (${1:-90} + 1) / 2 )) i=0
+  local tries=$(( (${1:-90} + 1) / 2 )) i=0 start tick=15
+  start="$SECONDS"
   while [ "$i" -lt "$tries" ]; do
     if docker_daemon_ok; then return 0; fi
     i=$((i + 1))
+    # Elapsed-seconds tick every 15s: a silent 90s wait looks frozen.
+    if [ $((SECONDS - start)) -ge "$tick" ]; then
+      info "still waiting for the Docker daemon... $((SECONDS - start))s"
+      tick=$((tick + 15))
+    fi
     sleep 2 2>/dev/null || sleep 1
   done
   docker_daemon_ok
@@ -901,7 +916,7 @@ pg_admin_createdb() { # pg_admin_createdb PORT DBNAME OWNER
 
 setup_native_postgres() {
   step "Native PostgreSQL 17 + pgvector"
-  local env_file url pw port rc=0
+  local env_file url pw port rc=0 migrate_pid migrate_start migrate_tick
   env_file="$(env_path)"
   url="$(env_value_of "$env_file" DATABASE_URL)"
   pw="$(pg_password_from_url "$url")"
@@ -1007,8 +1022,23 @@ setup_native_postgres() {
     fi
   fi
   if [ -x "$BIN_DIR/sfoltire" ]; then
-    ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" migrate <"$INPUT" ) \
-      || { warn "sfoltire migrate failed; check DATABASE_URL in $env_file"; return 1; }
+    info "running: sfoltire migrate (the first run creates the schema; this can take a while)..."
+    # Elapsed-tick indicator (same style as wait_for_port): a multi-minute
+    # first-run migrate must not render nothing after the pre-step line. The
+    # child runs in the background so the tick loop can report elapsed
+    # seconds; arguments, stdin and the exit-code path are unchanged.
+    ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" migrate <"$INPUT" ) &
+    migrate_pid=$!
+    migrate_start=$SECONDS
+    migrate_tick=15
+    while kill -0 "$migrate_pid" 2>/dev/null; do
+      if [ $((SECONDS - migrate_start)) -ge "$migrate_tick" ]; then
+        info "sfoltire migrate still running... $((SECONDS - migrate_start))s"
+        migrate_tick=$((migrate_tick + 15))
+      fi
+      sleep 1
+    done
+    wait "$migrate_pid" || { warn "sfoltire migrate failed; check DATABASE_URL in $env_file"; return 1; }
     ok "sfoltire migrate finished"
   fi
   return 0
@@ -1186,6 +1216,7 @@ install_binary() {
   [ -n "$tag" ] || { warn "GitHub returned no release tag"; return 1; }
   ok "latest release: $tag"
   tmp="$(mktemp -d)"
+  info "downloading ${ASSET} (the sfoltire release binary)..."
   fetch "https://github.com/${REPO}/releases/download/${tag}/${ASSET}" "$tmp/${ASSET}" \
     || { warn "download failed: $ASSET"; rm -rf "$tmp"; return 1; }
   fetch "https://github.com/${REPO}/releases/download/${tag}/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt" \

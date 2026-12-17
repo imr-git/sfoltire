@@ -258,6 +258,75 @@ try {
     Check 'Stop-RunningInstalledBinaries: no-op success when nothing runs' `
         (Stop-RunningInstalledBinaries)
 
+    # Invoke-Init must return a single pure [bool]: the interactive child is
+    # launched via Start-Process -NoNewWindow (console I/O, zero pipeline
+    # capture), so its stdout (inline prompts without a trailing newline) can
+    # never pollute the function's return value. Root cause being pinned:
+    # `& $exe init` inside a captured call swallows all child stdout into the
+    # return array on PowerShell 5.1. Windows-only: the fake gateway is a .bat.
+    if ($env:OS -eq 'Windows_NT') {
+        $initRoot = Join-Path $tmpRoot 'invoke-init'
+        New-Item -ItemType Directory -Path $initRoot -Force | Out-Null
+        $origGatewayExe = $GatewayExe
+        $origInstallDir = $InstallDir
+        $origTestInteractiveHost = (Get-Command Test-InteractiveHost).ScriptBlock
+        try {
+            # Fake gateway: writes a prompt WITHOUT a trailing newline to stdout
+            # and exits 0 (same as a wizard cancelled with q).
+            $fakeExe = Join-Path $initRoot 'fake-init.bat'
+            Set-Content -Path $fakeExe -Encoding ASCII -Value @(
+                '@echo off'
+                '<nul set /p "=type q to cancel: "'
+                'exit /b 0'
+            )
+            # .env exists beforehand and is NOT rewritten: the wizard was canceled.
+            $envPath = Join-Path $initRoot '.env'
+            Set-Content -Path $envPath -Encoding ASCII -Value 'SFOLTIRE_TEST=1'
+            $InstallDir = $initRoot
+            $GatewayExe = $fakeExe
+            # The dot-sourced installer runs with -NonInteractive
+            # (Test-InteractiveHost is false -> early return). Override it so the
+            # Start-Process path actually executes.
+            function Test-InteractiveHost { return $true }
+            $initResult = Invoke-Init
+            Check 'Invoke-Init: returns a single [bool], not an array polluted by child stdout' `
+                (($initResult -is [bool]) -and ($initResult -isnot [array]) -and (-not $initResult))
+
+            # .env IS rewritten during the run: the wizard completed.
+            $fakeExe2 = Join-Path $initRoot 'fake-init-write.bat'
+            Set-Content -Path $fakeExe2 -Encoding ASCII -Value @(
+                '@echo off'
+                'echo SFOLTIRE_TEST=2>"' + $envPath + '"'
+                'exit /b 0'
+            )
+            $GatewayExe = $fakeExe2
+            $initResult2 = Invoke-Init
+            Check 'Invoke-Init: .env rewritten during run returns [bool] true' `
+                (($initResult2 -is [bool]) -and ($initResult2 -isnot [array]) -and ($initResult2))
+
+            # Crash case (JD-A-001): the child exits non-zero WITHOUT touching
+            # .env. Invoke-Init must still return a single pure [bool] $false
+            # (the .env rewrite stays the only success signal); the exit code
+            # only refines the user-facing warning, never the [bool] contract.
+            $fakeExe3 = Join-Path $initRoot 'fake-init-crash.bat'
+            Set-Content -Path $fakeExe3 -Encoding ASCII -Value @(
+                '@echo off'
+                'exit /b 3'
+            )
+            $GatewayExe = $fakeExe3
+            $initResult3 = Invoke-Init
+            Check 'Invoke-Init: crashed child (exit 3, .env untouched) still returns [bool] false' `
+                (($initResult3 -is [bool]) -and ($initResult3 -isnot [array]) -and (-not $initResult3))
+        } finally {
+            Set-Item -Path Function:Test-InteractiveHost -Value $origTestInteractiveHost
+            $GatewayExe = $origGatewayExe
+            $InstallDir = $origInstallDir
+            Remove-Item -Path $initRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Write-Host '[skip] Invoke-Init single-[bool] tests (Windows-only .bat fake gateway)'
+    }
+
     # Summary formatting.
     $summary = Format-NativeSummary -InstallDirPath $InstallDir -PgDataPath $PgDataDir -Port 5433 -WebUiUrl 'http://127.0.0.1:8083'
     Check 'Format-NativeSummary mentions port, data dir and uninstall' `
