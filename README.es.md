@@ -201,6 +201,10 @@ Detecta OpenCode, Claude Code, Pi, Hermes, Antigravity, Cursor, LM Studio y un M
 3. **Validación de esquemas en la app:** Pydantic / Zod / Serde viven en tu aplicación; el proxy no inyecta rechazos 4xx.
 4. **Ejecución y verdad epistémica:** tests, diagnósticos `tree-sitter` y un libro bitemporal (`VERIFIED_TRUE` / `FALSIFIED` / `CLAIMED` / `STALE`).
 
+## Resiliencia de streaming
+
+`SFOLTIRE_STREAM_IDLE_TIMEOUT_SECS` (`120`, `0` = desactivado) es el watchdog de inactividad por chunk del SSE: si el upstream se detiene, el stream se cierra con un chunk sintético `finish_reason: "length"` y `[DONE]`, nunca con `stop`. `SFOLTIRE_LOOP_MAX_REASONING_CHARS` (`32000`, `0` = ilimitado) limita el razonamiento desbocado cuando `loop_break` está activo; en Ollama/LM Studio de un solo puerto se usa el detector léxico puro (sin embedder) para evitar contención.
+
 ## Servidor MCP (8 herramientas)
 
 `sfoltire mcp` (stdio): `recall_memory`, `search_hybrid`, `list_projects`, `upsert_project`, `truth_query`, `report_fact`, `blackboard_stats`, `code_inspect`.

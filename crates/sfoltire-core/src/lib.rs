@@ -25,5 +25,5 @@ pub use contracts::{
 pub use fusion::{rrf_fuse, WeightedRanking};
 pub use graph::{personalized_pagerank, CodeGraph, PprConfig};
 pub use refold::{is_error_signal_line, plan_refold, FoldingDecision, RefoldConfig, RefoldInput};
-pub use semantic::{cosine, estimate_tokens, mmr_select, Segmenter, SemanticLoop};
+pub use semantic::{cosine, estimate_tokens, mmr_select, LexicalLoop, Segmenter, SemanticLoop};
 pub use types::{BlockKind, FoldedBlock};

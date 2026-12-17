@@ -27,6 +27,13 @@ pub struct SseTelemetry {
     saw_done: bool,
     bytes: usize,
     chunks: usize,
+    /// Incremental reasoning length: avoids an O(n) `chars().count()` on every
+    /// chunk in the runaway-reasoning ceiling check.
+    reasoning_chars: usize,
+    estimated_prompt_tokens: usize,
+    /// The upstream actually reported prompt tokens; a character estimate must
+    /// never override real telemetry.
+    saw_usage: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +45,8 @@ pub struct SseSummary {
     pub saw_done: bool,
     pub bytes: usize,
     pub chunks: usize,
+    /// `usage.prompt_tokens` came from the local estimate, not the upstream.
+    pub usage_estimated: bool,
 }
 
 impl SseTelemetry {
@@ -94,6 +103,20 @@ impl SseTelemetry {
         &self.reasoning
     }
 
+    pub fn reasoning_chars(&self) -> usize {
+        self.reasoning_chars
+    }
+
+    /// Anchor TTFT to the proxy request start rather than to the telemetry task.
+    pub fn set_request_start(&mut self, started: Instant) {
+        self.started = Some(started);
+    }
+
+    /// Fallback prompt token estimate for backends that omit streaming `usage`.
+    pub fn set_estimated_prompt_tokens(&mut self, tokens: usize) {
+        self.estimated_prompt_tokens = tokens;
+    }
+
     pub fn finish_reason(&self) -> Option<&str> {
         self.finish_reason.as_deref()
     }
@@ -121,6 +144,13 @@ impl SseTelemetry {
 
         if let Some(usage) = value.get("usage") {
             if !usage.is_null() {
+                if usage
+                    .get("prompt_tokens")
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|n| n > 0)
+                {
+                    self.saw_usage = true;
+                }
                 match self.usage.take() {
                     None => self.usage = Some(usage.clone()),
                     Some(mut previous) => {
@@ -200,6 +230,7 @@ impl SseTelemetry {
                 if let Some(text) = source.get(field).and_then(|c| c.as_str()) {
                     if !text.is_empty() {
                         self.mark_first_token();
+                        self.reasoning_chars += text.chars().count();
                         self.reasoning.push_str(text);
                     }
                 }
@@ -228,6 +259,26 @@ impl SseTelemetry {
         }
         let mut usage = usage_from_json(&Value::Object(combined));
 
+        // Ollama / LM Studio frequently omit `usage` on streamed replies. Keep
+        // the live-context and tok/s widgets populated with a deterministic
+        // estimate instead of showing `—` for the whole turn. Real telemetry
+        // always wins, and the flag keeps the estimate out of session state.
+        let mut usage_estimated = false;
+        if !self.saw_usage
+            && usage.prompt_tokens.unwrap_or(0) == 0
+            && self.estimated_prompt_tokens > 0
+        {
+            usage.prompt_tokens = Some(self.estimated_prompt_tokens.min(i32::MAX as usize) as i32);
+            usage_estimated = true;
+        }
+        usage.estimated = usage_estimated;
+        if usage.completion_tokens.unwrap_or(0) == 0 {
+            let chars = self.content.chars().count() + self.reasoning_chars;
+            if chars > 0 {
+                usage.completion_tokens = Some((chars / 4).max(1).min(i32::MAX as usize) as i32);
+            }
+        }
+
         if let (Some(started), Some(first)) = (self.started, self.first_token_at) {
             usage.ttft_ms = Some(first.duration_since(started).as_millis() as i32);
             if usage.tok_s.is_none() {
@@ -249,6 +300,7 @@ impl SseTelemetry {
             saw_done: self.saw_done,
             bytes: self.bytes,
             chunks: self.chunks,
+            usage_estimated,
         }
     }
 }
@@ -436,6 +488,23 @@ mod tests {
         );
         let summary = tel.finish();
         assert_eq!(summary.model.as_deref(), Some("qwen4-served"));
+    }
+
+    #[test]
+    fn estimate_only_when_upstream_omits_usage() {
+        let mut tel = SseTelemetry::new();
+        tel.set_estimated_prompt_tokens(900);
+        tel.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n");
+        let summary = tel.finish();
+        assert!(summary.usage_estimated);
+        assert_eq!(summary.usage.prompt_tokens, Some(900));
+
+        let mut tel = SseTelemetry::new();
+        tel.set_estimated_prompt_tokens(900);
+        tel.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}],\"usage\":{\"prompt_tokens\":321,\"completion_tokens\":2}}\n");
+        let summary = tel.finish();
+        assert!(!summary.usage_estimated);
+        assert_eq!(summary.usage.prompt_tokens, Some(321));
     }
 
     #[test]

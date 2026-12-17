@@ -15,6 +15,7 @@ use sfoltire_core::refold::{
     plan_refold_session, FoldReason, QueryLinks, RefoldConfig, RefoldInput, RefoldSessionOptions,
 };
 use sfoltire_core::BlockKind;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -182,6 +183,10 @@ pub struct UsageReport {
     pub completion_tokens: Option<i32>,
     pub ttft_ms: Option<i32>,
     pub tok_s: Option<f32>,
+    /// `prompt_tokens` was derived from a character estimate because the
+    /// upstream omitted streaming usage. Persisted on the message row, but it
+    /// must not overwrite `sessions.last_prompt_tokens`.
+    pub estimated: bool,
 }
 
 type UpstreamModelCache = Arc<std::sync::Mutex<Option<(Instant, Option<String>)>>>;
@@ -263,12 +268,21 @@ impl Gateway {
     ) -> Self {
         let adapter = sfoltire_core::adapters::resolve_adapter(&cfg.reasoning_adapter);
         let embed_slot = Arc::new(std::sync::RwLock::new(embed));
-        let embed_tx =
-            spawn_worker.then(|| spawn_embed_worker(pool.clone(), embed_slot.clone(), 2048));
+        let activity = crate::activity::ActivityRegistry::new();
+        let runtime = Arc::new(std::sync::RwLock::new(Arc::new(cfg)));
+        let embed_tx = spawn_worker.then(|| {
+            spawn_embed_worker(
+                pool.clone(),
+                embed_slot.clone(),
+                2048,
+                activity.clone(),
+                runtime.clone(),
+            )
+        });
         Self {
             pool,
             http,
-            runtime: Arc::new(std::sync::RwLock::new(Arc::new(cfg))),
+            runtime,
             embed_slot,
             adapter: Arc::from(adapter),
             embed_tx,
@@ -279,7 +293,7 @@ impl Gateway {
             embed_telemetry_cache: Arc::new(std::sync::Mutex::new(None)),
             shared_project_cache: Arc::new(std::sync::Mutex::new(None)),
             project_roots_cache: Arc::new(std::sync::Mutex::new(None)),
-            activity: crate::activity::ActivityRegistry::new(),
+            activity,
         }
     }
 
@@ -1875,6 +1889,9 @@ impl Gateway {
             }
         }
 
+        let small_budget = small_window_tail_budget(cfg.max_ctx_tokens);
+        cap_all_tail_notes(&mut user_tail_notes, &mut step_tail_notes, small_budget);
+
         if !user_tail_notes.is_empty() {
             append_recall_tail_hints(messages, &user_tail_notes);
         }
@@ -1980,10 +1997,17 @@ impl Gateway {
             ..Default::default()
         };
         store::insert_message(&self.pool, &msg).await?;
+        // A character-estimated prompt must not become the session's live
+        // context size: the next turn would report a fabricated delta.
+        let session_prompt_tokens = if usage.estimated {
+            None
+        } else {
+            usage.prompt_tokens
+        };
         store::update_session_token_telemetry(
             &self.pool,
             session_id,
-            usage.prompt_tokens,
+            session_prompt_tokens,
             usage.cached_tokens,
         )
         .await?;
@@ -1996,6 +2020,18 @@ impl Gateway {
         model: &str,
     ) -> Result<Session, GatewayError> {
         store::ensure_session(&self.pool, project, model).await
+    }
+
+    /// Automatic-session variant keyed by the normalized system prompt. A
+    /// stateless harness asking for approval/title JSON must not land in the
+    /// main coding session just because it omitted an explicit session id.
+    pub async fn ensure_session_with_hash(
+        &self,
+        project: &str,
+        model: &str,
+        system_hash: Option<&str>,
+    ) -> Result<Session, GatewayError> {
+        store::ensure_session_with_hash(&self.pool, project, model, system_hash).await
     }
 
     /// Resolve a client-provided session id (Pi `x-session-id`, OpenCode
@@ -2156,6 +2192,144 @@ fn append_suffix_to_message(msg: &mut Value, suffix: &str) -> bool {
 /// ReFold high-watermark on turn 1.
 pub fn estimate_messages_prompt_chars(messages: &[Value]) -> usize {
     messages.iter().map(estimate_json_chars).sum::<usize>() + 2
+}
+
+/// Deterministic short hash of the normalized `system` messages in a request.
+/// `None` means "no system prompt" and matches legacy rows whose column is NULL.
+///
+/// Personas are stable only if volatile scaffolding is removed first: the
+/// harness embeds `<env>Today's date: …</env>`, clocks and cwd into the system
+/// prompt, which would otherwise isolate a new session on every single run.
+pub fn system_prompt_hash(messages: &[Value]) -> Option<String> {
+    fn text_of(content: &Value) -> String {
+        match content {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        }
+    }
+    let mut parts: Vec<String> = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+        .filter_map(|m| m.get("content"))
+        .map(text_of)
+        .map(|s| scrub_volatile_prompt(&s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort();
+    let digest = Sha256::digest(parts.join("\n").as_bytes());
+    Some(hex::encode(&digest[..16]))
+}
+
+/// Strip the harness scaffolding that changes on every run: `<env>…</env>`
+/// blocks, ISO dates, clock times. The result is whitespace-normalized and
+/// truncated to the persona-bearing prefix (512 chars per system message) so a
+/// volatile tail cannot fork the session.
+fn scrub_volatile_prompt(text: &str) -> String {
+    let mut without_env = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<env>") {
+        without_env.push_str(&rest[..start]);
+        match rest[start..].find("</env>") {
+            Some(end) => rest = &rest[start + end + "</env>".len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    without_env.push_str(rest);
+
+    let chars: Vec<char> = without_env.chars().collect();
+    let mut out = String::with_capacity(without_env.len());
+    let mut pending_space = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let iso_date = i + 10 <= chars.len()
+            && chars[i..i + 4].iter().all(|c| c.is_ascii_digit())
+            && chars[i + 4] == '-'
+            && chars[i + 5..i + 7].iter().all(|c| c.is_ascii_digit())
+            && chars[i + 7] == '-'
+            && chars[i + 8..i + 10].iter().all(|c| c.is_ascii_digit());
+        if iso_date {
+            push_sep(&mut out, &mut pending_space);
+            out.push_str("<date>");
+            i += 10;
+            continue;
+        }
+        let clock = i + 5 <= chars.len()
+            && chars[i..i + 2].iter().all(|c| c.is_ascii_digit())
+            && chars[i + 2] == ':'
+            && chars[i + 3..i + 5].iter().all(|c| c.is_ascii_digit());
+        if clock {
+            push_sep(&mut out, &mut pending_space);
+            out.push_str("<time>");
+            i += 5;
+            continue;
+        }
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+        } else {
+            push_sep(&mut out, &mut pending_space);
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out.chars().take(512).collect()
+}
+
+fn push_sep(out: &mut String, pending_space: &mut bool) {
+    if *pending_space {
+        out.push(' ');
+        *pending_space = false;
+    }
+}
+
+/// On 8K–16K models, non-pinned recall/alerts must not eat ~40% of the window.
+fn small_window_tail_budget(max_ctx_tokens: usize) -> Option<usize> {
+    (max_ctx_tokens > 0 && max_ctx_tokens <= 24_576)
+        .then(|| (max_ctx_tokens / 10).saturating_mul(3).max(240))
+}
+
+fn cap_tail_notes(notes: &mut Vec<String>, budget: usize) -> usize {
+    let mut used = 0usize;
+    notes.retain(|note| {
+        // Truth-ledger facts are authoritative context; dropping them changes
+        // what the model believes, so they are never charged or evicted.
+        if is_truth_ledger_note(note) {
+            return true;
+        }
+        let chars = note.chars().count();
+        if used.saturating_add(chars) <= budget {
+            used += chars;
+            true
+        } else {
+            false
+        }
+    });
+    used
+}
+
+fn is_truth_ledger_note(note: &str) -> bool {
+    note.contains("[truth_ledger") || note.contains("Authoritative truth_ledger:")
+}
+
+/// Both tail surfaces share one small-window budget: recall hints and step
+/// notes compete for the same 10% of an 8K–24K context, not 10% each.
+fn cap_all_tail_notes(user: &mut Vec<String>, step: &mut Vec<String>, budget: Option<usize>) {
+    let Some(budget) = budget else {
+        return;
+    };
+    let used = cap_tail_notes(user, budget);
+    cap_tail_notes(step, budget.saturating_sub(used));
 }
 
 fn estimate_json_chars(value: &Value) -> usize {
@@ -3531,5 +3705,85 @@ mod tests {
             super::estimate_json_chars(&serde_json::Value::String(png_uri)),
             2_042 * 3
         );
+    }
+
+    #[test]
+    fn system_prompt_hash_separates_approval_from_coding_prompts() {
+        use serde_json::json;
+        let approval = json!([
+            {"role": "system", "content": "You are a 2.5K Auto-Approval Judge. Reply with JSON."},
+            {"role": "user", "content": "approve?"}
+        ]);
+        let coding = json!([
+            {"role": "system", "content": "You are a senior Rust engineer."},
+            {"role": "user", "content": "fix the bug"}
+        ]);
+        let a = super::system_prompt_hash(approval.as_array().unwrap());
+        let b = super::system_prompt_hash(coding.as_array().unwrap());
+        assert!(a.is_some() && b.is_some());
+        assert_ne!(a, b);
+        assert_eq!(a, super::system_prompt_hash(approval.as_array().unwrap()));
+        assert_eq!(
+            super::system_prompt_hash(&[json!({"role": "user", "content": "hi"})]),
+            None
+        );
+    }
+
+    #[test]
+    fn system_prompt_hash_ignores_volatile_env_dates_and_clocks() {
+        use serde_json::json;
+        let day_one = json!([{
+            "role": "system",
+            "content": "You are OpenCode.\n<env>Today's date: 2026-12-16\nTime: 09:41\ncwd: /tmp/a</env>\nBe terse."
+        }]);
+        let day_two = json!([{
+            "role": "system",
+            "content": "You are OpenCode.\n<env>Today's date: 2026-12-17\nTime: 18:03\ncwd: /tmp/b</env>\nBe terse."
+        }]);
+        assert_eq!(
+            super::system_prompt_hash(day_one.as_array().unwrap()),
+            super::system_prompt_hash(day_two.as_array().unwrap())
+        );
+
+        // Inline dates and clocks outside <env> are scrubbed too.
+        let inline_a = json!([{"role": "system", "content": "Persona. Now 2026-12-16 09:41."}]);
+        let inline_b = json!([{"role": "system", "content": "Persona. Now 2026-12-17 18:03."}]);
+        assert_eq!(
+            super::system_prompt_hash(inline_a.as_array().unwrap()),
+            super::system_prompt_hash(inline_b.as_array().unwrap())
+        );
+
+        // Volatility beyond the persona-bearing 512 chars must not fork it.
+        let prefix = "Senior Rust engineer. ".repeat(30);
+        let tail_a =
+            json!([{"role": "system", "content": format!("{prefix}run 2026-12-16T09:41")}]);
+        let tail_b =
+            json!([{"role": "system", "content": format!("{prefix}run 2027-01-02T22:10")}]);
+        assert_eq!(
+            super::system_prompt_hash(tail_a.as_array().unwrap()),
+            super::system_prompt_hash(tail_b.as_array().unwrap())
+        );
+    }
+
+    #[test]
+    fn small_window_tail_notes_are_capped_but_truth_ledger_survives() {
+        assert_eq!(super::small_window_tail_budget(8_192), Some(2_457));
+        assert_eq!(super::small_window_tail_budget(24_576), Some(7_371));
+        assert_eq!(super::small_window_tail_budget(32_768), None);
+        assert_eq!(super::small_window_tail_budget(0), None);
+
+        let ledger = "[truth_ledger (VERIFIED_TRUE): auth.rs:88 — token TTL is 15 min]".to_string();
+        let authoritative =
+            "Authoritative truth_ledger: the migration must run before the server boots"
+                .to_string();
+        let mut user = vec![ledger.clone(), "u".repeat(1_000)];
+        let mut step = vec![authoritative.clone(), "s".repeat(400), "t".repeat(1_000)];
+        super::cap_all_tail_notes(&mut user, &mut step, Some(1_500));
+        assert_eq!(user, vec![ledger, "u".repeat(1_000)]);
+        // The user surface already spent 1,000 chars of the shared budget, so
+        // only the 500 remaining are available to step notes.
+        assert_eq!(step.len(), 2);
+        assert_eq!(step[0], authoritative);
+        assert_eq!(step[1], "s".repeat(400));
     }
 }

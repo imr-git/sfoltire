@@ -355,6 +355,8 @@ See [`.env.example`](.env.example) for the starter template. Commonly tuned flag
 - `SFOLTIRE_EMBED_URL`, `SFOLTIRE_EMBED_MODEL` (`auto`), `SFOLTIRE_EMBED_DIM` (`1024`), `SFOLTIRE_EMBED_DISABLED`
 - `SFOLTIRE_PRESERVE_PREFIX_BELOW_WATERMARK` (`true`), `SFOLTIRE_REFOLD_ACTIVATE_PCT` (`0.45`), `SFOLTIRE_REFOLD_KEEP` (`3`), `SFOLTIRE_REFOLD_STRIDE` (`3`)
 - `SFOLTIRE_LENGTH_RESCUE` (`true`), `SFOLTIRE_LENGTH_RESCUE_MAX_TOKENS` (`1600`), `SFOLTIRE_LOOP_BREAK` (`false`, enable for long streaming reasoning guards)
+- `SFOLTIRE_STREAM_IDLE_TIMEOUT_SECS` (`120`, `0` = disabled): per-chunk SSE idle watchdog; a stalled upstream is closed with a synthetic `finish_reason: "length"`.
+- `SFOLTIRE_LOOP_MAX_REASONING_CHARS` (`32000`, `0` = unlimited): runaway-reasoning ceiling when `loop_break` is enabled; falls back to the pure-Rust lexical detector on same-host Ollama/LM Studio setups.
 - `SFOLTIRE_MAX_IMAGE_EDGE` (`1536`), `SFOLTIRE_MAX_VIDEO_TOKENS` (`3600`), `SFOLTIRE_KEEP_RECENT_VISUALS` (`6`)
 - `SFOLTIRE_WATCH`, `SFOLTIRE_INDEX_ALLOWLIST`, `SFOLTIRE_CLEAN_ALIAS`, `SFOLTIRE_HANZI_BAN`
 

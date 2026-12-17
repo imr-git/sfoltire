@@ -127,6 +127,7 @@ const I18N = {
     probe_ctx: "ctx: {{ctx}}",
     probe_ctx_mismatch: "Aviso: Max Context Override ({{override}}) supera el contexto detectado ({{detected}}) — el runtime descartará todo lo que exceda la ventana real.",
     settings_db_note: "La configuración guardada aquí se almacena en PostgreSQL y sobrescribe .env.",
+    settings_hysteresis_error: "Histeresis invertida: target_low_pct debe ser menor que activate_pct (cuando ambos son mayores que 0).",
     connect_modal_title: "Conectar clientes y MCP",
     connect_flow_hint: "Cliente → sfoltire {{endpoint}} → Ollama / LM Studio / llama.cpp",
     connect_tab_mcp: "Clientes MCP (mcpServers)",
@@ -266,6 +267,7 @@ const I18N = {
     probe_ctx: "ctx: {{ctx}}",
     probe_ctx_mismatch: "Warning: Max Context Override ({{override}}) exceeds the detected context ({{detected}}) — the runtime will drop anything beyond the real window.",
     settings_db_note: "Settings saved here are stored in PostgreSQL and override .env.",
+    settings_hysteresis_error: "Inverted hysteresis: target_low_pct must be lower than activate_pct (when both are greater than 0).",
     connect_modal_title: "Connect Clients & MCP",
     connect_flow_hint: "Client → sfoltire {{endpoint}} → Ollama / LM Studio / llama.cpp",
     connect_tab_mcp: "MCP Clients (mcpServers)",
@@ -405,6 +407,7 @@ const I18N = {
     probe_ctx: "ctx: {{ctx}}",
     probe_ctx_mismatch: "警告：Max Context Override（{{override}}）超过检测到的上下文（{{detected}}）——运行时会丢弃超出实际窗口的内容。",
     settings_db_note: "在此保存的设置存储在 PostgreSQL 中，并会覆盖 .env。",
+    settings_hysteresis_error: "滞后倒置：当两者都大于 0 时，target_low_pct 必须小于 activate_pct。",
     connect_modal_title: "连接客户端与 MCP",
     connect_flow_hint: "客户端 → sfoltire {{endpoint}} → Ollama / LM Studio / llama.cpp",
     connect_tab_mcp: "MCP 客户端 (mcpServers)",
@@ -3547,8 +3550,10 @@ async function openSettingsModal() {
   );
   inDateFmt.value = s.date_format || state.dateFormat || "24h";
 
-  const inActPct = h("input", { type: "number", step: "0.05", min: "0", max: "1", value: String(Number(s.refold_activate_pct ?? 0.45).toFixed(2)) });
-  const inLowPct = h("input", { type: "number", step: "0.05", min: "0", max: "1", value: String(Number(s.refold_low_pct ?? 0.25).toFixed(2)) });
+  const hystErr = h("div", { class: "hint-box bad", style: "display:none" }, t("settings_hysteresis_error"));
+  const clearHystError = () => { hystErr.style.display = "none"; };
+  const inActPct = h("input", { type: "number", step: "0.05", min: "0", max: "1", value: String(Number(s.refold_activate_pct ?? 0.45).toFixed(2)), oninput: clearHystError });
+  const inLowPct = h("input", { type: "number", step: "0.05", min: "0", max: "1", value: String(Number(s.refold_low_pct ?? 0.25).toFixed(2)), oninput: clearHystError });
   const inCrush = h("input", { type: "number", min: "0", step: "500", value: String(s.admission_crush_chars ?? 4000) });
   const inStride = h("input", { type: "number", min: "1", max: "32", value: String(s.refold_stride ?? 3) });
   const inTailTruth = h("input", { type: "checkbox", checked: Boolean(s.tail_truth) });
@@ -3626,6 +3631,15 @@ async function openSettingsModal() {
         if (state.token) localStorage.setItem("sfoltire.token", state.token);
         else localStorage.removeItem("sfoltire.token");
 
+        const actPct = Number(inActPct.value);
+        const lowPct = Number(inLowPct.value);
+        if (actPct > 0 && lowPct > 0 && lowPct >= actPct) {
+          hystErr.style.display = "block";
+          inLowPct.focus();
+          return;
+        }
+        clearHystError();
+
         const patch = {
           upstream_url: inUpstream.value.trim(),
           upstream_max_ctx: Number(inMaxCtx.value) || 0,
@@ -3636,8 +3650,8 @@ async function openSettingsModal() {
           project: inProject.value.trim(),
           ui_lang: inLang.value,
           date_format: inDateFmt.value,
-          refold_activate_pct: Number(inActPct.value),
-          refold_low_pct: Number(inLowPct.value),
+          refold_activate_pct: actPct,
+          refold_low_pct: lowPct,
           admission_crush_chars: Number(inCrush.value),
           refold_stride: Number(inStride.value),
           tail_truth: inTailTruth.checked,
@@ -3721,6 +3735,7 @@ async function openSettingsModal() {
         { class: "form-grid" },
         h("label", { class: "field" }, "High-Watermark activate_pct (0.45 = 45% of max_ctx)", inActPct),
         h("label", { class: "field" }, "Low-Watermark target_low_pct (0.25 = 25% of max_ctx)", inLowPct),
+        hystErr,
         h("label", { class: "field" }, "Admission Crush Threshold (chars)", inCrush),
         h("label", { class: "field" }, "Milestone Stride", inStride),
         h("label", { class: "toggle inline" }, inTailTruth, "Tail Truth & Live Pins (0% KV invalidation)"),

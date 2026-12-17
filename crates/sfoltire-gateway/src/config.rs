@@ -110,6 +110,22 @@ pub struct Config {
     pub loop_break_lambda: f32,
     pub loop_break_keep: usize,
     pub loop_break_max_tokens: u32,
+    /// Runaway-reasoning ceiling (chars) while `loop_break` is enabled; `0` is
+    /// unlimited. Prevents small models in `thinking=high` from spinning for
+    /// minutes without emitting an answer.
+    pub loop_max_reasoning_chars: usize,
+    /// Per-chunk idle timeout for supervised SSE streams; `0` disables it. A
+    /// stalled upstream otherwise leaves the client in `phase: streaming`.
+    pub stream_idle_timeout_secs: u64,
+    /// How long a streamed chat request waits for the upstream's response
+    /// headers before opening the SSE body and sending keepalive comments.
+    /// Also the keepalive comment interval. Milliseconds so tests can exercise
+    /// the slow-prefill path without waiting 15 seconds.
+    pub sse_keepalive_ms: u64,
+    /// Defer background embedding while an LLM request is active, up to this
+    /// many seconds (`0` disables). Only applies when the embedder shares a
+    /// host:port with the upstream (one Ollama/LM Studio process).
+    pub embed_defer_secs: u64,
     /// UI language preference (`auto` | `es` | `en` | `zh`), persisted via Settings.
     pub ui_lang: String,
     /// UI timestamp format (`24h` | `iso` | `us`), persisted via Settings.
@@ -177,6 +193,10 @@ impl Default for Config {
             loop_break_lambda: 0.7,
             loop_break_keep: 6,
             loop_break_max_tokens: 1_600,
+            loop_max_reasoning_chars: 32_000,
+            stream_idle_timeout_secs: 120,
+            sse_keepalive_ms: 15_000,
+            embed_defer_secs: 60,
             ui_lang: "es".to_string(),
             date_format: "24h".to_string(),
             max_body_mb: 512,
@@ -336,6 +356,22 @@ impl Config {
         if let Ok(v) = std::env::var("SFOLTIRE_LOOP_BREAK_MAX_TOKENS") {
             cfg.loop_break_max_tokens = parse_env("SFOLTIRE_LOOP_BREAK_MAX_TOKENS", &v)?;
         }
+        if let Ok(v) = std::env::var("SFOLTIRE_LOOP_MAX_REASONING_CHARS") {
+            cfg.loop_max_reasoning_chars = parse_env("SFOLTIRE_LOOP_MAX_REASONING_CHARS", &v)?;
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_STREAM_IDLE_TIMEOUT_SECS") {
+            cfg.stream_idle_timeout_secs = parse_env("SFOLTIRE_STREAM_IDLE_TIMEOUT_SECS", &v)?;
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_SSE_KEEPALIVE_SECS") {
+            cfg.sse_keepalive_ms =
+                parse_env::<u64>("SFOLTIRE_SSE_KEEPALIVE_SECS", &v)?.saturating_mul(1_000);
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_SSE_KEEPALIVE_MS") {
+            cfg.sse_keepalive_ms = parse_env("SFOLTIRE_SSE_KEEPALIVE_MS", &v)?;
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_EMBED_DEFER_SECS") {
+            cfg.embed_defer_secs = parse_env("SFOLTIRE_EMBED_DEFER_SECS", &v)?;
+        }
         if let Ok(v) = std::env::var("SFOLTIRE_MAX_BODY_MB") {
             cfg.max_body_mb = parse_env::<usize>("SFOLTIRE_MAX_BODY_MB", &v)?.clamp(2, 4096);
         }
@@ -361,6 +397,7 @@ impl Config {
             // handled by main via tracing-subscriber; kept for completeness
             let _ = v;
         }
+        crate::settings::clamp_hysteresis(&mut cfg);
         Ok(cfg)
     }
 
@@ -430,6 +467,31 @@ pub fn normalize_v1_base_url(raw: &str) -> String {
         }
     }
     s
+}
+
+/// Whether two OpenAI-compatible base URLs share the same normalized
+/// `host:port`. `localhost`, `127.0.0.1` and `[::1]` are treated as the same
+/// loopback host. When the embedder and the streaming LLM share one server
+/// (single-server Ollama / LM Studio), mid-stream embedding calls contend
+/// directly with generation and must be skipped in favour of the lexical
+/// Tier-1 detector.
+pub fn same_host_port(a: &str, b: &str) -> bool {
+    fn normalized(url: &str) -> Option<(String, u16)> {
+        let parsed = reqwest::Url::parse(url.trim()).ok()?;
+        let host = parsed.host_str()?;
+        let host = match host {
+            "localhost" | "0.0.0.0" => "127.0.0.1",
+            "::" | "[::]" | "::1" | "[::1]" => "127.0.0.1",
+            other => other,
+        }
+        .to_ascii_lowercase();
+        let port = parsed.port_or_known_default()?;
+        Some((host, port))
+    }
+    match (normalized(a), normalized(b)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
 }
 
 fn resolve_api_token_values(primary: Option<&str>, alias: Option<&str>) -> Option<String> {
@@ -510,5 +572,38 @@ mod tests {
             Some("key-2".to_string())
         );
         assert_eq!(resolve_api_token_values(None, Some("   ")), None);
+    }
+
+    #[test]
+    fn same_host_port_treats_loopback_aliases_as_identical() {
+        assert!(same_host_port(
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:11434/v1"
+        ));
+        assert!(same_host_port(
+            "http://[::1]:11434/v1",
+            "http://localhost:11434/v1"
+        ));
+        assert!(same_host_port(
+            "http://LOCALHOST:1234/v1",
+            "http://127.0.0.1:1234"
+        ));
+        assert!(!same_host_port(
+            "http://localhost:11434/v1",
+            "http://localhost:11435/v1"
+        ));
+        assert!(!same_host_port(
+            "http://example.com:11434/v1",
+            "http://127.0.0.1:11434/v1"
+        ));
+        assert!(same_host_port(
+            "http://0.0.0.0:11434/v1",
+            "http://localhost:11434/v1"
+        ));
+        assert!(same_host_port(
+            "http://[::]:11434/v1",
+            "http://127.0.0.1:11434/v1"
+        ));
+        assert!(!same_host_port("not a url", "http://127.0.0.1:11434/v1"));
     }
 }

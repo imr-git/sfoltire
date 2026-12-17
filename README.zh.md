@@ -111,6 +111,10 @@ docker compose up -d
 3. **应用层模式校验：** Pydantic / Zod / Serde 位于你的应用中，代理不会注入 4xx 拒绝。
 4. **执行与认知真相：** 单元测试、`tree-sitter` 诊断，以及双时态账本（`VERIFIED_TRUE` / `FALSIFIED` / `CLAIMED` / `STALE`）。
 
+## 流式韧性
+
+`SFOLTIRE_STREAM_IDLE_TIMEOUT_SECS`（默认 `120`，`0` 为禁用）是每个 SSE 分块的空闲看门狗：上游停顿时，流会以合成的 `finish_reason: "length"` 与 `[DONE]` 正常结束，绝不会是 `stop`。`SFOLTIRE_LOOP_MAX_REASONING_CHARS`（默认 `32000`，`0` 为无限制）在启用 `loop_break` 时限制失控的思维链；在 Ollama/LM Studio 单端口场景下改用纯 Rust 词法检测器，避免与生成争用。
+
 ## MCP 服务器（8 个工具）
 
 `sfoltire mcp`（stdio）：`recall_memory`、`search_hybrid`、`list_projects`、`upsert_project`、`truth_query`、`report_fact`、`blackboard_stats`、`code_inspect`。

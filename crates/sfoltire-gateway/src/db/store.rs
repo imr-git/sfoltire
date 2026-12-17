@@ -124,7 +124,10 @@ mod tests {
 }
 
 pub async fn migrate(pool: &PgPool) -> Result<(), GatewayError> {
-    sqlx::migrate!("../../migrations").run(pool).await?;
+    let mut migrator = sqlx::migrate!("../../migrations");
+    // A removed/renamed migration file must not brick an existing database.
+    migrator.set_ignore_missing(true);
+    migrator.run(pool).await?;
     Ok(())
 }
 
@@ -187,6 +190,81 @@ pub async fn ensure_session(
         return Ok(session);
     }
     create_session(pool, project, model).await
+}
+
+/// Reuse the newest active session for `(project, system_prompt_hash)` so
+/// stateless auxiliary requests (approval judges, title generators) never
+/// pollute the main coding session's telemetry and KV-cache graph.
+///
+/// The row is inserted with its hash in a single statement. A transaction-level
+/// advisory lock serializes first-use per project, so two concurrent requests
+/// cannot both create a session for a new hash. Legacy rows (`NULL` hash) are
+/// adopted once by hash-less requests; hash-keyed requests get their own row
+/// alongside them, with a warning because the project now has two actives.
+pub async fn ensure_session_with_hash(
+    pool: &PgPool,
+    project: &str,
+    model: &str,
+    system_hash: Option<&str>,
+) -> Result<Session, GatewayError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("sfoltire:session:{project}"))
+        .execute(&mut *tx)
+        .await?;
+
+    if let Some(session) = sqlx::query_as::<_, Session>(
+        r#"
+        SELECT id, project, model, created_at, updated_at, is_active, folded_mem_ids,
+               last_prompt_chars, last_prompt_tokens, last_cached_tokens
+        FROM sessions
+        WHERE project = $1 AND is_active AND system_prompt_hash IS NOT DISTINCT FROM $2
+        ORDER BY updated_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(project)
+    .bind(system_hash)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        tx.commit().await?;
+        return Ok(session);
+    }
+
+    if system_hash.is_some() {
+        let others: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT id, system_prompt_hash FROM sessions WHERE project = $1 AND is_active",
+        )
+        .bind(project)
+        .fetch_all(&mut *tx)
+        .await?;
+        if others
+            .iter()
+            .any(|(_, hash)| hash.as_deref() != system_hash)
+        {
+            tracing::warn!(
+                project,
+                "creating a new system-prompt-isolated session alongside an existing active session"
+            );
+        }
+    }
+
+    let session = sqlx::query_as::<_, Session>(
+        r#"
+        INSERT INTO sessions (project, model, system_prompt_hash)
+        VALUES ($1, $2, $3)
+        RETURNING id, project, model, created_at, updated_at, is_active, folded_mem_ids,
+                  last_prompt_chars, last_prompt_tokens, last_cached_tokens
+        "#,
+    )
+    .bind(project)
+    .bind(model)
+    .bind(system_hash)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(session)
 }
 
 /// Look up a session by explicit client-supplied UUID (e.g. Pi `x-session-id`),

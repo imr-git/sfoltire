@@ -236,6 +236,16 @@ impl ActivityRegistry {
         }
     }
 
+    /// Number of in-flight proxy requests (used to defer same-host embedding
+    /// batches while the LLM is generating).
+    pub fn active_request_count(&self) -> usize {
+        self.inner
+            .requests
+            .lock()
+            .map(|list| list.len())
+            .unwrap_or(0)
+    }
+
     pub fn snapshot(&self) -> InProcessActivitySnapshot {
         let active_requests = self
             .inner

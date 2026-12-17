@@ -1,11 +1,14 @@
 //! Semantic utilities for the streaming loop breaker.
 //!
 //! Everything here is pure and allocation-light so it can be unit tested without
-//! an embedding service: cosine similarity, paragraph segmentation, MMR selection
-//! and the two-consecutive-step "semantic circling" test.
+//! an embedding service: cosine similarity, paragraph segmentation, MMR selection,
+//! the two-consecutive-step "semantic circling" test, and a zero-dependency
+//! lexical/shingle fallback that never needs the network.
 //!
-//! The gateway owns the async part (calling `:8082`); this module only decides
-//! *what* to ask and *which* steps survive distillation.
+//! The gateway owns the async part (calling the embedder); this module only
+//! decides *what* to ask and *which* steps survive distillation.
+
+use std::collections::{HashSet, VecDeque};
 
 /// Cosine similarity, clamped to `[-1, 1]`. A zero vector has similarity 0 with
 /// everything, which keeps the caller from treating a failed embedding as a
@@ -84,6 +87,157 @@ impl SemanticLoop {
     pub fn last_similarity(&self) -> Option<f32> {
         self.last_similarity
     }
+}
+
+/// Tier-1 loop detector: rolling 4-gram Jaccard plus exact normalized repetition.
+///
+/// This is the zero-network fallback for small-model/CPU setups where an
+/// embedding call contends with the streaming LLM (or times out twice and
+/// permanently blinds `SemanticLoop`). Feeding one paragraph costs well under
+/// 0.1 ms, uses no I/O and never times out, so it can run on every stream even
+/// when `embed_url` and `upstream_url` share the same `host:port`.
+pub struct LexicalLoop {
+    jaccard_threshold: f32,
+    repeat_threshold: usize,
+    recent: VecDeque<(String, HashSet<u64>)>,
+    last_similarity: Option<f32>,
+    triggered: bool,
+}
+
+impl Default for LexicalLoop {
+    fn default() -> Self {
+        Self::new(0.72)
+    }
+}
+
+impl LexicalLoop {
+    /// `jaccard_threshold` is clamped to `[0, 1]`; exact-phrase repetition needs
+    /// `>= 3` identical normalized paragraphs by default.
+    pub fn new(jaccard_threshold: f32) -> Self {
+        Self {
+            jaccard_threshold: jaccard_threshold.clamp(0.0, 1.0),
+            repeat_threshold: 3,
+            recent: VecDeque::with_capacity(8),
+            last_similarity: None,
+            triggered: false,
+        }
+    }
+
+    /// Feed one complete reasoning paragraph. Returns `true` exactly once, on
+    /// the step that closes the loop.
+    pub fn push(&mut self, paragraph: &str) -> bool {
+        if self.triggered {
+            return false;
+        }
+        let words = normalized_words(paragraph);
+        let normalized = words.join(" ");
+        if normalized.is_empty() {
+            return false;
+        }
+
+        let exact = 1 + self
+            .recent
+            .iter()
+            .filter(|(seen, _)| seen == &normalized)
+            .count();
+        if exact >= self.repeat_threshold {
+            self.triggered = true;
+            return true;
+        }
+
+        let grams = four_grams(&words);
+        let mut best = 0.0f32;
+        for (_, previous) in &self.recent {
+            if grams.is_empty() || previous.is_empty() {
+                continue;
+            }
+            let intersection = grams.intersection(previous).count();
+            let union = grams.len() + previous.len() - intersection;
+            if union > 0 {
+                best = best.max(intersection as f32 / union as f32);
+            }
+        }
+        self.last_similarity = Some(best);
+        if best >= self.jaccard_threshold {
+            self.triggered = true;
+            return true;
+        }
+
+        if self.recent.len() == 8 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((normalized, grams));
+        false
+    }
+
+    pub fn triggered(&self) -> bool {
+        self.triggered
+    }
+
+    pub fn last_similarity(&self) -> Option<f32> {
+        self.last_similarity
+    }
+}
+
+/// CJK ideographs, kana, hangul and half-width kana carry meaning per character
+/// and usually arrive without spaces, so they must be tokenized individually or
+/// a whole Chinese paragraph collapses into a single word with zero 4-grams.
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{FF66}'..='\u{FF9F}'
+    )
+}
+
+fn normalized_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut latin = String::new();
+    for ch in text.chars() {
+        if is_cjk_char(ch) {
+            if !latin.is_empty() {
+                words.push(std::mem::take(&mut latin).to_lowercase());
+            }
+            words.push(ch.to_lowercase().to_string());
+        } else if ch.is_alphanumeric() {
+            latin.push(ch);
+        } else if !latin.is_empty() {
+            words.push(std::mem::take(&mut latin).to_lowercase());
+        }
+    }
+    if !latin.is_empty() {
+        words.push(latin.to_lowercase());
+    }
+    words
+}
+
+fn four_grams(words: &[String]) -> HashSet<u64> {
+    let mut grams = HashSet::with_capacity(words.len().saturating_sub(3));
+    for window in words.windows(4) {
+        let mut buf = String::new();
+        for (idx, word) in window.iter().enumerate() {
+            if idx > 0 {
+                buf.push(' ');
+            }
+            buf.push_str(word);
+        }
+        grams.insert(fnv1a(buf.as_bytes()));
+    }
+    grams
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 /// Stateful paragraph segmenter.
@@ -300,5 +454,57 @@ mod tests {
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens("abcde"), 2);
         assert_eq!(estimate_tokens(""), 0);
+    }
+
+    #[test]
+    fn lexical_loop_catches_repeated_paraphrases_without_any_embedder() {
+        let mut detector = LexicalLoop::new(0.72);
+        assert!(!detector.push("read the error log and check the stale schema"));
+        assert!(!detector.push("write a completely different plan for the fix"));
+        assert!(detector.push("read the error log and check the stale schema!"));
+        assert!(detector.triggered());
+        assert!(detector.last_similarity().is_some_and(|s| s >= 0.72));
+        // Sticky: never fires twice.
+        assert!(!detector.push("read the error log and check the stale schema"));
+    }
+
+    #[test]
+    fn lexical_loop_catches_three_exact_repeats_even_with_short_paragraphs() {
+        let mut detector = LexicalLoop::new(0.99);
+        assert!(!detector.push("same dead end"));
+        assert!(!detector.push("SAME dead end."));
+        assert!(detector.push("same  dead end"));
+        assert!(detector.triggered());
+    }
+
+    #[test]
+    fn lexical_loop_catches_repetitive_cjk_reasoning() {
+        let mut detector = LexicalLoop::new(0.72);
+        let first = "分析这个日志文件并检查数据库模式是否过期";
+        let unrelated = "重新编译整个项目然后运行所有测试确认结果";
+        assert!(!detector.push(first));
+        assert!(!detector.push(unrelated));
+        assert!(detector.push(&format!("{first}，再次确认")));
+        assert!(detector.triggered());
+        assert!(detector.last_similarity().is_some_and(|s| s >= 0.72));
+    }
+
+    #[test]
+    fn lexical_loop_ignores_distinct_cjk_paragraphs() {
+        let mut detector = LexicalLoop::new(0.72);
+        assert!(!detector.push("分析日志并检查模式"));
+        assert!(!detector.push("重新编译并运行测试"));
+        assert!(!detector.push("导出报告然后通知用户"));
+        assert!(!detector.triggered());
+    }
+
+    #[test]
+    fn lexical_loop_ignores_distinct_paragraphs_and_empty_input() {
+        let mut detector = LexicalLoop::new(0.72);
+        assert!(!detector.push(""));
+        assert!(!detector.push("the first approach inspects the log"));
+        assert!(!detector.push("a second approach rewrites the schema"));
+        assert!(!detector.push("finally the migration rebuilds the index"));
+        assert!(!detector.triggered());
     }
 }

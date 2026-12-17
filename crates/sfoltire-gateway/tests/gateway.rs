@@ -800,6 +800,7 @@ async fn proxy_passes_sse_through_and_records_telemetry(pool: PgPool) {
         "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":321,\"completion_tokens\":2},",
         "\"timings\":{\"predicted_per_second\":55.5}}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
         "data: [DONE]\n\n"
     );
     Mock::given(method("POST"))
@@ -4840,4 +4841,804 @@ async fn settings_test_scope_isolates_backends(pool: PgPool) {
         embedder_hits_after > embedder_hits,
         "scope=embedder must probe the embedder at least once"
     );
+}
+
+// ── v0.1.7: premature EOF, idle watchdog, Tier-1 loop detection, hysteresis ──
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn premature_sse_without_finish_reason_emits_length_terminator(pool: PgPool) {
+    let mock = MockServer::start().await;
+    // Upstream closes mid-answer: no finish_reason, no [DONE].
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"}}]}\n\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&mock)
+        .await;
+
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        length_rescue: false,
+        stream_idle_timeout_secs: 0,
+        upstream_url: format!("{}/v1", mock.uri()),
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool.clone())).await;
+
+    let body = tokio::time::timeout(Duration::from_secs(10), async {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "qwen4",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        response.text().await.unwrap()
+    })
+    .await
+    .expect("gateway hung on a premature upstream EOF");
+
+    assert!(body.contains("partial answer"), "partial turn lost: {body}");
+    assert!(
+        body.contains("\"finish_reason\":\"length\""),
+        "premature stream must end with finish_reason=length: {body}"
+    );
+    assert!(
+        body.contains("data: [DONE]"),
+        "[DONE] sentinel missing: {body}"
+    );
+    assert!(
+        !body.contains("\"finish_reason\":\"stop\""),
+        "truncated output must never be reported as completed: {body}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn premature_reasoning_only_stream_triggers_length_rescue(pool: PgPool) {
+    struct EofRescueMock;
+    impl Respond for EofRescueMock {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+            if msgs
+                .first()
+                .and_then(|m| m["content"].as_str())
+                .is_some_and(|s| s.contains("Compress this partial reasoning"))
+            {
+                return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{ "message": { "content": "Plan: answer 7" }, "finish_reason": "stop" }]
+                }));
+            }
+            if msgs.last().and_then(|m| m["content"].as_str())
+                == Some("Continue from the analysis above. Reply with the final answer (or the next tool call) directly, without repeating your reasoning.")
+            {
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Rescued answer: 7\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                return ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse);
+            }
+            // Reasoning only, then the socket closes without finish_reason or [DONE].
+            let sse =
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking about 7\"}}]}\n\n";
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse)
+        }
+    }
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(EofRescueMock)
+        .mount(&mock)
+        .await;
+    let cfg = Config {
+        project: "rescue-eof".to_string(),
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", mock.uri()),
+        length_rescue: true,
+        stream_idle_timeout_secs: 0,
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool.clone())).await;
+
+    let body = tokio::time::timeout(Duration::from_secs(10), async {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "qwen4",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "solve 7" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        response.text().await.unwrap()
+    })
+    .await
+    .expect("gateway hung on a reasoning-only premature EOF");
+
+    assert!(body.contains("thinking about 7"), "reasoning lost: {body}");
+    assert!(
+        body.contains("Rescued answer: 7"),
+        "reasoning-only EOF should trigger length_rescue: {body}"
+    );
+    assert!(body.contains("data: [DONE]"), "[DONE] missing: {body}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn idle_watchdog_terminates_a_stalled_upstream_cleanly(pool: PgPool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stalled = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 8192];
+        let _ = socket.read(&mut request).await.unwrap();
+        // Chunked response that sends one SSE chunk and then stalls forever.
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+            payload.len(),
+            payload
+        );
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        length_rescue: false,
+        stream_idle_timeout_secs: 1,
+        upstream_max_ctx: Some(0),
+        upstream_url: format!("http://{addr}/v1"),
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool.clone())).await;
+
+    let started = tokio::time::Instant::now();
+    let body = tokio::time::timeout(Duration::from_secs(8), async {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "qwen4",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        response.text().await.unwrap()
+    })
+    .await
+    .expect("idle watchdog did not terminate the stalled stream");
+
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert!(body.contains("partial"), "first chunk lost: {body}");
+    assert!(
+        body.contains("\"finish_reason\":\"length\""),
+        "stalled stream must terminate with length: {body}"
+    );
+    assert!(body.contains("data: [DONE]"), "[DONE] missing: {body}");
+    stalled.abort();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn tier1_lexical_loop_skips_same_host_midstream_embeddings(pool: PgPool) {
+    struct RepeatedReasoning;
+    impl Respond for RepeatedReasoning {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let continuation = body["messages"]
+                .as_array()
+                .and_then(|msgs| msgs.last())
+                .and_then(|m| m["content"].as_str())
+                .is_some_and(|s| s.contains("Continue from the analysis above"));
+            let sse = if continuation {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"final answer\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            } else {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"repeat the same analysis of the log again.\\n\\n\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"repeat the same analysis of the log again.\\n\\n\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"repeat the same analysis of the log again.\\n\\n\"}}]}\n\n"
+                )
+            };
+            ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
+        }
+    }
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(RepeatedReasoning)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(LoopEmbeddings)
+        .mount(&mock)
+        .await;
+
+    let origin = mock.uri();
+    assert!(sfoltire_gateway::config::same_host_port(
+        &format!("{origin}/v1"),
+        &format!("{origin}/v1")
+    ));
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: true,
+        embed_url: format!("{origin}/v1"),
+        upstream_url: format!("{origin}/v1"),
+        embed_dim: 4,
+        loop_break: true,
+        loop_break_min_tokens: 1,
+        loop_break_cosine: 0.90,
+        loop_break_max_tokens: 100,
+        stream_idle_timeout_secs: 0,
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool.clone())).await;
+
+    let body = tokio::time::timeout(Duration::from_secs(10), async {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "qwen4",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "why is the log looping?" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        response.text().await.unwrap()
+    })
+    .await
+    .expect("lexical loop detector hung");
+
+    assert!(body.contains("final answer"), "no continuation: {body}");
+    assert!(
+        body.contains("repeat the same analysis"),
+        "reasoning lost: {body}"
+    );
+    let requests = mock.received_requests().await.unwrap();
+    let embedding_positions: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.url.path() == "/v1/embeddings")
+        .map(|(idx, _)| idx)
+        .collect();
+    // Three repeated paragraphs would issue three mid-stream embeds without the
+    // same-host guard. Only the post-trigger tail + query embeds are allowed.
+    assert_eq!(
+        embedding_positions.len(),
+        2,
+        "same-host setup must skip mid-stream embeddings, got {embedding_positions:?}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn reasoning_ceiling_triggers_continuation_without_embedder(pool: PgPool) {
+    struct CeilingMock;
+    impl Respond for CeilingMock {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let continuation = body["messages"]
+                .as_array()
+                .and_then(|msgs| msgs.last())
+                .and_then(|m| m["content"].as_str())
+                .is_some_and(|s| s.contains("Continue from the analysis above"));
+            let sse = if continuation {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"final answer\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            } else {
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"a long unbroken thinking paragraph that never repeats\"}}]}\n\n"
+            };
+            ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
+        }
+    }
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(CeilingMock)
+        .mount(&mock)
+        .await;
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        loop_break: true,
+        loop_max_reasoning_chars: 16,
+        stream_idle_timeout_secs: 0,
+        upstream_url: format!("{}/v1", mock.uri()),
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool.clone())).await;
+
+    let body = tokio::time::timeout(Duration::from_secs(10), async {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "qwen4",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "solve it" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        response.text().await.unwrap()
+    })
+    .await
+    .expect("reasoning ceiling hung");
+    assert!(
+        body.contains("final answer"),
+        "ceiling did not fire: {body}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn embedder_failures_fall_back_to_lexical_detection(pool: PgPool) {
+    struct FailedEmbeddings;
+    impl Respond for FailedEmbeddings {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            ResponseTemplate::new(500).set_body_string("embedder unavailable")
+        }
+    }
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(LoopingUpstream {
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&upstream)
+        .await;
+    let embedder = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(FailedEmbeddings)
+        .mount(&embedder)
+        .await;
+
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: true,
+        embed_url: format!("{}/v1", embedder.uri()),
+        upstream_url: format!("{}/v1", upstream.uri()),
+        embed_dim: 4,
+        loop_break: true,
+        loop_break_min_tokens: 1,
+        stream_idle_timeout_secs: 0,
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool.clone())).await;
+
+    let body = tokio::time::timeout(Duration::from_secs(10), async {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "qwen4",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "why is the schema stale?" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        response.text().await.unwrap()
+    })
+    .await
+    .expect("lexical fallback hung");
+    assert!(
+        body.contains("final answer"),
+        "embedder failures blinded the loop detector: {body}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn done_without_finish_reason_gets_synthetic_terminator_first(pool: PgPool) {
+    let mock = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&mock)
+        .await;
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", mock.uri()),
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool.clone())).await;
+
+    let body = tokio::time::timeout(Duration::from_secs(10), async {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "qwen4",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        response.text().await.unwrap()
+    })
+    .await
+    .expect("DONE-without-finish stream hung");
+
+    let finish = body
+        .find("\"finish_reason\":\"length\"")
+        .expect("missing synthetic finish_reason");
+    let done = body.find("[DONE]").expect("missing [DONE]");
+    assert!(finish < done, "terminator must precede [DONE]: {body}");
+    assert!(body.contains("partial answer"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn system_prompt_hash_isolates_stateless_auxiliary_sessions(pool: PgPool) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "model": "qwen4",
+            "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }]
+        })))
+        .mount(&upstream)
+        .await;
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        length_rescue: false,
+        upstream_url: format!("{}/v1", upstream.uri()),
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool.clone())).await;
+    let http = reqwest::Client::new();
+
+    for (system, user) in [
+        (
+            "You are a senior Rust engineer. Answer with code.",
+            "fix the schema bug",
+        ),
+        (
+            "You are a 2.5K Auto-Approval Judge. Reply with JSON.",
+            "approve this tool call?",
+        ),
+        (
+            "You are a senior Rust engineer. Answer with code.",
+            "now fix the index",
+        ),
+    ] {
+        let response = http
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "qwen4",
+                "messages": [
+                    { "role": "system", "content": system },
+                    { "role": "user", "content": user }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let _ = response.text().await.unwrap();
+    }
+
+    // The migration column must be present, and alternating prompts must have
+    // produced exactly two sessions (not one shared coding/approval session).
+    let hashes: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT system_prompt_hash FROM sessions ORDER BY created_at")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        hashes.len(),
+        2,
+        "sessions leaked across prompts: {hashes:?}"
+    );
+    assert!(hashes.iter().all(|h| h.is_some()));
+    assert_ne!(hashes[0], hashes[1]);
+
+    let counts: Vec<i64> = sqlx::query_scalar(
+        "SELECT count(*) FROM messages WHERE session_id IN \
+         (SELECT id FROM sessions ORDER BY created_at) GROUP BY session_id ORDER BY session_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts.len(), 2);
+    assert!(
+        counts.contains(&4),
+        "coding session should hold 4 turns: {counts:?}"
+    );
+    assert!(
+        counts.contains(&2),
+        "approval session should hold 2 turns: {counts:?}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn settings_put_rejects_inverted_hysteresis(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let base = spawn_router(gw.clone()).await;
+
+    let response = reqwest::Client::new()
+        .put(format!("{base}/v1/settings"))
+        .json(&serde_json::json!({
+            "refold_activate_pct": 0.15,
+            "refold_low_pct": 0.25
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("target_low_pct") && message.contains("activate_pct"),
+        "unclear validation error: {body}"
+    );
+    assert!(
+        gw.config().refold.activate_pct != 0.15,
+        "invalid settings must never reach the live config"
+    );
+}
+
+// ── v0.1.7: pre-opened SSE, keepalive cadence, honest error frames ──────────
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn slow_prefill_opens_sse_with_keepalives_then_streams(pool: PgPool) {
+    let mock = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"late answer\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(600))
+                .set_body_raw(sse, "text/event-stream"),
+        )
+        .mount(&mock)
+        .await;
+
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        length_rescue: false,
+        stream_idle_timeout_secs: 0,
+        sse_keepalive_ms: 150,
+        upstream_url: format!("{}/v1", mock.uri()),
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool.clone())).await;
+
+    let body = tokio::time::timeout(Duration::from_secs(8), async {
+        reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "qwen4",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("keepalive path hung");
+
+    assert!(
+        body.starts_with(": ping\n\n") || body.contains(": ping\n\n"),
+        "expected a keepalive comment before the upstream answered: {body:?}"
+    );
+    assert!(
+        body.contains("late answer"),
+        "stream lost content: {body:?}"
+    );
+    assert!(body.contains("[DONE]"), "missing [DONE]: {body:?}");
+    assert_eq!(
+        body.matches("[DONE]").count(),
+        1,
+        "duplicated [DONE]: {body:?}"
+    );
+    assert!(
+        !body.contains("\"finish_reason\":\"length\""),
+        "clean upstream must not be rewritten as truncated: {body:?}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn slow_prefill_late_http_error_emits_structured_sse_error(pool: PgPool) {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_delay(Duration::from_millis(600))
+                .set_body_raw("{\"error\":\"bad request\"}", "application/json"),
+        )
+        .mount(&mock)
+        .await;
+
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        length_rescue: false,
+        stream_idle_timeout_secs: 0,
+        sse_keepalive_ms: 150,
+        upstream_url: format!("{}/v1", mock.uri()),
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool.clone())).await;
+
+    let body = tokio::time::timeout(Duration::from_secs(8), async {
+        reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "qwen4",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("late-error path hung");
+
+    assert!(body.contains("\"error\""), "no structured error: {body:?}");
+    assert!(
+        body.contains("upstream_error"),
+        "error frame must be OpenAI-shaped: {body:?}"
+    );
+    assert!(
+        !body.contains("\"finish_reason\""),
+        "a failed request must not fabricate a finish reason: {body:?}"
+    );
+    assert!(body.trim_end().ends_with("[DONE]"), "{body:?}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn streamed_prompt_estimate_never_overwrites_session_context(pool: PgPool) {
+    let mock = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&mock)
+        .await;
+
+    let cfg = Config {
+        project: "usage-estimate".to_string(),
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", mock.uri()),
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool.clone())).await;
+
+    let body = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "qwen4",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hello there" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("[DONE]"));
+
+    let mut recorded: Option<Option<i32>> = None;
+    for _ in 0..40 {
+        recorded = sqlx::query_scalar(
+            "SELECT prompt_tokens FROM messages WHERE role = 'assistant' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        if recorded.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let estimated = recorded.flatten().expect("streamed turn not recorded");
+    assert!(estimated > 0, "message row should keep the estimate");
+
+    let session_tokens: i32 =
+        sqlx::query_scalar("SELECT last_prompt_tokens FROM sessions WHERE project = $1")
+            .bind("usage-estimate")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        session_tokens, 0,
+        "estimated prompt tokens must not overwrite the live session context"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn streamed_real_usage_updates_session_context(pool: PgPool) {
+    let mock = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":777,\"completion_tokens\":3}}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&mock)
+        .await;
+
+    let cfg = Config {
+        project: "usage-real".to_string(),
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", mock.uri()),
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool.clone())).await;
+
+    let _ = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "qwen4",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let mut session_tokens = 0;
+    for _ in 0..40 {
+        session_tokens =
+            sqlx::query_scalar("SELECT last_prompt_tokens FROM sessions WHERE project = $1")
+                .bind("usage-real")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if session_tokens == 777 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(session_tokens, 777);
 }

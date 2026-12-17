@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "sfoltire-tray"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "mslnk",
  "serde_json",

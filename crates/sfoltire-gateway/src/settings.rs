@@ -189,12 +189,31 @@ impl SettingsPatch {
     }
 }
 
+/// Startup-side repair for stale `env` / DB rows. The HTTP path must reject an
+/// inverted pair with 400 (see `validate_hysteresis`), but a previously saved
+/// row or env var must never make boot invert ReFold or crash.
+pub fn clamp_hysteresis(cfg: &mut Config) {
+    let activate = cfg.refold.activate_pct;
+    let low = cfg.refold.target_low_pct;
+    if activate > 0.0 && low > 0.0 && low >= activate {
+        let safe = ((activate * 0.6).min(activate - 0.05)).clamp(0.0, activate * 0.5);
+        tracing::warn!(
+            activate_pct = activate,
+            low_pct = low,
+            clamped_low_pct = safe,
+            "inverted ReFold hysteresis on startup; clamping target_low_pct below activate_pct"
+        );
+        cfg.refold.target_low_pct = safe;
+    }
+}
+
 pub fn apply_overrides(cfg: &mut Config, saved: &HashMap<String, Value>) {
     if let Some(runtime_val) = saved.get("runtime") {
         if let Ok(patch) = serde_json::from_value::<SettingsPatch>(runtime_val.clone()) {
             patch.apply_to(cfg);
         }
     }
+    clamp_hysteresis(cfg);
 }
 
 pub fn mask_database_url(url: &str) -> String {
@@ -253,6 +272,21 @@ pub fn view_from_config(cfg: &Config, detected_max_ctx: Option<usize>) -> Value 
     })
 }
 
+/// Hysteresis invariant: once both thresholds are enabled, the low watermark
+/// must stay strictly below the activation watermark. Returning a `BadRequest`
+/// keeps an inverted configuration from ever reaching PostgreSQL or the live
+/// `Config`.
+pub fn validate_hysteresis(cfg: &Config) -> Result<(), GatewayError> {
+    let activate = cfg.refold.activate_pct;
+    let low = cfg.refold.target_low_pct;
+    if activate > 0.0 && low > 0.0 && low >= activate {
+        return Err(GatewayError::bad_request(format!(
+            "target_low_pct ({low:.2}) must be strictly less than activate_pct ({activate:.2})"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn persist_and_apply(gw: &Gateway, patch: SettingsPatch) -> Result<Config, GatewayError> {
     let mut merged = store::load_gateway_settings(&gw.pool)
         .await
@@ -268,11 +302,60 @@ pub async fn persist_and_apply(gw: &Gateway, patch: SettingsPatch) -> Result<Con
             }
         }
     }
-    store::save_gateway_setting(&gw.pool, "runtime", &Value::Object(merged)).await?;
 
     let mut next_cfg = (*gw.config()).clone();
     patch.apply_to(&mut next_cfg);
+    validate_hysteresis(&next_cfg)?;
+
+    store::save_gateway_setting(&gw.pool, "runtime", &Value::Object(merged)).await?;
     gw.apply_config(next_cfg.clone())?;
     let _ = gw.reconcile_embed_space().await;
     Ok(next_cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_clamp_repairs_an_inverted_hysteresis_pair() {
+        let mut cfg = Config::default();
+        cfg.refold.activate_pct = 0.2;
+        cfg.refold.target_low_pct = 0.9;
+        clamp_hysteresis(&mut cfg);
+        assert!(cfg.refold.target_low_pct < cfg.refold.activate_pct);
+        assert!(cfg.refold.target_low_pct > 0.0);
+    }
+
+    #[test]
+    fn startup_clamp_keeps_tiny_activation_windows_valid() {
+        let mut cfg = Config::default();
+        cfg.refold.activate_pct = 0.01;
+        cfg.refold.target_low_pct = 0.9;
+        clamp_hysteresis(&mut cfg);
+        assert!(cfg.refold.target_low_pct < cfg.refold.activate_pct);
+    }
+
+    #[test]
+    fn startup_clamp_leaves_valid_and_disabled_pairs_untouched() {
+        let mut cfg = Config::default();
+        cfg.refold.activate_pct = 0.45;
+        cfg.refold.target_low_pct = 0.25;
+        clamp_hysteresis(&mut cfg);
+        assert_eq!(cfg.refold.target_low_pct, 0.25);
+
+        cfg.refold.target_low_pct = 0.0;
+        clamp_hysteresis(&mut cfg);
+        assert_eq!(cfg.refold.target_low_pct, 0.0);
+    }
+
+    #[test]
+    fn api_validation_still_rejects_inverted_pairs() {
+        let mut cfg = Config::default();
+        cfg.refold.activate_pct = 0.15;
+        cfg.refold.target_low_pct = 0.25;
+        assert!(validate_hysteresis(&cfg).is_err());
+        cfg.refold.target_low_pct = 0.10;
+        assert!(validate_hysteresis(&cfg).is_ok());
+    }
 }

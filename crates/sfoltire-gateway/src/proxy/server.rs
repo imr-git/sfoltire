@@ -11,6 +11,7 @@
 //!   system can be exercised and benchmarked without an MCP client.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -27,7 +28,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
-use sfoltire_core::{strip_hanzi, SemanticLoop};
+use sfoltire_core::{strip_hanzi, LexicalLoop, SemanticLoop};
 
 use crate::db::introspect;
 use crate::db::models::{NewFact, TruthAnswer};
@@ -70,7 +71,10 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/db/reset", post(reset_db))
         .route("/v1/activity", get(activity_get))
         .route("/v1/runtime", get(runtime_info))
-        .route("/v1/settings", get(settings_get).post(settings_post))
+        .route(
+            "/v1/settings",
+            get(settings_get).post(settings_post).put(settings_post),
+        )
         .route("/v1/settings/test", post(settings_test))
         .route("/v1/sessions", get(list_sessions).post(create_session))
         .route("/v1/sessions/clear", post(clear_sessions))
@@ -1219,6 +1223,13 @@ async fn chat_completions(
     if body.get("messages").and_then(|m| m.as_array()).is_none() {
         return Err(GatewayError::bad_request("messages must be an array"));
     }
+    let started = Instant::now();
+    let messages_slice = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let system_hash = crate::service::system_prompt_hash(messages_slice);
     let explicit_project = header(&headers, "x-sfoltire-project");
     let (project, project_explicit_or_matched) = gw
         .resolve_request_project(
@@ -1266,7 +1277,8 @@ async fn chat_completions(
         gw.ensure_session_with_id(affinity_id, &project, &model)
             .await?
     } else {
-        gw.ensure_session(&project, &model).await?
+        gw.ensure_session_with_hash(&project, &model, system_hash.as_deref())
+            .await?
     };
     if session.project != project
         && (project_explicit_or_matched
@@ -1381,13 +1393,143 @@ async fn chat_completions(
             "refold pruned history"
         );
     }
+    // Estimate from the *pruned* prompt: the raw body may still carry history
+    // that ReFold is about to fold away, which would inflate the fallback by
+    // tens of thousands of tokens.
+    let estimated_prompt_tokens = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .map(|msgs| crate::service::estimate_messages_prompt_chars(msgs) / 3)
+        .unwrap_or(0);
 
-    let upstream = gw
-        .http
-        .post(gw.config().chat_completions_url())
-        .json(&body)
-        .send()
-        .await?;
+    let mut upstream_fut = Box::pin(
+        gw.http
+            .post(gw.config().chat_completions_url())
+            .json(&body)
+            .send(),
+    );
+
+    if stream {
+        // Milliseconds so tests can exercise the slow-prefill path; production
+        // default stays 15 s.
+        let preopen_wait = Duration::from_millis(gw.config().sse_keepalive_ms.max(1));
+        match tokio::time::timeout(preopen_wait, upstream_fut.as_mut()).await {
+            Ok(result) => {
+                let upstream = result?;
+                let status = upstream.status();
+                if !status.is_success() {
+                    let text = upstream.text().await.unwrap_or_default();
+                    return Err(GatewayError::Upstream {
+                        status: status.as_u16(),
+                        body: text,
+                    });
+                }
+                return stream_response(
+                    gw,
+                    upstream,
+                    session.id,
+                    body,
+                    user_text,
+                    req_guard,
+                    StreamClock {
+                        started,
+                        estimated_prompt_tokens,
+                    },
+                )
+                .await;
+            }
+            Err(_) => {
+                // Slow CPU prefill: answer the SSE request immediately and keep
+                // the client alive with protocol-legal comments until the first
+                // upstream bytes arrive.
+                let (keep_tx, mut keep_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
+                let bg = gw.clone();
+                let bg_body = body.clone();
+                let bg_user = user_text.clone();
+                let bg_session = session.id;
+                let bg_model = model.clone();
+                let bg_keepalive = preopen_wait;
+                tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(bg_keepalive);
+                    ticker.tick().await;
+                    let upstream = loop {
+                        tokio::select! {
+                            biased;
+                            _ = keep_tx.closed() => return,
+                            result = &mut upstream_fut => break result,
+                            _ = ticker.tick() => {
+                                if keep_tx
+                                    .send(bytes::Bytes::from_static(b": ping\n\n"))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    };
+                    let upstream = match upstream {
+                        Ok(response) if response.status().is_success() => response,
+                        Ok(response) => {
+                            let status = response.status();
+                            let text = response.text().await.unwrap_or_default();
+                            tracing::warn!(%status, body = %text, "slow upstream rejected the request");
+                            let _ = keep_tx
+                                .send(synthetic_sse_error(
+                                    &bg_model,
+                                    &format!("upstream returned HTTP {status}: {text}"),
+                                ))
+                                .await;
+                            return;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "slow upstream request failed");
+                            let _ = keep_tx
+                                .send(synthetic_sse_error(&bg_model, &error.to_string()))
+                                .await;
+                            return;
+                        }
+                    };
+                    match stream_response(
+                        bg,
+                        upstream,
+                        bg_session,
+                        bg_body,
+                        bg_user,
+                        req_guard,
+                        StreamClock {
+                            started,
+                            estimated_prompt_tokens,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(response) => {
+                            let mut data = response.into_body().into_data_stream();
+                            while let Some(Ok(chunk)) = data.next().await {
+                                if keep_tx.send(chunk).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "slow upstream stream failed");
+                            let _ = keep_tx
+                                .send(synthetic_sse_error(&bg_model, &error.to_string()))
+                                .await;
+                        }
+                    }
+                });
+                let body = Body::from_stream(
+                    futures_util::stream::poll_fn(move |cx| keep_rx.poll_recv(cx))
+                        .map(Ok::<_, std::io::Error>),
+                );
+                return sse_response("text/event-stream; charset=utf-8".to_string(), body);
+            }
+        }
+    }
+
+    let upstream = upstream_fut.await?;
     let status = upstream.status();
 
     if !status.is_success() {
@@ -1398,9 +1540,7 @@ async fn chat_completions(
         });
     }
 
-    if stream {
-        stream_response(gw, upstream, session.id, body, user_text, req_guard).await
-    } else {
+    {
         let mut value: Value = upstream.json().await?;
         if gw.config().length_rescue {
             req_guard.set_phase("length_rescue");
@@ -1477,6 +1617,13 @@ fn strip_hanzi_from_choices(value: &mut Value) {
     }
 }
 
+/// Request start + prompt size needed by the SSE usage fallback.
+#[derive(Clone, Copy)]
+struct StreamClock {
+    started: Instant,
+    estimated_prompt_tokens: usize,
+}
+
 async fn stream_response(
     gw: Gateway,
     upstream: reqwest::Response,
@@ -1484,41 +1631,15 @@ async fn stream_response(
     request: Value,
     user_text: String,
     req_guard: crate::activity::RequestGuard,
+    clock: StreamClock,
 ) -> Result<Response, GatewayError> {
-    let content_type = content_type(&upstream);
-    let cfg = gw.config();
-
-    // Supervise SSE streams whenever semantic loop-break or streaming
-    // `length_rescue` is active; otherwise fall back to zero-overhead teeing.
-    if cfg.length_rescue || (cfg.loop_break && gw.embed_client().is_some()) {
-        return stream_supervised(gw, upstream, session_id, request, user_text, req_guard).await;
-    }
-
-    let fallback_model = request
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
-    let gateway = gw.clone();
-    tokio::spawn(async move {
-        let _active = req_guard;
-        let mut telemetry = SseTelemetry::new();
-        while let Some(chunk) = rx.recv().await {
-            telemetry.feed(&chunk);
-        }
-        record_stream(gateway, session_id, telemetry, fallback_model).await;
-    });
-
-    let body = Body::from_stream(upstream.bytes_stream().map(move |item| {
-        item.inspect(|chunk| {
-            let _ = tx.try_send(chunk.clone());
-        })
-        .map_err(std::io::Error::other)
-    }));
-
-    sse_response(content_type, body)
+    // Every SSE stream is supervised: the idle watchdog and the terminal-chunk
+    // invariant must hold even when rescue and loop-break are disabled. The
+    // supervisor forwards chunks unchanged, so passthrough stays byte-for-byte.
+    stream_supervised(
+        gw, upstream, session_id, request, user_text, req_guard, clock,
+    )
+    .await
 }
 
 /// Filter SSE chunks to intercept a blank `finish_reason == "length"` event
@@ -1530,9 +1651,6 @@ fn split_blank_length_sse(
     already_has_visible: bool,
     already_intercepted: bool,
 ) -> (Vec<u8>, bool, Vec<u8>) {
-    if already_has_visible && pending.is_empty() && !already_intercepted {
-        return (incoming.to_vec(), false, Vec::new());
-    }
     pending.extend_from_slice(incoming);
     let mut forward_now = Vec::new();
     let mut held = Vec::new();
@@ -1588,10 +1706,108 @@ fn split_blank_length_sse(
     (forward_now, intercepted, held)
 }
 
+/// Build the OpenAI SSE terminator for a stream that ended prematurely.
+///
+/// `finish_reason` is always `"length"`, never `"stop"`: clients must know the
+/// answer was truncated instead of completed. OpenCode and the Vercel AI SDK
+/// reject a stream that closes on `[DONE]` without a preceding finish reason.
+fn synthetic_length_terminator(model: &str) -> bytes::Bytes {
+    let mut wire = synthetic_length_chunk(model).to_vec();
+    wire.extend_from_slice(b"data: [DONE]\n\n");
+    bytes::Bytes::from(wire)
+}
+
+/// The finish-reason event alone, for insertion immediately before an existing
+/// `[DONE]` sentinel (sending the full terminator there would duplicate it).
+fn synthetic_length_chunk(model: &str) -> bytes::Bytes {
+    let chunk = json!({
+        "id": "chatcmpl-sfoltire-truncated",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": model,
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "length" }],
+    });
+    bytes::Bytes::from(format!("data: {chunk}\n\n"))
+}
+
+/// Structured OpenAI-style error for a stream that was already opened with
+/// keepalive comments before the upstream failed. Never fabricate a
+/// `finish_reason: "length"` here: the answer was not truncated, it never
+/// started, and clients would record a bogus empty assistant turn.
+fn synthetic_sse_error(model: &str, message: &str) -> bytes::Bytes {
+    let error = json!({
+        "error": {
+            "message": message,
+            "type": "upstream_error",
+            "param": null,
+            "code": "upstream_error",
+            "model": model,
+        }
+    });
+    let mut wire = format!("data: {error}\n\n").into_bytes();
+    wire.extend_from_slice(b"data: [DONE]\n\n");
+    bytes::Bytes::from(wire)
+}
+
+/// Guarantee a valid terminal chunk + `[DONE]` on every supervised stream.
+/// Telemetry is fed too, so the persisted turn reflects what the client saw.
+async fn ensure_terminal(
+    tx: &tokio::sync::mpsc::Sender<bytes::Bytes>,
+    telemetry: &mut SseTelemetry,
+    model: &str,
+) {
+    if telemetry.saw_done() && telemetry.finish_reason().is_some() {
+        // Upstream already closed the SSE protocol cleanly; byte-for-byte
+        // passthrough must not be perturbed.
+        return;
+    }
+    if telemetry.finish_reason().is_none() {
+        let terminal = synthetic_length_terminator(model);
+        telemetry.feed(&terminal);
+        let _ = tx.send(terminal).await;
+        return;
+    }
+    let done = bytes::Bytes::from_static(b"data: [DONE]\n\n");
+    telemetry.feed(&done);
+    let _ = tx.send(done).await;
+}
+
+/// An upstream may close with `data: [DONE]` but no `finish_reason` (broken
+/// Ollama/LM Studio protocol). Insert the synthetic terminator *before* that
+/// sentinel so clients never see a stream that ends without a finish reason.
+fn prepend_missing_finish(wire: Vec<u8>, telemetry: &mut SseTelemetry, model: &str) -> Vec<u8> {
+    if !telemetry.saw_done() || telemetry.finish_reason().is_some() {
+        return wire;
+    }
+    const DONE: &[u8] = b"[DONE]";
+    let Some(hit) = wire.windows(DONE.len()).position(|w| w == DONE) else {
+        return wire;
+    };
+    // Insert at the beginning of the `[DONE]` line, accepting `data:[DONE]` as
+    // well as the canonical `data: [DONE]`.
+    let pos = wire[..hit]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let chunk = synthetic_length_chunk(model);
+    telemetry.feed(&chunk);
+    let chunk = chunk.to_vec();
+    let mut merged = Vec::with_capacity(wire.len() + chunk.len());
+    merged.extend_from_slice(&wire[..pos]);
+    merged.extend_from_slice(&chunk);
+    merged.extend_from_slice(&wire[pos..]);
+    merged
+}
+
 /// Unified streaming supervisor:
-/// 1. Streaming Semantic Loop Break (when `loop_break` + embedder enabled).
-/// 2. Streaming Length Rescue (when `length_rescue` enabled and upstream hits
+/// 1. Tier-1 pure-Rust lexical/shingle loop detection and a reasoning ceiling.
+/// 2. Tier-2 semantic loop detection on separate hosts, with lexical fallback
+///    once the embedder fails twice.
+/// 3. Streaming Length Rescue (when `length_rescue` enabled and upstream hits
 ///    `finish_reason == "length"` inside `<think>` with 0 visible output).
+/// 4. Per-chunk idle watchdog and a synthetic `"length"` terminator on any
+///    premature upstream EOF.
 async fn stream_supervised(
     gw: Gateway,
     upstream: reqwest::Response,
@@ -1599,6 +1815,7 @@ async fn stream_supervised(
     request: Value,
     user_text: String,
     req_guard: crate::activity::RequestGuard,
+    clock: StreamClock,
 ) -> Result<Response, GatewayError> {
     let content_type = content_type(&upstream);
     let fallback_model = request
@@ -1606,16 +1823,22 @@ async fn stream_supervised(
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
+    let terminal_model = fallback_model.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
     tokio::spawn(async move {
         let active_guard = req_guard;
         let cfg = gw.config().clone();
         let embed = gw.embed_client().clone();
         let mut telemetry = SseTelemetry::new();
+        telemetry.set_request_start(clock.started);
+        telemetry.set_estimated_prompt_tokens(clock.estimated_prompt_tokens);
+        let mut reasoning_chars = 0usize;
         let mut tracker = ReasoningTracker::new(900);
         let mut detector = SemanticLoop::new(cfg.loop_break_cosine);
+        let mut lexical = LexicalLoop::new(0.72);
         let mut embeddings: Vec<Option<Vec<f32>>> = Vec::new();
         let mut failures = 0u32;
+        let mut fallback_logged = false;
         let mut loop_triggered = false;
         let mut length_intercepted = false;
         let mut sse_pending: Vec<u8> = Vec::new();
@@ -1623,30 +1846,84 @@ async fn stream_supervised(
         let mut client_gone = false;
         let mut stream = upstream.bytes_stream();
 
+        // One Ollama / LM Studio server on a single host:port cannot serve
+        // embeddings mid-stream without contending with generation. Skip Tier-2
+        // entirely there; Tier 1 + the reasoning ceiling cover those setups.
+        let same_host =
+            cfg.loop_break && crate::config::same_host_port(&cfg.embed_url, &cfg.upstream_url);
+        if same_host {
+            tracing::info!(
+                "loop break: embedder and upstream share host:port; using Tier-1 lexical detector and reasoning ceiling only"
+            );
+        }
+        let idle = (cfg.stream_idle_timeout_secs > 0)
+            .then(|| Duration::from_secs(cfg.stream_idle_timeout_secs));
+        let idle_hit = AtomicBool::new(false);
+
         loop {
-            let chunk = tokio::select! {
+            let item = tokio::select! {
                 biased;
                 _ = tx.closed() => {
                     client_gone = true;
                     break;
                 }
-                item = stream.next() => {
-                    let Some(item) = item else { break; };
-                    let Ok(chunk) = item else { break; };
-                    chunk
-                }
+                next = async {
+                    match idle {
+                        Some(limit) => match tokio::time::timeout(limit, stream.next()).await {
+                            Ok(item) => item,
+                            Err(_) => {
+                                idle_hit.store(true, Ordering::Relaxed);
+                                None
+                            }
+                        },
+                        None => stream.next().await,
+                    }
+                } => next,
             };
+            let Some(item) = item else {
+                break;
+            };
+            let Ok(chunk) = item else {
+                break;
+            };
+
             let had_visible = telemetry.has_visible_or_tool_output();
             telemetry.feed(&chunk);
+            reasoning_chars = telemetry.reasoning_chars();
 
-            // Once visible content starts, or the embedder has failed twice,
-            // the loop detector can no longer fire: skip embedding paragraphs.
-            if cfg.loop_break && !tracker.saw_content() && failures < 2 {
-                let paragraphs = tracker.feed(&chunk);
+            let paragraphs = if cfg.loop_break && !tracker.saw_content() {
+                tracker.feed(&chunk)
+            } else {
+                Vec::new()
+            };
+
+            // Tier 1: zero-dependency lexical/shingle detection. No network,
+            // no timeout, so it also runs when the embedder is skipped/failed.
+            if cfg.loop_break {
+                for paragraph in &paragraphs {
+                    if lexical.push(paragraph) {
+                        loop_triggered = true;
+                        break;
+                    }
+                }
+            }
+
+            // Runaway-reasoning ceiling: a small model in thinking=high without
+            // a client max_tokens must not spin forever before answering.
+            if cfg.loop_break
+                && cfg.loop_max_reasoning_chars > 0
+                && reasoning_chars >= cfg.loop_max_reasoning_chars
+            {
+                loop_triggered = true;
+            }
+
+            // Tier 2: semantic embeddings only on separate hosts, while the
+            // embedder is healthy and no visible content has been emitted.
+            if cfg.loop_break && !same_host && !tracker.saw_content() && failures < 2 {
                 if let Some(embedder) = &embed {
                     for paragraph in paragraphs {
                         match tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
+                            Duration::from_secs(2),
                             embedder.embed_documents(std::slice::from_ref(&paragraph)),
                         )
                         .await
@@ -1677,12 +1954,18 @@ async fn stream_supervised(
                     }
                 }
             }
+            if failures >= 2 && !fallback_logged {
+                fallback_logged = true;
+                tracing::info!(
+                    "loop break: embedder failed twice; falling back to Tier-1 lexical detection"
+                );
+            }
 
-            let out_bytes = if cfg.length_rescue {
+            let raw_out = {
                 let (fwd, intercepted_now, held) = split_blank_length_sse(
                     &mut sse_pending,
                     &chunk,
-                    had_visible || telemetry.has_visible_or_tool_output(),
+                    !cfg.length_rescue || had_visible || telemetry.has_visible_or_tool_output(),
                     length_intercepted,
                 );
                 if intercepted_now {
@@ -1692,10 +1975,9 @@ async fn stream_supervised(
                     held_length_lines.extend_from_slice(&held);
                 }
                 fwd
-            } else {
-                chunk.to_vec()
             };
 
+            let out_bytes = prepend_missing_finish(raw_out, &mut telemetry, &terminal_model);
             if !out_bytes.is_empty() && !send_or_closed(&tx, bytes::Bytes::from(out_bytes)).await {
                 client_gone = true;
                 break;
@@ -1709,16 +1991,29 @@ async fn stream_supervised(
             if length_intercepted {
                 held_length_lines.extend_from_slice(&sse_pending);
             } else {
-                let _ =
-                    send_or_closed(&tx, bytes::Bytes::from(std::mem::take(&mut sse_pending))).await;
+                let tail = prepend_missing_finish(
+                    std::mem::take(&mut sse_pending),
+                    &mut telemetry,
+                    &terminal_model,
+                );
+                let _ = send_or_closed(&tx, bytes::Bytes::from(tail)).await;
             }
         }
 
+        // An upstream that closes (or stalls past the idle watchdog) without a
+        // finish_reason or `[DONE]` is premature. Reasoning with zero visible
+        // output is recoverable via length_rescue; everything else is truncated.
+        let premature = !client_gone
+            && !loop_triggered
+            && !telemetry.saw_done()
+            && telemetry.finish_reason().is_none();
         let need_length_rescue = !loop_triggered
             && cfg.length_rescue
             && !client_gone
             && !telemetry.has_visible_or_tool_output()
-            && (length_intercepted || telemetry.finish_reason() == Some("length"))
+            && (length_intercepted
+                || telemetry.finish_reason() == Some("length")
+                || (premature && reasoning_chars > 0))
             && !telemetry.reasoning_text().trim().is_empty();
 
         if loop_triggered && !client_gone && !telemetry.saw_done() && !tx.is_closed() {
@@ -1727,10 +2022,11 @@ async fn stream_supervised(
                 Some(plan) => {
                     tracing::info!(
                         session = %session_id,
-                        similarity = ?detector.last_similarity(),
+                        semantic_similarity = ?detector.last_similarity(),
+                        lexical_similarity = ?lexical.last_similarity(),
                         think_tokens = tracker.think_tokens(),
                         plan_chars = plan.len(),
-                        "semantic loop detected; synthesising the final answer"
+                        "loop detected; synthesising the final answer"
                     );
                     telemetry.reset_line_buffer();
                     match continue_after_loop(
@@ -1745,22 +2041,16 @@ async fn stream_supervised(
                     {
                         Ok(()) if telemetry.saw_done() => {}
                         Ok(()) => {
-                            let _ = tx
-                                .send(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
-                                .await;
+                            ensure_terminal(&tx, &mut telemetry, &terminal_model).await;
                         }
                         Err(error) => {
                             tracing::warn!(%error, "loop break continuation failed");
-                            let _ = tx
-                                .send(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
-                                .await;
+                            ensure_terminal(&tx, &mut telemetry, &terminal_model).await;
                         }
                     }
                 }
                 None => {
-                    let _ = tx
-                        .send(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
-                        .await;
+                    ensure_terminal(&tx, &mut telemetry, &terminal_model).await;
                 }
             }
         } else if need_length_rescue && !tx.is_closed() {
@@ -1778,8 +2068,9 @@ async fn stream_supervised(
             .await;
             tracing::info!(
                 session = %session_id,
-                reasoning_chars = telemetry.reasoning_text().len(),
+                reasoning_chars,
                 plan_chars = plan.len(),
+                premature,
                 "streaming length_rescue: recovering blank finish_reason=length"
             );
             telemetry.clear_finish_for_continuation();
@@ -1790,23 +2081,33 @@ async fn stream_supervised(
             {
                 Ok(()) if telemetry.saw_done() => {}
                 Ok(()) => {
-                    let _ = tx
-                        .send(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
-                        .await;
+                    ensure_terminal(&tx, &mut telemetry, &terminal_model).await;
                 }
                 Err(error) => {
                     tracing::warn!(%error, "streaming length rescue continuation failed");
                     if !held_length_lines.is_empty() {
                         let _ = tx.send(bytes::Bytes::from(held_length_lines)).await;
-                    } else {
-                        let _ = tx
-                            .send(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
-                            .await;
                     }
+                    ensure_terminal(&tx, &mut telemetry, &terminal_model).await;
                 }
             }
+        } else if premature && !client_gone {
+            tracing::warn!(
+                session = %session_id,
+                reasoning_chars,
+                visible = telemetry.has_visible_or_tool_output(),
+                idle_timeout = idle_hit.load(Ordering::Relaxed),
+                "upstream SSE ended without finish_reason/[DONE]; emitting synthetic length terminator"
+            );
+            ensure_terminal(&tx, &mut telemetry, &terminal_model).await;
         } else if length_intercepted && !held_length_lines.is_empty() && !client_gone {
             let _ = tx.send(bytes::Bytes::from(held_length_lines)).await;
+        }
+
+        // Final invariant: no supervised stream may close without a terminal
+        // chunk and `[DONE]`, even if a continuation stopped early.
+        if !client_gone {
+            ensure_terminal(&tx, &mut telemetry, &terminal_model).await;
         }
 
         record_stream(gw, session_id, telemetry, fallback_model).await;
@@ -2221,4 +2522,55 @@ async fn index_project(
 #[allow(dead_code)]
 fn empty_usage() -> UsageReport {
     UsageReport::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_chunk_clean_stream_is_passthrough() {
+        let mut tel = SseTelemetry::new();
+        let wire = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        tel.feed(wire.as_bytes());
+        let mut pending = Vec::new();
+        let (out, intercepted, held) =
+            split_blank_length_sse(&mut pending, wire.as_bytes(), false, false);
+        assert!(!intercepted && held.is_empty());
+        let merged = prepend_missing_finish(out, &mut tel, "qwen4");
+        assert_eq!(merged, wire.as_bytes());
+        assert_eq!(
+            String::from_utf8_lossy(&merged).matches("[DONE]").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn split_done_without_finish_gets_terminator_before_it() {
+        let mut tel = SseTelemetry::new();
+        let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DON";
+        let second = b"E]\n\n";
+        tel.feed(first);
+        tel.feed(second);
+
+        let mut pending = Vec::new();
+        let (out1, _, _) = split_blank_length_sse(&mut pending, first, false, false);
+        let (out2, _, _) = split_blank_length_sse(&mut pending, second, false, false);
+        assert!(pending.is_empty());
+        let mut wire = out1;
+        wire.extend_from_slice(&out2);
+        let merged = prepend_missing_finish(wire, &mut tel, "qwen4");
+        let text = String::from_utf8(merged).unwrap();
+        let finish = text
+            .find("\"finish_reason\":\"length\"")
+            .expect("no terminator");
+        let done = text.find("data: [DONE]").expect("no [DONE]");
+        assert!(finish < done, "terminator must precede [DONE]: {text}");
+        assert_eq!(text.matches("[DONE]").count(), 1);
+        assert_eq!(text.matches("\"finish_reason\"").count(), 1);
+    }
 }

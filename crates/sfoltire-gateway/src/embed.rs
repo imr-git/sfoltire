@@ -890,10 +890,12 @@ pub fn spawn_embed_worker(
     pool: PgPool,
     client: Arc<std::sync::RwLock<Option<EmbedClient>>>,
     capacity: usize,
+    activity: crate::activity::ActivityRegistry,
+    runtime: Arc<std::sync::RwLock<Arc<Config>>>,
 ) -> mpsc::Sender<EmbedJob> {
     let (tx, rx) = mpsc::channel::<EmbedJob>(capacity);
     tokio::spawn(async move {
-        embed_worker_loop(pool, client, rx).await;
+        embed_worker_loop(pool, client, rx, activity, runtime).await;
     });
     tx
 }
@@ -902,6 +904,8 @@ async fn embed_worker_loop(
     pool: PgPool,
     client_slot: Arc<std::sync::RwLock<Option<EmbedClient>>>,
     mut rx: mpsc::Receiver<EmbedJob>,
+    activity: crate::activity::ActivityRegistry,
+    runtime: Arc<std::sync::RwLock<Arc<Config>>>,
 ) {
     let batch_size = 16;
     while let Some(first) = rx.recv().await {
@@ -916,6 +920,29 @@ async fn embed_worker_loop(
         let Some(client) = active_client else {
             continue;
         };
+        // One Ollama / LM Studio process serves both LLM and embeddings: a
+        // background batch must not steal CPU from the user's next turn. The
+        // setting is read live so a Settings-UI change applies immediately.
+        let live = runtime.read().ok().map(|g| Arc::clone(&g));
+        if let Some(cfg) = live {
+            let defer_secs = cfg.embed_defer_secs;
+            if defer_secs > 0 && crate::config::same_host_port(&cfg.embed_url, &cfg.upstream_url) {
+                let limit = Duration::from_secs(defer_secs);
+                let mut waited = Duration::ZERO;
+                let mut logged = false;
+                while activity.active_request_count() > 0 && waited < limit {
+                    if !logged {
+                        logged = true;
+                        tracing::debug!(
+                            defer_secs,
+                            "embedding batch deferred while an LLM request is active"
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    waited += Duration::from_millis(250);
+                }
+            }
+        }
         if let Err(e) = embed_batch(&pool, &client, &jobs).await {
             tracing::warn!(error = %e, count = jobs.len(), "embedding batch failed; retrying once");
             tokio::time::sleep(Duration::from_millis(400)).await;
