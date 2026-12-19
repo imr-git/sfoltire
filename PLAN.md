@@ -25,7 +25,7 @@
    - Chunker híbrido Small-to-Big: código con `tree-sitter` (`<= 1200` chars, evitando duplicar símbolos en `file_mem_id` cuando el archivo ya emitió bloques con `symbol != ''` y sub-chunqueando completo si el AST dio `0` símbolos); prosa/logs/tool en ventanas `450–600` chars (~20% overlap, cortes en `\n\n` → `\n` → oración → espacio → límite UTF-8 válido) con prefijo `{path}\n{symbol}\n`; tope determinista `MAX_CHUNKS_PER_BLOCK = 32` (`4` cabeza + `4` cola + prioridad `is_error_signal_line` + stride uniforme).
    - `memory_blocks.embedding` mantenido como shim de centroide L2-normalizado de compatibilidad; `upsert_memory_blocks` idempotente (`IS DISTINCT FROM` sobre `content_sha256`); reemplazo transaccional `DELETE` + `INSERT UNNEST`; invalidación atómica en `sync_embed_space_signature`; limpieza explícita en `clear_project`, `delete_project_cascade` y `reset_all_tables`; backfill reanudable en batches HTTP (`16–32` bloques por lote vía `embed_documents`) respetando `embed_defer_secs`.
 
-3. - [ ] **Commit 3** — **Retrieval HNSW max-chunk en CTE de 2 etapas y snippets guiados por span**
+3. - [x] **Commit 3** — **Retrieval HNSW max-chunk en CTE de 2 etapas y snippets guiados por span**
    - CTE de 2 etapas sobre `memory_block_chunks` sin `DISTINCT ON` dentro del scan HNSW interno (`ORDER BY c.embedding <=> $2::halfvec ASC LIMIT $chunk_limit` → `DISTINCT ON (block_id)` → `ORDER BY score DESC LIMIT $cand`), con `chunk_limit = (cand * 4).clamp((top_k * 16).max(64), 1000)`, `SET LOCAL hnsw.ef_search = LEAST(1000, GREATEST(64, cfg.hnsw_ef_search, chunk_limit))` y `SET LOCAL hnsw.iterative_scan = relaxed_order`.
    - **Dos ramas SQL explícitas sin `OR`** para preservar el `Index Scan` HNSW:
      - *Rama global (`project == "*"`):* consulta sin predicado `WHERE c.project`, escaneando el índice HNSW directamente.
@@ -34,7 +34,7 @@
 
 4. - [ ] **Commit 4** — **Calibración de Rama B por familia, default MCP `exclude_session_folds: false` y bypass `recall_memory`**
    - Umbrales de sesión por `EmbedModelFamily` (`InstructQueryOnly`: `0.46` con `n >= 4` + `sim >= median + 0.06`, `0.48` con `n < 4`; `Asymmetric`: `0.52`/`0.54`; `Symmetric`: `0.58`), override `SFOLTIRE_SEMANTIC_RECALL_MIN_SIM` y `tracing::debug!`.
-   - Corrección de asimetría MCP/REST en `search_hybrid` (`exclude_session_folds` a `false` por defecto excluyendo solo `think` salvo pedido explícito), exposición de span ganador y bypass explícito de ReFold sobre salidas de `recall_memory`.
+   - Constante compartida `DEFAULT_EXCLUDE_SESSION_FOLDS = false` para unificar MCP y REST en `search_hybrid` (excluyendo solo `think` salvo pedido explícito), exposición del span ganador (`chunk_line_start`/`chunk_line_end` o `line_start`/`line_end`) en la respuesta MCP `search_hybrid`, test de regresión garantizando paridad de defaults entre MCP y REST, y bypass explícito de ReFold sobre salidas de `recall_memory`.
 
 5. - [ ] **Commit 5** — **Watermarks relativos al prefijo fijo, extracción de `prune_chat_request_session` y persist-before-mutate**
    - `compute_watermark_tokens(max_ctx, reserve_output, fixed_prefix, pct)` aplicado tanto a `activate_pct` como a `target_low_pct` (contabilizando `system` + `tools` en solo lectura).

@@ -2818,7 +2818,37 @@ fn is_cjk_char(c: char) -> bool {
     matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF)
 }
 
-fn extract_query_terms_utf8(query: &str) -> Vec<String> {
+fn is_query_stopword(term: &str) -> bool {
+    matches!(
+        term,
+        // English high-frequency functional stopwords (>= 3 chars)
+        "the" | "and" | "for" | "are" | "but" | "not" | "you" | "all" | "can" | "had"
+            | "her" | "was" | "one" | "our" | "out" | "has" | "his" | "how" | "its"
+            | "may" | "now" | "see" | "she" | "two" | "way" | "who" | "did" | "him"
+            | "old" | "too" | "any" | "been" | "from" | "have" | "into" | "more"
+            | "most" | "much" | "must" | "only" | "over" | "said" | "same" | "some"
+            | "such" | "than" | "that" | "them" | "then" | "they" | "this" | "very"
+            | "what" | "when" | "will" | "with" | "does" | "were" | "your" | "about"
+            | "after" | "again" | "being" | "could" | "every" | "first" | "other"
+            | "shall" | "since" | "still" | "their" | "there" | "these" | "thing"
+            | "think" | "those" | "under" | "where" | "which" | "while" | "would"
+            | "should" | "through" | "between" | "because" | "before" | "during"
+            | "without"
+            // Spanish high-frequency functional stopwords (>= 3 chars)
+            | "que" | "los" | "las" | "del" | "por" | "con" | "una" | "uno" | "unos"
+            | "unas" | "para" | "como" | "cómo" | "pero" | "más" | "mas" | "este"
+            | "esta" | "está" | "esto" | "estos" | "estas" | "ese" | "esa" | "eso"
+            | "esos" | "esas" | "son" | "fue" | "era" | "ser" | "hay" | "sin"
+            | "sobre" | "entre" | "desde" | "hasta" | "donde" | "dónde" | "cuando"
+            | "cuándo" | "quien" | "quién" | "cual" | "cuál" | "cuales" | "cuáles"
+            | "todo" | "toda" | "todos" | "todas" | "otro" | "otra" | "otros"
+            | "otras" | "muy" | "también" | "tambien" | "porque" | "solo" | "sólo"
+            | "tiene" | "tienen" | "hacer" | "puede" | "pueden" | "había" | "habia"
+            | "están" | "estan"
+    )
+}
+
+fn extract_raw_query_terms_utf8(query: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for part in query.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
@@ -2846,9 +2876,48 @@ fn extract_query_terms_utf8(query: &str) -> Vec<String> {
     out
 }
 
+/// Extract significant query terms with EN/ES stopwords removed (no fallback).
+/// Used by disjunctive FTS fallback to require `>= 3` content-bearing terms.
+pub(crate) fn extract_query_terms_filtered(query: &str) -> Vec<String> {
+    extract_raw_query_terms_utf8(query)
+        .into_iter()
+        .filter(|t| !is_query_stopword(t))
+        .collect()
+}
+
+fn extract_query_terms_utf8(query: &str) -> Vec<String> {
+    let raw = extract_raw_query_terms_utf8(query);
+    let filtered: Vec<String> = raw
+        .iter()
+        .filter(|t| !is_query_stopword(t))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        raw
+    } else {
+        filtered
+    }
+}
+
 pub(crate) fn extract_relevant_snippet(raw: &str, query: &str, max_chars: usize) -> String {
+    extract_relevant_snippet_with_span(raw, query, max_chars, None)
+}
+
+/// Extract a query- and span-aware snippet from `raw` within `max_chars`.
+///
+/// When `preferred_span` (`Some((line_start_1based, line_end_1based))` relative
+/// to `raw`) is provided from a winning vector sub-chunk, those lines (and their
+/// `±1` neighbours when budget permits) are reserved FIRST so non-literal vector
+/// hits (`fts_score == 0`) still surface the exact needle paragraph instead of
+/// falling back to the head of the file.
+pub(crate) fn extract_relevant_snippet_with_span(
+    raw: &str,
+    query: &str,
+    max_chars: usize,
+    preferred_span: Option<(usize, usize)>,
+) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() <= max_chars {
+    if trimmed.chars().count() <= max_chars {
         return trimmed.to_string();
     }
     let tokens = extract_query_terms_utf8(query);
@@ -2893,20 +2962,60 @@ pub(crate) fn extract_relevant_snippet(raw: &str, query: &str, max_chars: usize)
             .then_with(|| a.1.cmp(&b.1))
     });
 
-    if scored.is_empty() {
+    if scored.is_empty() && preferred_span.is_none() {
         return sfoltire_core::truncate_chars(raw.trim(), max_chars).to_string();
     }
 
-    // Reserve budget for the highest-scoring centers FIRST so noisy early lines
-    // never crowd out a deep FATAL/match line when `max_chars` is tight.
+    // Reserve budget for the winning sub-chunk span FIRST (if present), then
+    // highest-scoring lexical centers, so noisy early lines never crowd out a
+    // deep needle or FATAL line when `max_chars` is tight.
     let mut selected_lines: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut used_chars = 0usize;
 
-    if !lines[0].trim().is_empty() && lines[0].len() <= 120 {
-        let h_len = format!("L1: {}", lines[0].trim_end()).len();
+    let try_insert_line = |k: usize,
+                           force_if_empty: bool,
+                           selected: &mut std::collections::BTreeSet<usize>,
+                           used: &mut usize|
+     -> bool {
+        if k >= lines.len() || selected.contains(&k) {
+            return false;
+        }
+        let line = lines[k].trim_end();
+        if line.trim().is_empty() {
+            return false;
+        }
+        let flen = format!("L{}: {}", k + 1, line).chars().count() + 1;
+        if (!selected.is_empty() || !force_if_empty) && *used + flen > max_chars {
+            return false;
+        }
+        selected.insert(k);
+        *used += flen;
+        true
+    };
+
+    if let Some((win_start, win_end)) = preferred_span {
+        let s0 = win_start
+            .saturating_sub(1)
+            .min(lines.len().saturating_sub(1));
+        let e0 = win_end
+            .saturating_sub(1)
+            .min(lines.len().saturating_sub(1))
+            .max(s0);
+        for k in s0..=e0 {
+            try_insert_line(k, true, &mut selected_lines, &mut used_chars);
+        }
+        if s0 > 0 {
+            try_insert_line(s0 - 1, false, &mut selected_lines, &mut used_chars);
+        }
+        if e0 + 1 < lines.len() {
+            try_insert_line(e0 + 1, false, &mut selected_lines, &mut used_chars);
+        }
+    }
+
+    if !lines[0].trim().is_empty() && lines[0].chars().count() <= 120 {
+        let h_len = format!("L1: {}", lines[0].trim_end()).chars().count();
         if h_len + 1 < max_chars / 3 {
-            selected_lines.insert(0);
-            used_chars += h_len + 1;
+            try_insert_line(0, false, &mut selected_lines, &mut used_chars);
         }
     }
 
@@ -2921,38 +3030,34 @@ pub(crate) fn extract_relevant_snippet(raw: &str, query: &str, max_chars: usize)
             if k_isize < 0 || k_isize >= lines.len() as isize {
                 continue;
             }
-            let k = k_isize as usize;
-            if selected_lines.contains(&k) {
-                continue;
-            }
-            let line = lines[k].trim_end();
-            if line.trim().is_empty() {
-                continue;
-            }
-            let flen = format!("L{}: {}", k + 1, line).len() + 1;
-            if !selected_lines.is_empty() && used_chars + flen > max_chars {
-                continue;
-            }
-            selected_lines.insert(k);
-            used_chars += flen;
+            try_insert_line(k_isize as usize, true, &mut selected_lines, &mut used_chars);
         }
     }
 
+    if selected_lines.is_empty() {
+        return sfoltire_core::truncate_chars(raw.trim(), max_chars).to_string();
+    }
+
     let mut out = String::new();
+    let mut out_chars = 0usize;
     for idx in selected_lines {
         let line = lines[idx].trim_end();
         if line.trim().is_empty() {
             continue;
         }
         let formatted = format!("L{}: {}", idx + 1, line);
-        if !out.is_empty() && out.len() + formatted.len() + 1 > max_chars {
+        let fchars = formatted.chars().count();
+        if !out.is_empty() && out_chars + fchars + 1 > max_chars {
             break;
         }
         if !out.is_empty() {
             out.push('\n');
+            out_chars += 1;
         }
-        out.push_str(sfoltire_core::truncate_chars(&formatted, max_chars));
-        if out.len() >= max_chars {
+        let slice = sfoltire_core::truncate_chars(&formatted, max_chars.saturating_sub(out_chars));
+        out.push_str(slice);
+        out_chars += slice.chars().count();
+        if out_chars >= max_chars {
             break;
         }
     }
@@ -3663,6 +3768,52 @@ mod tests {
         assert!(
             cjk_snip.contains("磁盘空间不足"),
             "missing CJK match: {cjk_snip}"
+        );
+    }
+
+    #[test]
+    fn extract_query_terms_filters_en_es_stopwords_with_raw_fallback() {
+        let terms = super::extract_query_terms_utf8(
+            "Which character was in the Frankfurt para los datos donde esta Yuki?",
+        );
+        assert!(!terms.iter().any(|t| t == "which"));
+        assert!(!terms.iter().any(|t| t == "the"));
+        assert!(!terms.iter().any(|t| t == "was"));
+        assert!(!terms.iter().any(|t| t == "para"));
+        assert!(!terms.iter().any(|t| t == "donde"));
+        assert!(terms.iter().any(|t| t == "frankfurt"));
+        assert!(terms.iter().any(|t| t == "yuki"));
+
+        let only_stops = super::extract_query_terms_utf8("which was the");
+        assert_eq!(only_stops, vec!["which", "was", "the"]);
+        assert!(super::extract_query_terms_filtered("which was the").is_empty());
+    }
+
+    #[test]
+    fn extract_relevant_snippet_with_span_reserves_tail_span_when_fts_is_zero() {
+        let mut lines = Vec::new();
+        for i in 1..=90 {
+            lines.push(format!(
+                "Paragraph {i:02}: which was the routine historical chronicle note with ordinary details."
+            ));
+        }
+        lines.push(
+            "Actually, Yuki lives next to the European Central Bank in a quiet riverside flat."
+                .to_string(),
+        );
+        lines.push("Final closing line of the long chapter archive.".to_string());
+        let raw = lines.join("\n");
+        assert!(raw.chars().count() > 5_500);
+
+        let snip = super::extract_relevant_snippet_with_span(
+            &raw,
+            "Which character was in the Frankfurt?",
+            700,
+            Some((91, 92)),
+        );
+        assert!(
+            snip.contains("Yuki lives next to the European Central Bank"),
+            "tail span must survive stopwords and fts==0: {snip}"
         );
     }
 

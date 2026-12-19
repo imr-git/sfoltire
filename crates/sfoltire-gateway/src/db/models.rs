@@ -327,6 +327,10 @@ pub struct SearchHit {
     pub symbol: String,
     pub line_start: i32,
     pub line_end: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_line_start: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_line_end: Option<i32>,
     pub folded_summary: String,
     pub excerpt: String,
     pub priority: f32,

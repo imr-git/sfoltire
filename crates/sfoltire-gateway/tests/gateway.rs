@@ -6440,3 +6440,407 @@ async fn chunk_cleanup_on_space_signature_change_project_delete_and_db_reset(poo
     assert_eq!(after_reset_chunks, 0);
     assert_eq!(after_reset_blocks, 0);
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn tail_non_literal_needle_ranks_first_and_extracts_exact_tail_excerpt(pool: PgPool) {
+    let project = "tail-needle-proj";
+    let query = "Which character was in the Frankfurt?";
+    let query_vec = vector_for("semantic:frankfurt-ecb-needle");
+
+    let mut chapter_003 = String::new();
+    for i in 1..=95 {
+        chapter_003.push_str(&format!(
+            "Entry {i:03}: which was the mundane travel diary log describing weather and meals.\n"
+        ));
+    }
+    let needle_offset = chapter_003.chars().count();
+    assert!(
+        needle_offset > 5_500,
+        "needle must sit beyond char 5500, got {needle_offset}"
+    );
+    chapter_003.push_str(
+        "Actually, Yuki lives next to the European Central Bank overlooking the river.\n",
+    );
+    chapter_003.push_str("Closing epilogue line of chapter three.\n");
+
+    let mut blocks = vec![block(
+        project,
+        "tool",
+        "chapters/chapter_003.txt",
+        "",
+        &chapter_003,
+        None,
+    )];
+    for idx in [1, 2, 4, 5] {
+        let mut filler = String::new();
+        for i in 1..=95 {
+            filler.push_str(&format!(
+                "Chapter {idx} entry {i:03}: which was the routine logistics archive entry.\n"
+            ));
+        }
+        blocks.push(block(
+            project,
+            "tool",
+            &format!("chapters/chapter_{idx:03}.txt"),
+            "",
+            &filler,
+            None,
+        ));
+    }
+    store::upsert_memory_blocks(&pool, &blocks).await.unwrap();
+
+    let mut encoded_batch = Vec::new();
+    let mut expected_needle_line_start = 0i32;
+    for b in &blocks {
+        let prep = sfoltire_gateway::chunking::chunk_new_block(b);
+        assert!(prep.len() >= 10, "expected >=10 chunks for {}", b.path);
+        let mut raw_vecs = Vec::with_capacity(prep.len());
+        let mut chunks = Vec::with_capacity(prep.len());
+        for c in prep {
+            let is_needle = c.embed_text.contains("European Central Bank");
+            let hv = if is_needle {
+                expected_needle_line_start = c.line_start;
+                query_vec.clone()
+            } else {
+                vector_for(&format!("{}:{}", b.mem_id, c.chunk_idx))
+            };
+            raw_vecs.push(hv.as_slice().iter().map(|x| x.to_f32()).collect::<Vec<_>>());
+            chunks.push(EncodedChunk {
+                chunk_idx: c.chunk_idx,
+                line_start: c.line_start,
+                line_end: c.line_end,
+                chunk_chars: c.chunk_chars,
+                embedding: hv,
+            });
+        }
+        let (centroid, raw_dim) = sfoltire_gateway::chunking::centroid_halfvec(&raw_vecs).unwrap();
+        encoded_batch.push(EncodedBlockChunks {
+            mem_id: b.mem_id.clone(),
+            project: b.project.clone(),
+            centroid,
+            raw_dim,
+            chunks,
+        });
+    }
+    assert!(expected_needle_line_start > 50);
+    store::replace_block_chunks_and_centroids(&pool, &encoded_batch)
+        .await
+        .unwrap();
+
+    // Project-scoped search: non-literal needle in TAIL must rank #1 with fts == None
+    // and excerpt containing the exact TAIL paragraph.
+    let params = search::SearchParams {
+        project: project.to_string(),
+        query: query.to_string(),
+        top_k: 5,
+        include_ppr: false,
+        ..search::SearchParams::default()
+    };
+    let hits = search::hybrid_search(&pool, &params, Some(&query_vec))
+        .await
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].mem_id, blocks[0].mem_id, "chapter_003 must rank #1");
+    assert!(
+        hits[0].signals.fts.is_none(),
+        "non-literal query must have fts == None, got {:?}",
+        hits[0].signals.fts
+    );
+    assert!(hits[0].signals.vector.unwrap_or(0.0) > 0.99);
+    assert_eq!(hits[0].chunk_line_start, Some(expected_needle_line_start));
+    assert!(
+        hits[0]
+            .excerpt
+            .contains("Yuki lives next to the European Central Bank"),
+        "span-guided excerpt must surface exact TAIL needle: {}",
+        hits[0].excerpt
+    );
+
+    // Global (`*`) OR-free branch must also return chapter_003 at #1.
+    let global_params = search::SearchParams {
+        project: "*".to_string(),
+        ..params
+    };
+    let global_hits = search::hybrid_search(&pool, &global_params, Some(&query_vec))
+        .await
+        .unwrap();
+    assert_eq!(global_hits[0].mem_id, blocks[0].mem_id);
+    assert!(global_hits[0]
+        .excerpt
+        .contains("Yuki lives next to the European Central Bank"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn disjunctive_fts_fallback_recovers_paraphrase_without_beating_conjunctive_match(
+    pool: PgPool,
+) {
+    // 1. Paraphrase-only project: conjunctive AND returns 0 ("city" and "near" absent),
+    //    disjunctive OR fallback (0.45x) recovers the target at Rank #1.
+    let p_only = "fts-or-only";
+    let target = block(
+        p_only,
+        "tool",
+        "chapters/chapter_003.txt",
+        "",
+        "Actually, Yuki lives next to the European Central Bank in an old district.",
+        None,
+    );
+    let noise = block(
+        p_only,
+        "tool",
+        "chapters/chapter_001.txt",
+        "",
+        "Routine harbor weather report and maritime timetable for northern ports.",
+        None,
+    );
+    store::upsert_memory_blocks(&pool, &[target.clone(), noise])
+        .await
+        .unwrap();
+
+    let paraphrase_query = "What city does Yuki live in, near the European Central Bank?";
+    let hits = search::hybrid_search(
+        &pool,
+        &search::SearchParams {
+            project: p_only.to_string(),
+            query: paraphrase_query.to_string(),
+            top_k: 5,
+            include_ppr: false,
+            ..search::SearchParams::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !hits.is_empty(),
+        "disjunctive fallback must recover paraphrase"
+    );
+    assert_eq!(hits[0].mem_id, target.mem_id);
+    assert!(hits[0].signals.fts.unwrap_or(0.0) > 0.0);
+
+    // 2. Mixed project: exact conjunctive AND match (1.0x) must strictly outrank
+    //    partial disjunctive OR fallback match (0.45x).
+    let p_mix = "fts-and-vs-or";
+    let exact = block(
+        p_mix,
+        "tool",
+        "chapters/exact.txt",
+        "",
+        "In that city, Yuki lives near the European Central Bank.",
+        None,
+    );
+    let partial = block(
+        p_mix,
+        "tool",
+        "chapters/partial.txt",
+        "",
+        "Actually, Yuki lives next to the European Central Bank.",
+        None,
+    );
+    store::upsert_memory_blocks(&pool, &[partial.clone(), exact.clone()])
+        .await
+        .unwrap();
+
+    let mix_hits = search::hybrid_search(
+        &pool,
+        &search::SearchParams {
+            project: p_mix.to_string(),
+            query: paraphrase_query.to_string(),
+            top_k: 5,
+            include_ppr: false,
+            ..search::SearchParams::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mix_hits.len(), 2);
+    assert_eq!(
+        mix_hits[0].mem_id, exact.mem_id,
+        "conjunctive 1.0x match must beat disjunctive 0.45x match"
+    );
+    assert_eq!(mix_hits[1].mem_id, partial.mem_id);
+    assert!(mix_hits[0].score > mix_hits[1].score * 1.5);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn hnsw_two_stage_cte_uses_index_scan_at_scale(pool: PgPool) {
+    // Synthesize 1,000 blocks x 8 sub-chunks = 8,000 HNSW rows in this isolated
+    // temporary DB (6,400 in `proj-scale`, 1,600 in `proj-other`) so PostgreSQL's
+    // planner exercises the real HNSW index instead of a sequential sort.
+    let total_blocks = 1_000usize;
+    let chunks_per_block = 8usize;
+
+    let mut mem_ids = Vec::with_capacity(total_blocks);
+    let mut projects = Vec::with_capacity(total_blocks);
+    let mut hashes = Vec::with_capacity(total_blocks);
+    for b in 0..total_blocks {
+        let proj = if b < 800 { "proj-scale" } else { "proj-other" };
+        mem_ids.push(format!("mem:scale{b:08}"));
+        projects.push(proj.to_string());
+        hashes.push(vec![(b % 251) as u8; 32]);
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO memory_blocks
+            (mem_id, project, source_kind, path, symbol, line_start, line_end,
+             raw_content, folded_summary, content_sha256, priority)
+        SELECT mem_id, project, 'tool', 'scale/' || mem_id || '.txt', '', 1, 80,
+               'synthetic scale block ' || mem_id, 'scale block', hash, 1.0
+        FROM UNNEST($1::text[], $2::text[], $3::bytea[]) AS t(mem_id, project, hash)
+        "#,
+    )
+    .bind(&mem_ids)
+    .bind(&projects)
+    .bind(&hashes)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Generate 32 distinct deterministic unit vectors and cycle them across chunks
+    // to keep test runtime fast while populating 8,000 real halfvec(1024) HNSW entries.
+    let basis: Vec<HalfVector> = (0..32)
+        .map(|k| vector_for(&format!("hnsw-scale-basis-{k}")))
+        .collect();
+
+    for batch_start in (0..total_blocks).step_by(200) {
+        let batch_end = (batch_start + 200).min(total_blocks);
+        let n = (batch_end - batch_start) * chunks_per_block;
+        let mut c_ids = Vec::with_capacity(n);
+        let mut c_projs = Vec::with_capacity(n);
+        let mut c_idx = Vec::with_capacity(n);
+        let mut c_ls = Vec::with_capacity(n);
+        let mut c_le = Vec::with_capacity(n);
+        let mut c_emb = Vec::with_capacity(n);
+        for b in batch_start..batch_end {
+            for ci in 0..chunks_per_block {
+                c_ids.push(mem_ids[b].clone());
+                c_projs.push(projects[b].clone());
+                c_idx.push(ci as i16);
+                c_ls.push((ci * 10 + 1) as i32);
+                c_le.push(((ci + 1) * 10) as i32);
+                c_emb.push(basis[(b * 7 + ci * 3) % basis.len()].clone());
+            }
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO memory_block_chunks
+                (block_id, project, chunk_idx, line_start, line_end, chunk_chars,
+                 is_legacy_single, embedding, embedding_dim)
+            SELECT block_id, project, chunk_idx, line_start, line_end, 520, FALSE, emb, 1024::smallint
+            FROM UNNEST($1::text[], $2::text[], $3::smallint[], $4::int[], $5::int[], $6::halfvec[])
+                 AS t(block_id, project, chunk_idx, line_start, line_end, emb)
+            "#,
+        )
+        .bind(&c_ids)
+        .bind(&c_projs)
+        .bind(&c_idx)
+        .bind(&c_ls)
+        .bind(&c_le)
+        .bind(&c_emb)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    sqlx::query("ANALYZE memory_block_chunks")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let qv = vector_for("hnsw-scale-query");
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL hnsw.ef_search = 160")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SET LOCAL plan_cache_mode = force_custom_plan")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SET LOCAL random_page_cost = 1.1")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let scoped_plan: Vec<String> = sqlx::query_scalar(
+        r#"
+        EXPLAIN (ANALYZE, BUFFERS)
+        WITH top_chunks AS MATERIALIZED (
+            SELECT c.block_id, c.chunk_idx, c.line_start, c.line_end,
+                   (c.embedding <=> $2::halfvec)::float8 AS dist
+            FROM memory_block_chunks c
+            WHERE c.project = $1
+            ORDER BY c.embedding <=> $2::halfvec ASC
+            LIMIT $3
+        ),
+        best_blocks AS (
+            SELECT DISTINCT ON (block_id)
+                   block_id AS mem_id, line_start, line_end,
+                   (1.0 - dist)::float8 AS score
+            FROM top_chunks
+            ORDER BY block_id, dist ASC, chunk_idx ASC
+        )
+        SELECT mem_id, score, line_start, line_end
+        FROM best_blocks
+        ORDER BY score DESC, mem_id
+        LIMIT $4
+        "#,
+    )
+    .bind("proj-scale")
+    .bind(&qv)
+    .bind(160i64)
+    .bind(40i64)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+
+    let global_plan: Vec<String> = sqlx::query_scalar(
+        r#"
+        EXPLAIN (ANALYZE, BUFFERS)
+        WITH top_chunks AS MATERIALIZED (
+            SELECT c.block_id, c.chunk_idx, c.line_start, c.line_end,
+                   (c.embedding <=> $1::halfvec)::float8 AS dist
+            FROM memory_block_chunks c
+            ORDER BY c.embedding <=> $1::halfvec ASC
+            LIMIT $2
+        ),
+        best_blocks AS (
+            SELECT DISTINCT ON (block_id)
+                   block_id AS mem_id, line_start, line_end,
+                   (1.0 - dist)::float8 AS score
+            FROM top_chunks
+            ORDER BY block_id, dist ASC, chunk_idx ASC
+        )
+        SELECT mem_id, score, line_start, line_end
+        FROM best_blocks
+        ORDER BY score DESC, mem_id
+        LIMIT $3
+        "#,
+    )
+    .bind(&qv)
+    .bind(160i64)
+    .bind(40i64)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let scoped_text = scoped_plan.join("\n");
+    let global_text = global_plan.join("\n");
+    eprintln!("=== EXPLAIN (ANALYZE, BUFFERS) PROJECT-SCOPED ===\n{scoped_text}");
+    eprintln!("=== EXPLAIN (ANALYZE, BUFFERS) GLOBAL ===\n{global_text}");
+
+    assert!(
+        scoped_text.contains("Index Scan using idx_memory_block_chunks_embedding"),
+        "project-scoped 2-stage CTE did not use HNSW Index Scan:\n{scoped_text}"
+    );
+    assert!(
+        global_text.contains("Index Scan using idx_memory_block_chunks_embedding"),
+        "global 2-stage CTE did not use HNSW Index Scan:\n{global_text}"
+    );
+}

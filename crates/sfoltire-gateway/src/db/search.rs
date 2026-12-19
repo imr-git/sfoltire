@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use pgvector::HalfVector;
 use serde::Serialize;
-use sqlx::{Acquire, PgPool};
+use sqlx::{Acquire, FromRow, PgPool};
 
 use sfoltire_core::fusion::{rrf_fuse, WeightedRanking};
 use sfoltire_core::graph::{personalized_pagerank, CodeGraph, PprConfig};
@@ -65,6 +65,36 @@ impl Default for SearchParams {
             exclude_session_folds: false,
         }
     }
+}
+
+/// Sub-chunk vector candidate returned by the 2-stage HNSW CTE (`max-chunk`
+/// per `block_id`), carrying the winning chunk's file-absolute line span.
+#[derive(Debug, Clone, FromRow)]
+struct VectorCandidate {
+    mem_id: String,
+    score: f64,
+    line_start: i32,
+    line_end: i32,
+}
+
+/// RRF weight multiplier applied to disjunctive `OR`-`tsquery` fallback hits
+/// when conjunctive `AND` FTS returns fewer than `top_k` results on natural
+/// language queries with `>= 3` content-bearing terms.
+const DISJUNCTIVE_FTS_WEIGHT_FACTOR: f64 = 0.45;
+
+/// Compute the inner HNSW sub-chunk over-fetch limit before collapsing by `block_id`.
+pub(crate) fn compute_chunk_limit(top_k: usize, cand: usize) -> usize {
+    cand.saturating_mul(4)
+        .max(top_k.saturating_mul(16))
+        .clamp(64, 1000)
+}
+
+/// Compute `hnsw.ef_search` for the 2-stage CTE scan: `LEAST(1000, GREATEST(64, cfg, chunk_limit))`.
+pub(crate) fn compute_effective_ef_search(cfg_ef_search: i32, chunk_limit: usize) -> i32 {
+    cfg_ef_search
+        .max(64)
+        .max(chunk_limit.min(1000) as i32)
+        .min(1000)
 }
 
 /// One ranked list plus the raw scores, so signals can be reported per hit.
@@ -138,14 +168,16 @@ pub async fn hybrid_search_with_truth(
     }
     let top_k = params.top_k.clamp(1, 100);
     let cand = params.candidate_limit.clamp(top_k.max(20), 1000);
+    let chunk_limit = compute_chunk_limit(top_k, cand);
+    let effective_ef_search = compute_effective_ef_search(params.hnsw_ef_search, chunk_limit);
 
     let mut tx = pool.begin().await?;
     {
         let conn = tx.acquire().await?;
-        // Safe: numeric values are parsed, not interpolated from user text.
+        // Safe: numeric values are computed integers, never interpolated from user text.
         sqlx::query(&format!(
             "SET LOCAL hnsw.ef_search = {}",
-            params.hnsw_ef_search.clamp(1, 10_000)
+            effective_ef_search
         ))
         .execute(&mut *conn)
         .await?;
@@ -190,6 +222,7 @@ pub async fn hybrid_search_with_truth(
     let query_text = params.query.trim();
 
     let mut lists: Vec<RankedList> = Vec::new();
+    let mut winning_chunk_spans: HashMap<String, (i32, i32)> = HashMap::new();
 
     // 1. Full-text (dual GIN: stemmed 'english' + unstemmed/multilingual 'simple' over path+symbol+body).
     if !query_text.is_empty() {
@@ -220,12 +253,84 @@ pub async fn hybrid_search_with_truth(
         .bind(cand as i64)
         .fetch_all(&mut *tx)
         .await?;
+
+        // Disjunctive OR-tsquery fallback (0.45x weight) only when conjunctive
+        // AND returned fewer than `top_k` hits and the query carries >= 3
+        // content-bearing terms (stopwords removed). Helps natural-language
+        // paraphrases where 1-2 extra words break `plainto_tsquery` AND.
+        let mut disjunctive_rows: Vec<Candidate> = Vec::new();
+        if rows.len() < top_k {
+            let mut sig_terms = crate::service::extract_query_terms_filtered(query_text);
+            sig_terms.truncate(12);
+            if sig_terms.len() >= 3 {
+                let conj_ids: HashSet<&str> = rows.iter().map(|c| c.mem_id.as_str()).collect();
+                let or_rows = sqlx::query_as::<_, Candidate>(
+                    r#"
+                    WITH q AS (
+                        SELECT
+                            NULLIF(
+                                (
+                                    SELECT string_agg('(' || tq::text || ')', ' | ')
+                                    FROM unnest($2::text[]) AS t(term)
+                                    CROSS JOIN LATERAL plainto_tsquery('english', t.term) AS tq
+                                    WHERE tq <> ''::tsquery
+                                ),
+                                ''
+                            )::tsquery AS q_en,
+                            NULLIF(
+                                (
+                                    SELECT string_agg('(' || tq::text || ')', ' | ')
+                                    FROM unnest($2::text[]) AS t(term)
+                                    CROSS JOIN LATERAL plainto_tsquery('simple', t.term) AS tq
+                                    WHERE tq <> ''::tsquery
+                                ),
+                                ''
+                            )::tsquery AS q_simple
+                    )
+                    SELECT mb.mem_id,
+                           GREATEST(
+                               CASE WHEN q.q_en IS NOT NULL THEN COALESCE(ts_rank_cd(mb.fts, q.q_en), 0.0) ELSE 0.0 END,
+                               CASE WHEN q.q_simple IS NOT NULL THEN COALESCE(ts_rank_cd(mb.fts_simple, q.q_simple), 0.0) ELSE 0.0 END
+                           )::float8 AS score
+                    FROM memory_blocks mb, q
+                    WHERE ($1 = '*' OR mb.project = $1)
+                      AND (
+                            (q.q_en IS NOT NULL AND mb.fts @@ q.q_en)
+                         OR (q.q_simple IS NOT NULL AND mb.fts_simple @@ q.q_simple)
+                      )
+                      AND ($3::text[] IS NULL OR mb.source_kind = ANY($3))
+                      AND ($4::text IS NULL OR mb.path LIKE $4 || '%' ESCAPE '\')
+                    ORDER BY score DESC, mb.mem_id
+                    LIMIT $5
+                    "#,
+                )
+                .bind(&params.project)
+                .bind(&sig_terms)
+                .bind(&kinds)
+                .bind(&prefix)
+                .bind(cand as i64)
+                .fetch_all(&mut *tx)
+                .await?;
+                disjunctive_rows = or_rows
+                    .into_iter()
+                    .filter(|c| !conj_ids.contains(c.mem_id.as_str()))
+                    .collect();
+            }
+        }
+
         timings.fts_ms = leg.elapsed().as_secs_f64() * 1000.0;
         lists.push(RankedList {
             candidates: rows,
             weight: params.weights[0],
             signal: SignalKind::Fts,
         });
+        if !disjunctive_rows.is_empty() {
+            lists.push(RankedList {
+                candidates: disjunctive_rows,
+                weight: params.weights[0] * DISJUNCTIVE_FTS_WEIGHT_FACTOR,
+                signal: SignalKind::Fts,
+            });
+        }
 
         // 2. Trigram fuzzy match (GIN gin_trgm_ops), tolerant to typos.
         //
@@ -268,29 +373,182 @@ pub async fn hybrid_search_with_truth(
         });
     }
 
-    // 3. Semantic (HNSW halfvec cosine).
+    // 3. Semantic (2-stage CTE HNSW max-chunk over `memory_block_chunks`).
+    //
+    // Two explicit `OR`-free SQL branches keep PostgreSQL on `Index Scan using
+    // idx_memory_block_chunks_embedding`:
+    //   - Global (`project == "*"`): omits any `WHERE c.project` predicate.
+    //   - Project-scoped (`project != "*"`): direct `WHERE c.project = $1`.
+    // Never `WHERE ($1 = '*' OR c.project = $1)` (breaks HNSW index selection).
     if let Some(qv) = query_vector {
         let leg = Instant::now();
-        let rows = sqlx::query_as::<_, Candidate>(
-            r#"
-            SELECT mem_id, (1 - (embedding <=> $2::halfvec))::float8 AS score
-            FROM memory_blocks
-            WHERE ($1 = '*' OR project = $1)
-              AND embedding IS NOT NULL
-              AND ($3::text[] IS NULL OR source_kind = ANY($3))
-              AND ($4::text IS NULL OR path LIKE $4 || '%' ESCAPE '\')
-            ORDER BY embedding <=> $2::halfvec
-            LIMIT $5
-            "#,
-        )
-        .bind(&params.project)
-        .bind(qv)
-        .bind(&kinds)
-        .bind(&prefix)
-        .bind(cand as i64)
-        .fetch_all(&mut *tx)
-        .await?;
+        let is_global = params.project == "*";
+        let has_block_filter = kinds.is_some() || prefix.is_some();
+
+        let vec_rows: Vec<VectorCandidate> = match (is_global, has_block_filter) {
+            (true, false) => {
+                sqlx::query_as::<_, VectorCandidate>(
+                    r#"
+                    WITH top_chunks AS MATERIALIZED (
+                        SELECT c.block_id,
+                               c.chunk_idx,
+                               c.line_start,
+                               c.line_end,
+                               (c.embedding <=> $1::halfvec)::float8 AS dist
+                        FROM memory_block_chunks c
+                        ORDER BY c.embedding <=> $1::halfvec ASC
+                        LIMIT $2
+                    ),
+                    best_blocks AS (
+                        SELECT DISTINCT ON (block_id)
+                               block_id AS mem_id,
+                               line_start,
+                               line_end,
+                               (1.0 - dist)::float8 AS score
+                        FROM top_chunks
+                        ORDER BY block_id, dist ASC, chunk_idx ASC
+                    )
+                    SELECT mem_id, score, line_start, line_end
+                    FROM best_blocks
+                    ORDER BY score DESC, mem_id
+                    LIMIT $3
+                    "#,
+                )
+                .bind(qv)
+                .bind(chunk_limit as i64)
+                .bind(cand as i64)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+            (false, false) => {
+                sqlx::query_as::<_, VectorCandidate>(
+                    r#"
+                    WITH top_chunks AS MATERIALIZED (
+                        SELECT c.block_id,
+                               c.chunk_idx,
+                               c.line_start,
+                               c.line_end,
+                               (c.embedding <=> $2::halfvec)::float8 AS dist
+                        FROM memory_block_chunks c
+                        WHERE c.project = $1
+                        ORDER BY c.embedding <=> $2::halfvec ASC
+                        LIMIT $3
+                    ),
+                    best_blocks AS (
+                        SELECT DISTINCT ON (block_id)
+                               block_id AS mem_id,
+                               line_start,
+                               line_end,
+                               (1.0 - dist)::float8 AS score
+                        FROM top_chunks
+                        ORDER BY block_id, dist ASC, chunk_idx ASC
+                    )
+                    SELECT mem_id, score, line_start, line_end
+                    FROM best_blocks
+                    ORDER BY score DESC, mem_id
+                    LIMIT $4
+                    "#,
+                )
+                .bind(&params.project)
+                .bind(qv)
+                .bind(chunk_limit as i64)
+                .bind(cand as i64)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+            (true, true) => {
+                sqlx::query_as::<_, VectorCandidate>(
+                    r#"
+                    WITH top_chunks AS MATERIALIZED (
+                        SELECT c.block_id,
+                               c.chunk_idx,
+                               c.line_start,
+                               c.line_end,
+                               (c.embedding <=> $1::halfvec)::float8 AS dist
+                        FROM memory_block_chunks c
+                        JOIN memory_blocks mb ON mb.mem_id = c.block_id
+                        WHERE ($2::text[] IS NULL OR mb.source_kind = ANY($2))
+                          AND ($3::text IS NULL OR mb.path LIKE $3 || '%' ESCAPE '\')
+                        ORDER BY c.embedding <=> $1::halfvec ASC
+                        LIMIT $4
+                    ),
+                    best_blocks AS (
+                        SELECT DISTINCT ON (block_id)
+                               block_id AS mem_id,
+                               line_start,
+                               line_end,
+                               (1.0 - dist)::float8 AS score
+                        FROM top_chunks
+                        ORDER BY block_id, dist ASC, chunk_idx ASC
+                    )
+                    SELECT mem_id, score, line_start, line_end
+                    FROM best_blocks
+                    ORDER BY score DESC, mem_id
+                    LIMIT $5
+                    "#,
+                )
+                .bind(qv)
+                .bind(&kinds)
+                .bind(&prefix)
+                .bind(chunk_limit as i64)
+                .bind(cand as i64)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+            (false, true) => {
+                sqlx::query_as::<_, VectorCandidate>(
+                    r#"
+                    WITH top_chunks AS MATERIALIZED (
+                        SELECT c.block_id,
+                               c.chunk_idx,
+                               c.line_start,
+                               c.line_end,
+                               (c.embedding <=> $2::halfvec)::float8 AS dist
+                        FROM memory_block_chunks c
+                        JOIN memory_blocks mb ON mb.mem_id = c.block_id
+                        WHERE c.project = $1
+                          AND ($3::text[] IS NULL OR mb.source_kind = ANY($3))
+                          AND ($4::text IS NULL OR mb.path LIKE $4 || '%' ESCAPE '\')
+                        ORDER BY c.embedding <=> $2::halfvec ASC
+                        LIMIT $5
+                    ),
+                    best_blocks AS (
+                        SELECT DISTINCT ON (block_id)
+                               block_id AS mem_id,
+                               line_start,
+                               line_end,
+                               (1.0 - dist)::float8 AS score
+                        FROM top_chunks
+                        ORDER BY block_id, dist ASC, chunk_idx ASC
+                    )
+                    SELECT mem_id, score, line_start, line_end
+                    FROM best_blocks
+                    ORDER BY score DESC, mem_id
+                    LIMIT $6
+                    "#,
+                )
+                .bind(&params.project)
+                .bind(qv)
+                .bind(&kinds)
+                .bind(&prefix)
+                .bind(chunk_limit as i64)
+                .bind(cand as i64)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+        };
+
         timings.vector_ms = leg.elapsed().as_secs_f64() * 1000.0;
+        let rows: Vec<Candidate> = vec_rows
+            .into_iter()
+            .map(|vc| {
+                winning_chunk_spans.insert(vc.mem_id.clone(), (vc.line_start, vc.line_end));
+                Candidate {
+                    mem_id: vc.mem_id,
+                    score: vc.score,
+                }
+            })
+            .collect();
         lists.push(RankedList {
             candidates: rows,
             weight: params.weights[2],
@@ -468,7 +726,8 @@ pub async fn hybrid_search_with_truth(
                 score *= 0.58;
             }
         }
-        let mut excerpt = make_excerpt(block, &params.query, 700);
+        let winning_span = winning_chunk_spans.get(&block.mem_id).copied();
+        let mut excerpt = make_excerpt(block, &params.query, 700, winning_span);
         let mut folded_summary = block.folded_summary.clone();
         let mut truth_status = None;
         let mut truth_note = None;
@@ -491,6 +750,8 @@ pub async fn hybrid_search_with_truth(
             symbol: block.symbol.clone(),
             line_start: block.line_start,
             line_end: block.line_end,
+            chunk_line_start: winning_span.map(|(s, _)| s),
+            chunk_line_end: winning_span.map(|(_, e)| e),
             folded_summary,
             excerpt,
             priority: block.priority,
@@ -836,16 +1097,32 @@ fn escape_like_prefix(value: &str) -> String {
     out
 }
 
-fn make_excerpt(block: &MemoryBlock, query: &str, max_chars: usize) -> String {
+fn make_excerpt(
+    block: &MemoryBlock,
+    query: &str,
+    max_chars: usize,
+    winning_span: Option<(i32, i32)>,
+) -> String {
     // Prefer the real content: a filename-shaped summary tells the caller
-    // nothing about the match, while a query-aware snippet locates exact lines.
+    // nothing about the match, while a span- and query-aware snippet locates exact lines.
     let source = if block.raw_content.trim().is_empty() {
         &block.folded_summary
     } else {
         &block.raw_content
     };
-    if !query.trim().is_empty() && source.chars().count() > max_chars {
-        let targeted = crate::service::extract_relevant_snippet(source, query, max_chars);
+    let rel_span = if block.raw_content.trim().is_empty() {
+        None
+    } else {
+        winning_span.map(|(ls, le)| {
+            let base = block.line_start.max(1);
+            let r_start = (ls - base + 1).max(1) as usize;
+            let r_end = (le - base + 1).max(r_start as i32) as usize;
+            (r_start, r_end)
+        })
+    };
+    if (!query.trim().is_empty() || rel_span.is_some()) && source.chars().count() > max_chars {
+        let targeted =
+            crate::service::extract_relevant_snippet_with_span(source, query, max_chars, rel_span);
         if !targeted.trim().is_empty() {
             return targeted;
         }
@@ -871,7 +1148,7 @@ fn make_excerpt(block: &MemoryBlock, query: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_like_prefix;
+    use super::{compute_chunk_limit, compute_effective_ef_search, escape_like_prefix};
 
     #[test]
     fn like_prefix_escapes_wildcards_and_backslashes() {
@@ -880,5 +1157,17 @@ mod tests {
             "crates/100\\%\\_done\\\\x"
         );
         assert_eq!(escape_like_prefix("src/lib.rs"), "src/lib.rs");
+    }
+
+    #[test]
+    fn chunk_limit_and_ef_search_respect_bounds() {
+        assert_eq!(compute_chunk_limit(1, 20), 80);
+        assert_eq!(compute_chunk_limit(10, 200), 800);
+        assert_eq!(compute_chunk_limit(50, 500), 1000);
+        assert_eq!(compute_chunk_limit(63, 63), 1000);
+        assert_eq!(compute_chunk_limit(100, 1000), 1000);
+        assert_eq!(compute_effective_ef_search(40, 80), 80);
+        assert_eq!(compute_effective_ef_search(200, 80), 200);
+        assert_eq!(compute_effective_ef_search(1500, 800), 1000);
     }
 }
