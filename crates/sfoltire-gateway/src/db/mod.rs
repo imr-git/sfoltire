@@ -1,3 +1,4 @@
+pub mod failed_attempts;
 pub mod introspect;
 pub mod models;
 pub mod search;

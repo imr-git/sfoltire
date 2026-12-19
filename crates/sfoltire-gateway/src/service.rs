@@ -947,6 +947,7 @@ impl Gateway {
             include_ppr: req.include_ppr,
             exclude_session_folds: req.exclude_session_folds,
             csls_lambda: self.config().csls_lambda,
+            use_selroute: true,
         };
         self.activity.record_search();
         let (hits, facts, mut leg_timings) =
@@ -965,11 +966,23 @@ impl Gateway {
         subject: &str,
         predicate: Option<&str>,
     ) -> Result<TruthAnswer, GatewayError> {
+        self.truth_with_options(project, subject, predicate, false)
+            .await
+    }
+
+    pub async fn truth_with_options(
+        &self,
+        project: Option<String>,
+        subject: &str,
+        predicate: Option<&str>,
+        include_revoked: bool,
+    ) -> Result<TruthAnswer, GatewayError> {
         let project = match project {
             Some(p) if !p.trim().is_empty() => p,
             _ => self.active_default_project().await,
         };
-        truth::truth_query(&self.pool, &project, subject, predicate).await
+        truth::truth_query_with_options(&self.pool, &project, subject, predicate, include_revoked)
+            .await
     }
 
     pub async fn report_fact(&self, fact: NewFact) -> Result<TruthFact, GatewayError> {
@@ -1340,6 +1353,19 @@ impl Gateway {
                 ));
             }
         }
+
+        // Observe trailing Edit/Write/Patch & test outcomes:
+        //   - auto-propagate STALE on successful edits (non-fatal)
+        //   - record/resolve `failed_attempts` and surface `[REGRESSION WARNING]`
+        //     in `tail.step` on structural retries.
+        let regression_warnings = crate::db::failed_attempts::observe_proxy_edit_and_test_outcomes(
+            &self.pool,
+            project,
+            session.map(|s| s.id),
+            messages,
+        )
+        .await;
+        tail.step.extend(regression_warnings);
 
         let small_budget = small_window_tail_budget(ctx.refold_cfg.max_ctx_tokens);
         cap_all_tail_notes(&mut tail.user, &mut tail.step, small_budget);
@@ -3150,8 +3176,7 @@ fn plan_text_refold(
     if has_committed_episodes
         || (ctx.refold_cfg.max_ctx_tokens > 0
             && rollup_trigger > 0
-            && post_refold_tokens > rollup_trigger
-            && plan.kept_large_blocks == 0)
+            && post_refold_tokens > rollup_trigger)
     {
         let episodes = sfoltire_core::rollup::plan_episodic_rollup(
             messages,

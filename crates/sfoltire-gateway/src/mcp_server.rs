@@ -332,6 +332,11 @@ pub struct TruthQueryInput {
     #[schemars(description = "Return full untruncated JSON values in list mode")]
     pub full: Option<bool>,
     #[serde(default)]
+    #[schemars(
+        description = "Include invalidated/revoked rows labeled with [REVOKED ...] (default false)"
+    )]
+    pub include_revoked: Option<bool>,
+    #[serde(default)]
     pub project: Option<String>,
 }
 
@@ -507,6 +512,10 @@ pub struct SignalsOut {
 pub struct SearchOutput {
     pub project: String,
     pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_hint: Option<String>,
     pub hits: Vec<Hit>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub truth_facts: Vec<Fact>,
@@ -564,6 +573,8 @@ pub struct Fact {
     pub valid_from: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invalidated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_tag: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -642,6 +653,7 @@ impl From<TruthFact> for Fact {
             invalidated_at: f
                 .invalidated_at
                 .map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            revoked_tag: f.revoked_tag,
         }
     }
 }
@@ -747,7 +759,7 @@ impl SfoltireMcp {
             _ => self.gateway.active_default_project().await,
         };
         let top_k = Some(input.top_k.unwrap_or(8).clamp(1, 50));
-        let (hits, facts, _timings) = self
+        let (hits, facts, timings) = self
             .gateway
             .search_full(SearchRequest {
                 query: input.query,
@@ -764,6 +776,8 @@ impl SfoltireMcp {
         Ok(SearchOutput {
             project,
             count: hits.len(),
+            route: timings.route,
+            routing_hint: timings.routing_hint,
             hits: hits.into_iter().map(Hit::from).collect(),
             truth_facts: facts.into_iter().map(Fact::from).collect(),
         })
@@ -848,11 +862,14 @@ impl SfoltireMcp {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_uppercase);
 
+        let include_revoked = input.include_revoked.unwrap_or(false);
+
         if subject.is_empty() || subject == "*" {
             let limit = input.limit.unwrap_or(10).clamp(1, 100) as i64;
             let status_vec: Option<Vec<String>> = match status_norm.as_deref() {
                 Some("*") | Some("ALL") => None,
                 Some(st) => Some(vec![st.to_string()]),
+                None if include_revoked => None,
                 None => Some(vec![
                     "VERIFIED_TRUE".to_string(),
                     "CLAIMED".to_string(),
@@ -860,12 +877,13 @@ impl SfoltireMcp {
                     "FALSIFIED".to_string(),
                 ]),
             };
-            let rows = introspect::list_truth(
+            let rows = introspect::list_truth_with_options(
                 &self.gateway.pool,
                 &project,
                 None,
                 status_vec.as_deref(),
                 limit,
+                include_revoked,
             )
             .await
             .map_err(internal)?;
@@ -892,7 +910,12 @@ impl SfoltireMcp {
 
         let answer = self
             .gateway
-            .truth(Some(project.clone()), subject, input.predicate.as_deref())
+            .truth_with_options(
+                Some(project.clone()),
+                subject,
+                input.predicate.as_deref(),
+                include_revoked,
+            )
             .await
             .map_err(internal)?;
         let matches_status = |f: &TruthFact| -> bool {

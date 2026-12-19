@@ -56,6 +56,9 @@ pub struct SearchParams {
     pub exclude_session_folds: bool,
     /// CSLS hubness penalty weight (`0.0` disables hubness scaling).
     pub csls_lambda: f64,
+    /// When true (default), `SelRoute` dynamically modulates `weights` by query
+    /// class (`exact_literal`, `ast_symbol`, `conceptual`, `global_count`, `mixed`).
+    pub use_selroute: bool,
 }
 
 impl Default for SearchParams {
@@ -74,6 +77,7 @@ impl Default for SearchParams {
             include_ppr: true,
             exclude_session_folds: DEFAULT_EXCLUDE_SESSION_FOLDS,
             csls_lambda: crate::csls::DEFAULT_CSLS_LAMBDA,
+            use_selroute: true,
         }
     }
 }
@@ -187,7 +191,7 @@ impl SignalKind {
 ///
 /// `query_embed_ms` is filled by `Gateway::search_timed` (the embedder call
 /// happens before this function); the rest are measured here.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SearchTimings {
     pub query_embed_ms: f64,
     pub fts_ms: f64,
@@ -196,6 +200,10 @@ pub struct SearchTimings {
     pub ppr_ms: f64,
     pub hydrate_ms: f64,
     pub total_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_hint: Option<String>,
 }
 
 pub async fn hybrid_search(
@@ -280,6 +288,14 @@ pub async fn hybrid_search_with_truth(
         _ => None,
     };
     let query_text = params.query.trim();
+    let effective_weights = if params.use_selroute && !query_text.is_empty() {
+        let decision = sfoltire_core::selroute::route_query(query_text, params.weights);
+        timings.route = Some(decision.route.as_str().to_string());
+        timings.routing_hint = decision.routing_hint.map(str::to_string);
+        decision.weights
+    } else {
+        params.weights
+    };
 
     let mut lists: Vec<RankedList> = Vec::new();
     let mut winning_chunk_spans: HashMap<String, (i32, i32)> = HashMap::new();
@@ -382,13 +398,13 @@ pub async fn hybrid_search_with_truth(
         timings.fts_ms = leg.elapsed().as_secs_f64() * 1000.0;
         lists.push(RankedList {
             candidates: rows,
-            weight: params.weights[0],
+            weight: effective_weights[0],
             signal: SignalKind::Fts,
         });
         if !disjunctive_rows.is_empty() {
             lists.push(RankedList {
                 candidates: disjunctive_rows,
-                weight: params.weights[0] * DISJUNCTIVE_FTS_WEIGHT_FACTOR,
+                weight: effective_weights[0] * DISJUNCTIVE_FTS_WEIGHT_FACTOR,
                 signal: SignalKind::Fts,
             });
         }
@@ -429,7 +445,7 @@ pub async fn hybrid_search_with_truth(
         timings.trgm_ms = leg.elapsed().as_secs_f64() * 1000.0;
         lists.push(RankedList {
             candidates: rows,
-            weight: params.weights[1],
+            weight: effective_weights[1],
             signal: SignalKind::Trgm,
         });
     }
@@ -642,7 +658,7 @@ pub async fn hybrid_search_with_truth(
         raw_vector_cos_by_id = collapsed.raw_cos_by_id;
         lists.push(RankedList {
             candidates: collapsed.candidates,
-            weight: params.weights[2],
+            weight: effective_weights[2],
             signal: SignalKind::Vector,
         });
     }
@@ -702,7 +718,7 @@ pub async fn hybrid_search_with_truth(
                 .collect();
             lists.push(RankedList {
                 candidates: rows,
-                weight: params.weights[3],
+                weight: effective_weights[3],
                 signal: SignalKind::Ppr,
             });
         }

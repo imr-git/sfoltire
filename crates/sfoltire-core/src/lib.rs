@@ -8,11 +8,13 @@ pub mod adapters;
 pub mod canonical;
 pub mod contracts;
 pub mod epoch;
+pub mod failed_attempts;
 pub mod fusion;
 pub mod graph;
 pub mod neardup;
 pub mod refold;
 pub mod rollup;
+pub mod selroute;
 pub mod semantic;
 pub mod types;
 

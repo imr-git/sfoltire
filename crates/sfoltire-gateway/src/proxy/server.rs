@@ -2519,13 +2519,21 @@ async fn search(
     if let Some(p) = explicit_route_project(&headers, scoped.as_ref())? {
         req.project = Some(p);
     }
-    let (hits, truth_facts, _timings) = gw.search_full(req).await?;
-    Ok(Json(json!({
+    let (hits, truth_facts, timings) = gw.search_full(req).await?;
+    let mut payload = json!({
         "hits": hits,
         "count": hits.len(),
         "truth_facts": truth_facts,
-    }))
-    .into_response())
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(route) = timings.route {
+            obj.insert("route".to_string(), Value::String(route));
+        }
+        if let Some(hint) = timings.routing_hint {
+            obj.insert("routing_hint".to_string(), Value::String(hint));
+        }
+    }
+    Ok(Json(payload).into_response())
 }
 
 async fn recall(
@@ -2545,6 +2553,8 @@ struct TruthQuery {
     project: Option<String>,
     status: Option<String>,
     limit: Option<i64>,
+    #[serde(default)]
+    include_revoked: bool,
 }
 
 async fn truth_get(
@@ -2558,7 +2568,12 @@ async fn truth_get(
     // ledger listing (what the UI needs) returns the rows themselves.
     if let Some(subject) = q.subject.as_deref() {
         let answer: TruthAnswer = gw
-            .truth(project_opt, subject, q.predicate.as_deref())
+            .truth_with_options(
+                project_opt,
+                subject,
+                q.predicate.as_deref(),
+                q.include_revoked,
+            )
             .await?;
         return Ok(Json(answer).into_response());
     }
@@ -2576,8 +2591,15 @@ async fn truth_get(
             .map(str::to_string)
             .collect::<Vec<_>>()
     });
-    let facts =
-        introspect::list_truth(&gw.pool, &project, None, statuses.as_deref(), limit).await?;
+    let facts = introspect::list_truth_with_options(
+        &gw.pool,
+        &project,
+        None,
+        statuses.as_deref(),
+        limit,
+        q.include_revoked,
+    )
+    .await?;
     Ok(Json(json!({ "project": project, "facts": facts })).into_response())
 }
 

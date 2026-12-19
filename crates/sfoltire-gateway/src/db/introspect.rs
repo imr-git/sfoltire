@@ -311,7 +311,8 @@ pub async fn list_blocks(
     Ok(rows)
 }
 
-/// Full truth ledger, optionally narrowed by subject and/or status.
+/// Live truth ledger (`invalidated_at IS NULL`), optionally narrowed by
+/// subject and/or status.
 pub async fn list_truth(
     pool: &PgPool,
     project: &str,
@@ -319,7 +320,22 @@ pub async fn list_truth(
     statuses: Option<&[String]>,
     limit: i64,
 ) -> Result<Vec<TruthFact>, GatewayError> {
-    let rows = sqlx::query_as::<_, TruthFact>(
+    list_truth_with_options(pool, project, subject, statuses, limit, false).await
+}
+
+/// Truth ledger with optional revoked rows (`include_revoked`).
+/// By default (`include_revoked == false`), enforces `invalidated_at IS NULL`.
+/// When `include_revoked == true`, live rows always sort first and revoked rows
+/// carry an explicit `[REVOKED <ts> | supersedes_id=<id>]` tag.
+pub async fn list_truth_with_options(
+    pool: &PgPool,
+    project: &str,
+    subject: Option<&str>,
+    statuses: Option<&[String]>,
+    limit: i64,
+    include_revoked: bool,
+) -> Result<Vec<TruthFact>, GatewayError> {
+    let mut rows = sqlx::query_as::<_, TruthFact>(
         r#"
         SELECT id, project, subject, predicate, value_json, truth_status,
                supersedes_id, depends_on_paths, evidence_type, evidence_ref,
@@ -329,7 +345,8 @@ pub async fn list_truth(
         WHERE project = $1
           AND ($2::text IS NULL OR subject = $2)
           AND ($3::text[] IS NULL OR truth_status = ANY($3))
-        ORDER BY created_at DESC, id DESC
+          AND ($5::bool OR invalidated_at IS NULL)
+        ORDER BY (invalidated_at IS NULL) DESC, created_at DESC, id DESC
         LIMIT $4
         "#,
     )
@@ -337,8 +354,14 @@ pub async fn list_truth(
     .bind(subject)
     .bind(statuses)
     .bind(limit)
+    .bind(include_revoked)
     .fetch_all(pool)
     .await?;
+    if include_revoked {
+        for fact in &mut rows {
+            fact.revoked_tag = crate::db::truth::format_revoked_tag(fact);
+        }
+    }
     Ok(rows)
 }
 

@@ -218,6 +218,11 @@ pub struct TruthFact {
     pub valid_from: DateTime<Utc>,
     pub invalidated_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// Explicit `[REVOKED <ts> | supersedes_id=<id>]` label populated only when
+    /// `include_revoked == true` and `invalidated_at.is_some()`.
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_tag: Option<String>,
 }
 
 fn default_confidence() -> f32 {

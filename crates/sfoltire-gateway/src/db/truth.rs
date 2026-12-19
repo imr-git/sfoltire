@@ -229,14 +229,40 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
     Ok(inserted)
 }
 
-/// Current belief plus full history, newest first.
+/// Explicit revocation label for rows returned when `include_revoked == true`.
+pub fn format_revoked_tag(fact: &TruthFact) -> Option<String> {
+    let ts = fact.invalidated_at?;
+    let sup = fact
+        .supersedes_id
+        .map_or_else(|| "none".to_string(), |id| id.to_string());
+    Some(format!(
+        "[REVOKED {} | supersedes_id={sup}]",
+        ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    ))
+}
+
+/// Current belief plus live history (`invalidated_at IS NULL` by default).
 pub async fn truth_query(
     pool: &PgPool,
     project: &str,
     subject: &str,
     predicate: Option<&str>,
 ) -> Result<TruthAnswer, GatewayError> {
-    let rows = sqlx::query_as::<_, TruthFact>(
+    truth_query_with_options(pool, project, subject, predicate, false).await
+}
+
+/// Current belief plus history, filtering `invalidated_at IS NULL` by default.
+/// When `include_revoked == true`, revoked rows are included in `history`
+/// (never promoted to `current`) and explicitly tagged with
+/// `[REVOKED <ts> | supersedes_id=<id>]`.
+pub async fn truth_query_with_options(
+    pool: &PgPool,
+    project: &str,
+    subject: &str,
+    predicate: Option<&str>,
+    include_revoked: bool,
+) -> Result<TruthAnswer, GatewayError> {
+    let mut rows = sqlx::query_as::<_, TruthFact>(
         r#"
         SELECT id, project, subject, predicate, value_json, truth_status,
                supersedes_id, depends_on_paths, evidence_type, evidence_ref,
@@ -245,14 +271,22 @@ pub async fn truth_query(
         FROM truth_facts
         WHERE project = $1 AND subject = $2
           AND ($3::text IS NULL OR predicate = $3)
-        ORDER BY created_at DESC, id DESC
+          AND ($4::bool OR invalidated_at IS NULL)
+        ORDER BY (invalidated_at IS NULL) DESC, created_at DESC, id DESC
         "#,
     )
     .bind(project)
     .bind(subject)
     .bind(predicate)
+    .bind(include_revoked)
     .fetch_all(pool)
     .await?;
+
+    if include_revoked {
+        for f in &mut rows {
+            f.revoked_tag = format_revoked_tag(f);
+        }
+    }
 
     let current = rows
         .iter()
@@ -306,7 +340,20 @@ pub async fn propagate_stale(
             WHERE project = $1
               AND truth_status = 'VERIFIED_TRUE'
               AND invalidated_at IS NULL
-              AND depends_on_paths && $2::text[]
+              AND (
+                    depends_on_paths && $2::text[]
+                 OR EXISTS (
+                        SELECT 1
+                        FROM unnest(COALESCE(depends_on_paths, '{}'::text[])) AS dp(p),
+                             unnest($2::text[]) AS cp(p)
+                        WHERE dp.p <> '' AND cp.p <> ''
+                          AND (
+                                dp.p = cp.p
+                             OR right(cp.p, length(dp.p) + 1) = '/' || dp.p
+                             OR right(dp.p, length(cp.p) + 1) = '/' || cp.p
+                          )
+                    )
+              )
         ), cascade AS (
             SELECT id, subject FROM seeds
             UNION

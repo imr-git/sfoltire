@@ -71,7 +71,7 @@
    - Tail-Only *Near-Duplicate Diff Collapse*: admisión solo en cola (`>= 1024` bytes) con replay monotónico determinista por ocurrencia, normalización de timestamps/ANSI/hex, `4-gram Jaccard >= 0.75` mismo path/cmd o `>= 0.85` general + Myers/LCS diff puro en Rust (`<= 2000` líneas, early-exit `35%`, `< 0.5 ms`), `raw_content` íntegro en PG (*persist-before-mutate*).
    - *Episodic Turn Rollup*: al superar `max(H*, 75% avail_ctx)` en chat puro sin bloques grandes plegables, agrupa turnos históricos completos tras el primer turno pinneado en lotes fijos deterministas (`source_kind = 'folded'`, `path = 'episode/turns-AAAA-BBBB'`, *persist-before-mutate*) reemplazados por pares válidos `(user, assistant)` con replay monotónico y compatibilidad con Rama B `[auto_recall]`.
 
-10. - [ ] **Commit 9** — **Endurecimiento bi-temporal, ledger `failed_attempts` y router determinista `SelRoute`**
+10. - [x] **Commit 9** — **Endurecimiento bi-temporal, ledger `failed_attempts` y router determinista `SelRoute`**
     - Filtro `invalidated_at IS NULL` por defecto en `introspect::list_truth`, `truth_query` y `GET /v1/truth` (`include_revoked: false` default, etiqueta `[REVOKED ... | supersedes_id=...]` cuando `true`, + `propagate_stale` al detectar `Edit`/`Write` exitosos en proxy).
     - Ledger `failed_attempts` (`Sha256` de tokens/diff normalizado + `error_sig_sha256`, `<tried_and_failed>` + `[REGRESSION WARNING]` en `tail.step`).
     - Router determinista `SelRoute` (`RegexSet < 0.5 ms`) modulando pesos dinámicos sin degradar queries mixtas código+concepto de `B6`.

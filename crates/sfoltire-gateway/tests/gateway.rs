@@ -258,10 +258,23 @@ async fn truth_ledger_supersedes_falsifies_and_stales(pool: PgPool) {
     let current = answer.current.expect("current belief");
     assert_eq!(current.id, second.id);
     assert_eq!(current.value_json, serde_json::json!("async_write"));
-    assert!(answer
-        .history
-        .iter()
-        .any(|f| f.id == first.id && f.truth_status == "SUPERSEDED" && f.invalidated_at.is_some()));
+    // Default (`include_revoked = false`) excludes invalidated/superseded rows.
+    assert!(
+        answer.history.iter().all(|f| f.invalidated_at.is_none()),
+        "default truth_query must hide revoked/superseded rows from history"
+    );
+    let with_revoked = gw
+        .truth_with_options(None, "src/a.rs", Some("exports"), true)
+        .await
+        .unwrap();
+    assert!(with_revoked.history.iter().any(|f| {
+        f.id == first.id
+            && f.truth_status == "SUPERSEDED"
+            && f.invalidated_at.is_some()
+            && f.revoked_tag
+                .as_deref()
+                .is_some_and(|t| t.starts_with("[REVOKED ") && t.contains("supersedes_id="))
+    }));
 
     // Live partial index: only one VERIFIED_TRUE may be valid at a time.
     let live: i64 = sqlx::query_scalar(
@@ -7984,5 +7997,389 @@ async fn pure_chat_episodic_rollup_persists_lossless_and_preserves_role_alternat
     assert_eq!(
         ep_stubs_t1, ep_stubs_t2,
         "subsequent turn must replay committed episode stubs byte-identically"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ndup_replay_survives_episodic_rollup_and_gateway_restart(pool: PgPool) {
+    let proj = "ndup-rollup-restart";
+    let mut cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        upstream_max_ctx: Some(131_072),
+        ..Config::default()
+    };
+    cfg.refold.admission_crush_chars = 10_000;
+    let gw1 = Gateway::for_tests(cfg.clone(), pool.clone());
+    let sess = store::ensure_session_with_hash(&pool, proj, "qwen4", Some("h-nrr"))
+        .await
+        .unwrap();
+
+    // Build 265 pure-chat turns (so episodic rollup triggers) PLUS two trailing
+    // tool observations (base + near-dup delta) in the tail.
+    let mut msgs = vec![serde_json::json!({
+        "role": "system",
+        "content": "You are a concise assistant."
+    })];
+    for t in 0..265usize {
+        msgs.push(serde_json::json!({"role": "user", "content": format!("Turn {t:04}: {}", "topic ".repeat(145))}));
+        msgs.push(serde_json::json!({"role": "assistant", "content": format!("Ack {t:04}: {}", "detail ".repeat(125))}));
+    }
+    let mut base_log = String::new();
+    for i in 0..45 {
+        base_log.push_str(&format!(
+            "2026-12-19T12:00:{:02}Z INFO worker ptr=0x7f2000{:04x} job_{i:03} status=OK\n",
+            i % 60,
+            i
+        ));
+    }
+    let delta_log = base_log.replace("job_020 status=OK", "job_020 status=ERR_DISK");
+    msgs.push(serde_json::json!({"role": "user", "content": "Check worker logs"}));
+    msgs.push(serde_json::json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"worker.log\"}"}}]
+    }));
+    msgs.push(serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": base_log}));
+    msgs.push(serde_json::json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"worker.log\"}"}}]
+    }));
+    msgs.push(serde_json::json!({"role": "tool", "tool_call_id": "c2", "content": delta_log}));
+
+    let mut body1 =
+        serde_json::json!({ "model": "qwen4", "max_tokens": 4096, "messages": msgs.clone() });
+    gw1.prune_chat_request_session(&mut body1, proj, Some("Check worker logs"), Some(&sess))
+        .await
+        .unwrap();
+    let out1 = body1["messages"].as_array().unwrap();
+    assert!(
+        out1.iter().any(|m| m["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("[folded:episode "))),
+        "expected episodic rollup to splice earlier turns"
+    );
+    let stub1 = out1
+        .iter()
+        .find(|m| m.get("tool_call_id").and_then(|v| v.as_str()) == Some("c2"))
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(stub1.starts_with("[DELTA vs mem:"));
+
+    // Simulate full gateway restart (fresh Gateway instance on the same PgPool)
+    // and next turn where `c2` is now in the prefix.
+    let gw2 = Gateway::for_tests(cfg, pool.clone());
+    let sess2 = store::ensure_session_with_hash(&pool, proj, "qwen4", Some("h-nrr"))
+        .await
+        .unwrap();
+    msgs.push(serde_json::json!({"role": "assistant", "content": "Noted ERR_DISK."}));
+    msgs.push(serde_json::json!({"role": "user", "content": "Next step?"}));
+    let mut body2 = serde_json::json!({ "model": "qwen4", "max_tokens": 4096, "messages": msgs });
+    gw2.prune_chat_request_session(&mut body2, proj, Some("Next step?"), Some(&sess2))
+        .await
+        .unwrap();
+    let out2 = body2["messages"].as_array().unwrap();
+    let stub2 = out2
+        .iter()
+        .find(|m| m.get("tool_call_id").and_then(|v| v.as_str()) == Some("c2"))
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let stub1_base = stub1
+        .split("\n\n[epoch_tombstone:")
+        .next()
+        .unwrap_or(&stub1);
+    assert_eq!(
+        stub2, stub1_base,
+        "ndup DELTA stub must replay byte-identically across episodic rollup and gateway restart"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn bitemporal_revocation_hides_revoked_by_default_and_labels_when_included(pool: PgPool) {
+    let proj = "bitemp-rev";
+    let gw = Gateway::for_tests(
+        Config {
+            project: proj.to_string(),
+            embed_enabled: false,
+            ..Config::default()
+        },
+        pool.clone(),
+    );
+
+    let first = gw
+        .report_fact(NewFact {
+            project: proj.to_string(),
+            subject: "config/port".to_string(),
+            predicate: "value".to_string(),
+            value_json: serde_json::json!(8080),
+            truth_status: "VERIFIED_TRUE".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // Subordinate CLAIMED against active VERIFIED_TRUE is inserted with `invalidated_at IS NOT NULL`.
+    let sub_claimed = gw
+        .report_fact(NewFact::claimed(
+            proj,
+            "config/port",
+            "value",
+            serde_json::json!(9999),
+        ))
+        .await
+        .unwrap();
+    assert!(sub_claimed.invalidated_at.is_some());
+    // Supersede `first` with `second`.
+    let second = gw
+        .report_fact(NewFact {
+            project: proj.to_string(),
+            subject: "config/port".to_string(),
+            predicate: "value".to_string(),
+            value_json: serde_json::json!(8083),
+            truth_status: "VERIFIED_TRUE".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.supersedes_id, Some(first.id));
+
+    // 1. `introspect::list_truth` default hides revoked rows.
+    let live_list = sfoltire_gateway::db::introspect::list_truth(&pool, proj, None, None, 50)
+        .await
+        .unwrap();
+    assert_eq!(live_list.len(), 1);
+    assert_eq!(live_list[0].id, second.id);
+    assert!(live_list[0].revoked_tag.is_none());
+
+    // 2. `introspect::list_truth_with_options(..., true)` returns live first + labeled revoked rows.
+    let all_list = sfoltire_gateway::db::introspect::list_truth_with_options(
+        &pool, proj, None, None, 50, true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(all_list.len(), 3);
+    assert_eq!(all_list[0].id, second.id, "live row must remain Rank #1");
+    for revoked in &all_list[1..] {
+        assert!(revoked.invalidated_at.is_some());
+        let tag = revoked.revoked_tag.as_deref().expect("revoked_tag");
+        assert!(tag.starts_with("[REVOKED ") && tag.contains("supersedes_id="));
+    }
+
+    // 3. `GET /v1/truth` respects `include_revoked` (default false vs true).
+    let app = sfoltire_gateway::proxy::router(gw.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let body_def: serde_json::Value = client
+        .get(format!("http://{addr}/v1/truth?project={proj}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body_def["facts"].as_array().unwrap().len(), 1);
+
+    let body_all: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/v1/truth?project={proj}&include_revoked=true"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body_all["facts"].as_array().unwrap().len(), 3);
+    assert!(body_all["facts"][1]["revoked_tag"]
+        .as_str()
+        .unwrap()
+        .starts_with("[REVOKED "));
+    srv.abort();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn proxy_successful_edit_auto_propagates_stale_truth_facts(pool: PgPool) {
+    let proj = "edit-stale";
+    let gw = Gateway::for_tests(
+        Config {
+            project: proj.to_string(),
+            embed_enabled: false,
+            ..Config::default()
+        },
+        pool.clone(),
+    );
+    let sess = store::ensure_session_with_hash(&pool, proj, "qwen4", Some("h-stale"))
+        .await
+        .unwrap();
+
+    let fact = gw
+        .report_fact(NewFact {
+            project: proj.to_string(),
+            subject: "src/auth.rs".to_string(),
+            predicate: "token_ttl".to_string(),
+            value_json: serde_json::json!(3600),
+            truth_status: "VERIFIED_TRUE".to_string(),
+            depends_on_paths: vec!["src/auth.rs".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(fact.truth_status, "VERIFIED_TRUE");
+
+    let mut body = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            {"role": "user", "content": "Update token ttl"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "ed1",
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "arguments": "{\"path\":\"/repo/src/auth.rs\",\"old_string\":\"3600\",\"new_string\":\"7200\"}"
+                }
+            }]},
+            {"role": "tool", "tool_call_id": "ed1", "content": "Edited /repo/src/auth.rs successfully."}
+        ]
+    });
+
+    gw.prune_chat_request_session(&mut body, proj, Some("Update token ttl"), Some(&sess))
+        .await
+        .unwrap();
+
+    let status: String = sqlx::query_scalar("SELECT truth_status FROM truth_facts WHERE id = $1")
+        .bind(fact.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        status, "STALE",
+        "successful Edit tool result in proxy must auto-mark dependent truth_facts STALE"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn failed_attempts_records_warns_on_retry_and_resolves_on_exit_zero(pool: PgPool) {
+    let proj = "fail-ledger";
+    let gw = Gateway::for_tests(
+        Config {
+            project: proj.to_string(),
+            embed_enabled: false,
+            ..Config::default()
+        },
+        pool.clone(),
+    );
+    let sess = store::ensure_session_with_hash(&pool, proj, "qwen4", Some("h-fail"))
+        .await
+        .unwrap();
+
+    // 1. Agent edits `src/calc.rs` and subsequent `bash` test run fails.
+    let mut body_fail = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            {"role": "user", "content": "Fix division bug"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "e1",
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "arguments": "{\"path\":\"src/calc.rs\",\"old_string\":\"a / b\",\"new_string\":\"a / (b + 1)\"}"
+                }
+            }]},
+            {"role": "tool", "tool_call_id": "e1", "content": "Applied edit to src/calc.rs"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "t1",
+                "type": "function",
+                "function": {"name": "bash", "arguments": "{\"cmd\":\"cargo test\"}"}
+            }]},
+            {"role": "tool", "tool_call_id": "t1", "content": "test calc::div ... FAILED\nassertion failed: expected 5 got 2\ntest result: FAILED. 0 passed; 1 failed\nexit code: 1"}
+        ]
+    });
+    gw.prune_chat_request_session(&mut body_fail, proj, Some("Fix division bug"), Some(&sess))
+        .await
+        .unwrap();
+
+    let unresolved: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM failed_attempts WHERE project = $1 AND resolved_at IS NULL",
+    )
+    .bind(proj)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        unresolved, 1,
+        "failing test after Edit must record failed_attempt"
+    );
+
+    // 2. Agent retries the exact same structural edit (even with different whitespace/comments):
+    //    proxy injects `[REGRESSION WARNING]` into `tail.step`.
+    let mut body_retry = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            {"role": "user", "content": "Try again"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "e2",
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "arguments": "{\"path\":\"./src/calc.rs\",\"old_string\":\"a / b // old\",\"new_string\":\"a / (b + 1) // retry\"}"
+                }
+            }]},
+            {"role": "tool", "tool_call_id": "e2", "content": "Applied edit to src/calc.rs"}
+        ]
+    });
+    gw.prune_chat_request_session(&mut body_retry, proj, Some("Try again"), Some(&sess))
+        .await
+        .unwrap();
+    let last_msg = body_retry["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        last_msg.contains("[REGRESSION WARNING:") && last_msg.contains("<tried_and_failed>"),
+        "retry of failed edit must inject [REGRESSION WARNING] into tail.step, got: {last_msg}"
+    );
+
+    // 3. Subsequent passing test (`exit code: 0`) resolves the failed attempt.
+    let mut body_pass = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            {"role": "user", "content": "Verify fix"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "e3",
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "arguments": "{\"path\":\"src/calc.rs\",\"old_string\":\"a / b\",\"new_string\":\"a.checked_div(b).unwrap_or(0)\"}"
+                }
+            }]},
+            {"role": "tool", "tool_call_id": "e3", "content": "Applied edit to src/calc.rs"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "t2",
+                "type": "function",
+                "function": {"name": "bash", "arguments": "{\"cmd\":\"cargo test\"}"}
+            }]},
+            {"role": "tool", "tool_call_id": "t2", "content": "test result: ok. 12 passed; 0 failed; 0 ignored\nexit code: 0"}
+        ]
+    });
+    gw.prune_chat_request_session(&mut body_pass, proj, Some("Verify fix"), Some(&sess))
+        .await
+        .unwrap();
+
+    let unresolved_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM failed_attempts WHERE project = $1 AND resolved_at IS NULL",
+    )
+    .bind(proj)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        unresolved_after, 0,
+        "passing test (exit 0) must mark matching failed_attempts resolved"
     );
 }

@@ -1,0 +1,280 @@
+//! Deterministic sub-millisecond query router (`SelRoute`).
+//!
+//! Pure Rust ASCII/UTF-8 classifier (zero external crates, zero LLM calls,
+//! `< 0.05 ms` per query) that dynamically modulates hybrid retrieval leg
+//! weights `[fts, trgm, vector, ppr]` without ever hard-dropping vectors on
+//! mixed code + natural-language or cross-lingual (ES/ZH) queries.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryRoute {
+    /// 1–2 token exact identifier or error-code literal (e.g. `WAL_ENOSPC_77`, `E0502`).
+    ExactLiteral,
+    /// Path, AST, or symbol-heavy technical query (`.rs`, `::`, `fn `, `class `).
+    AstSymbol,
+    /// Conceptual or cross-lingual natural-language query (EN/ES/ZH prose).
+    Conceptual,
+    /// Global counting/aggregation phrasing (`how many times`, `count all`, `cuántas veces`, `多少次`).
+    GlobalCount,
+    /// Balanced mixed query (keeps caller/default weights).
+    Mixed,
+}
+
+impl QueryRoute {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ExactLiteral => "exact_literal",
+            Self::AstSymbol => "ast_symbol",
+            Self::Conceptual => "conceptual",
+            Self::GlobalCount => "global_count",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteDecision {
+    pub route: QueryRoute,
+    /// Modulated `[fts, trgm, vector, ppr]` leg weights.
+    pub weights: [f64; 4],
+    /// Optional non-intrusive hint (e.g. pointing global-count queries toward
+    /// `sfoltire_count_exact`).
+    pub routing_hint: Option<&'static str>,
+}
+
+const GLOBAL_COUNT_HINT: &str =
+    "Global count/aggregation query detected; prefer `sfoltire_count_exact` for lossless exact totals without top-k truncation.";
+
+fn has_non_ascii(s: &str) -> bool {
+    !s.is_ascii()
+}
+
+fn is_global_count_query(low: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "how many times",
+        "how many ",
+        "count all",
+        "total number",
+        "total count",
+        "number of times",
+        "cuántas veces",
+        "cuantas veces",
+        "cuántos ",
+        "cuantos ",
+        "contar todos",
+        "contar todas",
+        "cantidad total",
+        "多少次",
+        "一共多少",
+        "总共有多少",
+        "统计所有",
+    ];
+    PATTERNS.iter().any(|p| low.contains(p))
+}
+
+fn is_code_like_token(tok: &str) -> bool {
+    let t = tok.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';'));
+    if t.len() < 2 {
+        return false;
+    }
+    // Error codes like E0502, ERR_404, HTTP_400, WAL_ENOSPC_77
+    let has_upper = t.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = t.chars().any(|c| c.is_ascii_lowercase());
+    let has_digit = t.chars().any(|c| c.is_ascii_digit());
+    let has_underscore = t.contains('_');
+    let has_colon_sep = t.contains("::");
+
+    if has_colon_sep || has_underscore {
+        return true;
+    }
+    // Classic compiler error code: E0502, W0123, CS1061
+    if has_upper && has_digit && !has_lower && t.len() <= 16 {
+        return true;
+    }
+    // camelCase / PascalCase identifier (e.g. `EpochPolicy`, `hybridSearch`)
+    if has_upper && has_lower && t.chars().skip(1).any(|c| c.is_ascii_uppercase()) {
+        return true;
+    }
+    // Hex literal 0x...
+    if (t.starts_with("0x") || t.starts_with("0X")) && t.len() >= 4 {
+        return true;
+    }
+    false
+}
+
+fn has_ast_or_path_markers(raw: &str, low: &str) -> bool {
+    const EXTS: &[&str] = &[
+        ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".sql", ".toml", ".yaml", ".yml",
+        ".json", ".md", ".sh", ".ps1", ".html", ".css",
+    ];
+    if EXTS.iter().any(|ext| low.contains(ext)) {
+        return true;
+    }
+    if raw.contains("::") || raw.contains("->") || raw.contains('/') {
+        return true;
+    }
+    const KW: &[&str] = &[
+        "fn ",
+        "pub fn ",
+        "struct ",
+        "impl ",
+        "enum ",
+        "trait ",
+        "class ",
+        "def ",
+        "async fn ",
+        "interface ",
+    ];
+    KW.iter().any(|k| low.contains(k))
+}
+
+fn scale_weights(base: [f64; 4], mult: [f64; 4]) -> [f64; 4] {
+    [
+        base[0] * mult[0],
+        base[1] * mult[1],
+        base[2] * mult[2],
+        base[3] * mult[3],
+    ]
+}
+
+/// Classify `query` and modulate `base_weights` (`[fts, trgm, vec, ppr]`).
+pub fn route_query(query: &str, base_weights: [f64; 4]) -> RouteDecision {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return RouteDecision {
+            route: QueryRoute::Mixed,
+            weights: base_weights,
+            routing_hint: None,
+        };
+    }
+
+    let low = trimmed.to_ascii_lowercase();
+
+    // 1. Global counting / aggregation phrasing.
+    if is_global_count_query(&low) {
+        return RouteDecision {
+            route: QueryRoute::GlobalCount,
+            weights: base_weights,
+            routing_hint: Some(GLOBAL_COUNT_HINT),
+        };
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let non_ascii = has_non_ascii(trimmed);
+    let ast_markers = has_ast_or_path_markers(trimmed, &low);
+
+    // 2. Pure 1–2 token exact identifier / error literal (ASCII only, no '?').
+    if !non_ascii
+        && !trimmed.contains('?')
+        && tokens.len() <= 2
+        && tokens.iter().any(|t| is_code_like_token(t))
+    {
+        return RouteDecision {
+            route: QueryRoute::ExactLiteral,
+            // Strongly boost lexical + trigram; downweight (never zero) vector.
+            weights: scale_weights(base_weights, [1.6, 1.5, 0.35, 1.1]),
+            routing_hint: None,
+        };
+    }
+
+    // 3. Path / AST / symbol-heavy queries.
+    if ast_markers {
+        // Mixed code + non-ASCII / Spanish ASCII phrasing or long prose keeps
+        // vector weight at 1.0x so cross-lingual B6 queries are never degraded.
+        let has_es_ascii = [
+            "donde ",
+            "como ",
+            "cual ",
+            "porque ",
+            "quien ",
+            "cuando ",
+            "para que ",
+        ]
+        .iter()
+        .any(|w| low.contains(w));
+        let mult = if non_ascii || has_es_ascii || tokens.len() >= 6 {
+            [1.25, 1.0, 1.0, 1.35]
+        } else {
+            [1.35, 1.1, 0.85, 1.45]
+        };
+        return RouteDecision {
+            route: QueryRoute::AstSymbol,
+            weights: scale_weights(base_weights, mult),
+            routing_hint: None,
+        };
+    }
+
+    // 4. Conceptual / cross-lingual natural-language queries.
+    if non_ascii || tokens.len() >= 4 || trimmed.contains('?') {
+        return RouteDecision {
+            route: QueryRoute::Conceptual,
+            weights: scale_weights(base_weights, [1.0, 0.6, 1.35, 0.9]),
+            routing_hint: None,
+        };
+    }
+
+    RouteDecision {
+        route: QueryRoute::Mixed,
+        weights: base_weights,
+        routing_hint: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: [f64; 4] = [1.0, 0.8, 1.0, 1.2];
+
+    #[test]
+    fn exact_literal_boosts_lexical_without_zeroing_vector() {
+        for q in ["WAL_ENOSPC_77", "E0502", "compute_watermark_tokens"] {
+            let d = route_query(q, BASE);
+            assert_eq!(d.route, QueryRoute::ExactLiteral, "query={q}");
+            assert!(d.weights[0] > BASE[0]);
+            assert!(d.weights[1] > BASE[1]);
+            assert!(d.weights[2] > 0.0 && d.weights[2] < BASE[2]);
+            assert!(d.routing_hint.is_none());
+        }
+    }
+
+    #[test]
+    fn mixed_code_plus_spanish_or_chinese_preserves_full_vector_weight() {
+        let es = route_query(
+            "cómo funciona compute_watermark_tokens en crates/core/src/refold.rs",
+            BASE,
+        );
+        assert_eq!(es.route, QueryRoute::AstSymbol);
+        assert!(
+            es.weights[2] >= BASE[2],
+            "mixed ES+code must not penalize vector: {:?}",
+            es.weights
+        );
+        assert!(es.weights[3] > BASE[3]);
+
+        let zh = route_query("如何检测推理流中的重复循环包括中文字符", BASE);
+        assert_eq!(zh.route, QueryRoute::Conceptual);
+        assert!(zh.weights[2] > BASE[2]);
+    }
+
+    #[test]
+    fn ast_path_and_conceptual_and_global_count_routes_classify_cleanly() {
+        let ast = route_query("fn validate_project_slug in proxy/routing.rs", BASE);
+        assert_eq!(ast.route, QueryRoute::AstSymbol);
+        assert!(ast.weights[0] > BASE[0]);
+        assert!(ast.weights[3] > BASE[3]);
+
+        let conc = route_query("Which character lives near the central bank?", BASE);
+        assert_eq!(conc.route, QueryRoute::Conceptual);
+        assert!(conc.weights[2] > BASE[2]);
+
+        for q in [
+            "how many times did cargo test fail?",
+            "cuántas veces ocurrió el error timeout",
+            "这个错误一共发生了多少次",
+        ] {
+            let gc = route_query(q, BASE);
+            assert_eq!(gc.route, QueryRoute::GlobalCount, "query={q}");
+            assert!(gc.routing_hint.is_some());
+        }
+    }
+}

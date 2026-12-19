@@ -1432,6 +1432,11 @@ pub async fn delete_project_cascade(pool: &PgPool, project: &str) -> Result<bool
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    affected += sqlx::query("DELETE FROM failed_attempts WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     affected += sqlx::query("DELETE FROM code_edges WHERE project = $1")
         .bind(project)
         .execute(&mut *tx)
@@ -1468,7 +1473,7 @@ pub async fn delete_project_cascade(pool: &PgPool, project: &str) -> Result<bool
 
 pub async fn reset_all_tables(pool: &PgPool) -> Result<(), GatewayError> {
     sqlx::query(
-        "TRUNCATE TABLE truth_facts, code_edges, indexed_files, memory_block_chunks, embed_query_bank, memory_blocks, messages, sessions, projects CASCADE",
+        "TRUNCATE TABLE failed_attempts, truth_facts, code_edges, indexed_files, memory_block_chunks, embed_query_bank, memory_blocks, messages, sessions, projects CASCADE",
     )
     .execute(pool)
     .await?;
