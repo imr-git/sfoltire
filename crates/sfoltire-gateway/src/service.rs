@@ -14,7 +14,7 @@ use sfoltire_core::adapters::{ReasoningAdapter, ReasoningStyle};
 use sfoltire_core::refold::{
     plan_refold_session, FoldReason, QueryLinks, RefoldConfig, RefoldInput, RefoldSessionOptions,
 };
-use sfoltire_core::BlockKind;
+use sfoltire_core::{BlockKind, FoldedBlock};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -1187,23 +1187,30 @@ impl Gateway {
             last_real_user_idx,
         };
 
-        // Phase 1: Two-phase anti-collapse ephemeral CoT pruning (no DB stubs).
-        let pre_pruned_reasoning_chars = prune_ephemeral_cot(messages, &*self.adapter, &ctx);
+        let committed_mem_ids: HashSet<String> = session
+            .map(|s| s.folded_mem_ids.iter().cloned().collect())
+            .unwrap_or_default();
+
+        // Phase 1: Monotonic replay of previously swept `cot:<sha16>` keys (and
+        // unconditional strip when `strip_reasoning` is enabled). Active-epoch
+        // CoT sweep decisions run AFTER Phase 4 (`apply_prune_plan`) against the
+        // true post-replay live token count so stateless clients resending raw
+        // Epoch 1 history never falsely trip the watermark in Epoch 2+.
+        let monotonic_cot_saved =
+            prune_committed_cot(messages, &*self.adapter, &ctx, &committed_mem_ids);
 
         // Phase 2: Plan historical visual folds without mutating `messages` yet.
         let (visual_mutations, visual_new_blocks) = plan_historical_visual_parts(messages, &ctx);
         let visual_saved_chars: usize = visual_mutations.iter().map(|m| m.saved_chars).sum();
 
-        // Phase 3: Async graph query-links lookup (read-only) + pure text ReFold plan.
+        // Phase 3: Async graph query-links lookup (read-only) + pure text ReFold,
+        // tail-only Near-Duplicate Diff Collapse, and pure-chat Episodic Turn Rollup.
         let links = match query {
             Some(text) if ctx.refold_cfg.query_guard && ctx.refold_cfg.query_guard_graph => {
                 self.query_links(project, text).await.unwrap_or_default()
             }
             _ => QueryLinks::default(),
         };
-        let committed_mem_ids: HashSet<String> = session
-            .map(|s| s.folded_mem_ids.iter().cloned().collect())
-            .unwrap_or_default();
 
         let mut plan = plan_text_refold(
             messages,
@@ -1212,7 +1219,7 @@ impl Gateway {
             &committed_mem_ids,
             visual_saved_chars,
         );
-        plan.pre_pruned_reasoning_chars = pre_pruned_reasoning_chars;
+        plan.pre_pruned_reasoning_chars = monotonic_cot_saved;
         plan.visual_mutations = visual_mutations;
         plan.visual_new_blocks = visual_new_blocks;
 
@@ -1258,8 +1265,21 @@ impl Gateway {
             }
         };
 
-        let (outcome, newly_committed) =
+        let (mut outcome, mut newly_committed) =
             apply_prune_plan(messages, &plan, &new_block_ids, new_blocks_persisted);
+
+        // Phase 4.5: Active-epoch CoT pruning evaluated against the true
+        // post-replay live prompt size. Below watermark, active-epoch CoTs stay
+        // 100% intact across Epochs 1, 2, 3+; at/above watermark, older CoTs
+        // are stripped and committed as `cot:<sha16>` keys.
+        let (active_cot_saved, newly_committed_cots) =
+            prune_active_epoch_cot(messages, &*self.adapter, &ctx, &committed_mem_ids);
+        outcome.saved_chars += active_cot_saved;
+        for cot_key in newly_committed_cots {
+            if !newly_committed.contains(&cot_key) {
+                newly_committed.push(cot_key);
+            }
+        }
 
         // Phase 5: Async tail enrichment (truth ledger, Rama B, syntax alerts,
         // auto-recall snippets, deterministic pre-flight Drift guards).
@@ -1298,9 +1318,38 @@ impl Gateway {
             )
             .await;
 
+        // Emit compact epoch tombstone (<= 48 tokens) exclusively in `tail.step`
+        // when a physical epoch sweep compacted new blocks (zero prefix mutation).
+        if plan.epoch_sweep_triggered && new_blocks_persisted {
+            let swept_ids: Vec<String> = outcome
+                .folded
+                .iter()
+                .filter(|r| {
+                    !matches!(
+                        r.reason.as_str(),
+                        "FoldedMonotonic" | "FoldedAtAdmission" | "FoldedNearDup"
+                    )
+                })
+                .map(|r| r.mem_id.clone())
+                .collect();
+            if !swept_ids.is_empty() {
+                tail.step.push(sfoltire_core::EpochPolicy::format_tombstone(
+                    swept_ids.len(),
+                    outcome.saved_chars,
+                    &swept_ids,
+                ));
+            }
+        }
+
         let small_budget = small_window_tail_budget(ctx.refold_cfg.max_ctx_tokens);
         cap_all_tail_notes(&mut tail.user, &mut tail.step, small_budget);
 
+        if ctx.last_is_real_user && !tail.user.is_empty() && !tail.step.is_empty() {
+            // Both target the same final user message; merge into one suffix so
+            // `has_marker` on the second call never silently drops `tail.step`
+            // (e.g. `[epoch_tombstone: ...]`).
+            tail.user.append(&mut tail.step);
+        }
         if !tail.user.is_empty() {
             append_recall_tail_hints(messages, &tail.user);
         }
@@ -2169,6 +2218,8 @@ struct PrunePlan {
     new_blocks: Vec<NewMemoryBlock>,
     visual_mutations: Vec<VisualMutation>,
     visual_new_blocks: Vec<NewMemoryBlock>,
+    episode_plans: Vec<sfoltire_core::rollup::EpisodeBatchPlan>,
+    epoch_sweep_triggered: bool,
     kept_large_blocks: usize,
     pre_pruned_reasoning_chars: usize,
     recall_hints: Vec<String>,
@@ -2318,16 +2369,43 @@ fn collapse_kept_assistant_cot(
     saved
 }
 
-/// Two-phase anti-collapse ephemeral CoT pruning with flattened guard clauses.
-fn prune_ephemeral_cot(
-    messages: &mut [Value],
-    adapter: &dyn ReasoningAdapter,
-    ctx: &PruneContext<'_>,
-) -> usize {
-    const MAX_ACTIVE_STEP_THINK_CHARS: usize = 12_000;
-    const MAX_ANCHOR_THINK_CHARS: usize = 1_600;
+/// Deterministic commit key (`cot:<sha16>`) for one assistant CoT message so
+/// epoch sweeps can prune prior-epoch CoTs monotonically while leaving
+/// active-epoch CoTs untouched below `H*`.
+fn cot_commit_key(msg: &Value, adapter: &dyn ReasoningAdapter) -> String {
+    let mut fp = String::new();
+    for field in ["reasoning_content", "reasoning"] {
+        if let Some(s) = msg.get(field).and_then(|v| v.as_str()) {
+            fp.push_str(field);
+            fp.push(':');
+            fp.push_str(s);
+            fp.push('\n');
+        }
+    }
+    if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
+        let ex = adapter.extract(c);
+        if let Some(r) = ex.reasoning {
+            fp.push_str("inline:");
+            fp.push_str(&r);
+            fp.push('\n');
+        }
+        fp.push_str("body:");
+        fp.push_str(sfoltire_core::truncate_chars(&ex.body, 256));
+    }
+    if let Some(calls) = msg.get("tool_calls").and_then(|c| c.as_array()) {
+        for call in calls {
+            if let Some(id) = call.get("id").and_then(|v| v.as_str()) {
+                fp.push_str("|tc:");
+                fp.push_str(id);
+            }
+        }
+    }
+    let hash = FoldedBlock::content_hash(&fp);
+    format!("cot:{}", &hash[..16.min(hash.len())])
+}
 
-    let all_cot_indices: Vec<usize> = messages
+fn collect_cot_indices(messages: &[Value], adapter: &dyn ReasoningAdapter) -> Vec<(usize, String)> {
+    messages
         .iter()
         .enumerate()
         .filter(|(_, m)| {
@@ -2341,45 +2419,89 @@ fn prune_ephemeral_cot(
                     .and_then(|c| c.as_str())
                     .is_some_and(|s| adapter.extract(s).style != ReasoningStyle::None))
         })
-        .map(|(mi, _)| mi)
-        .collect();
+        .map(|(mi, m)| (mi, cot_commit_key(m, adapter)))
+        .collect()
+}
 
-    let pre_est_tokens = (estimate_messages_prompt_chars(messages) + ctx.tools_chars) / 3;
+/// Phase 1: Monotonic replay of already-committed `cot:<sha16>` keys (and
+/// unconditional CoT stripping when `strip_reasoning` is enabled). Never
+/// touches uncommitted active-epoch CoTs.
+fn prune_committed_cot(
+    messages: &mut [Value],
+    adapter: &dyn ReasoningAdapter,
+    ctx: &PruneContext<'_>,
+    committed_mem_ids: &HashSet<String>,
+) -> usize {
+    let all_cot_indices = collect_cot_indices(messages, adapter);
+    let mut saved = 0usize;
+    for (mi, cot_key) in all_cot_indices {
+        if !(ctx.active_cfg.strip_reasoning || committed_mem_ids.contains(&cot_key)) {
+            continue;
+        }
+        if let Some(map) = messages.get_mut(mi).and_then(Value::as_object_mut) {
+            saved += strip_assistant_cot(map, adapter);
+        }
+    }
+    saved
+}
+
+/// Phase 4.5: Active-epoch CoT pruning evaluated against the post-replay live
+/// prompt size (after visual, ReFold, Near-Dup, and Episodic Rollup replays).
+/// Below `watermark_tokens`, active-epoch CoTs stay 100% intact across Epochs
+/// 1, 2, 3+; at/above `watermark_tokens`, older CoTs are stripped and committed
+/// as `cot:<sha16>` keys for monotonic replay in subsequent epochs.
+fn prune_active_epoch_cot(
+    messages: &mut [Value],
+    adapter: &dyn ReasoningAdapter,
+    ctx: &PruneContext<'_>,
+    committed_mem_ids: &HashSet<String>,
+) -> (usize, Vec<String>) {
+    const MAX_ACTIVE_STEP_THINK_CHARS: usize = 12_000;
+    const MAX_ANCHOR_THINK_CHARS: usize = 1_600;
+
+    if ctx.active_cfg.strip_reasoning {
+        return (0, Vec::new());
+    }
+    let all_cot_indices = collect_cot_indices(messages, adapter);
+    if all_cot_indices.is_empty() {
+        return (0, Vec::new());
+    }
+
+    let live_est_tokens = (estimate_messages_prompt_chars(messages) + ctx.tools_chars) / 3;
     let watermark_tokens = sfoltire_core::compute_watermark_tokens(
         ctx.refold_cfg.max_ctx_tokens,
         ctx.reserve_output_tokens,
         ctx.fixed_prefix_tokens,
         ctx.refold_cfg.activate_pct,
     );
-    let no_committed_folds = ctx.session.is_none_or(|s| s.folded_mem_ids.is_empty());
     let preserve_prefix = ctx.active_cfg.preserve_prefix_below_watermark
-        && !ctx.active_cfg.strip_reasoning
         && ctx.refold_cfg.max_ctx_tokens > 0
         && ctx.refold_cfg.activate_pct > 0.0
-        && pre_est_tokens < watermark_tokens
-        && no_committed_folds;
+        && live_est_tokens < watermark_tokens;
+    if preserve_prefix {
+        return (0, Vec::new());
+    }
 
-    let tail_cot_keep: HashSet<usize> = if ctx.active_cfg.strip_reasoning {
-        HashSet::new()
-    } else if preserve_prefix {
-        all_cot_indices.iter().copied().collect()
-    } else {
-        all_cot_indices.iter().rev().take(2).copied().collect()
-    };
+    let tail_cot_keep: HashSet<usize> = all_cot_indices
+        .iter()
+        .filter(|(_, key)| !committed_mem_ids.contains(key))
+        .rev()
+        .take(2)
+        .map(|(mi, _)| *mi)
+        .collect();
 
     let mut saved = 0usize;
-    for (mi, msg) in messages.iter_mut().enumerate() {
-        if msg.get("role").and_then(|r| r.as_str()) != Some("assistant") {
-            continue;
-        }
-        let Some(map) = msg.as_object_mut() else {
+    let mut newly_committed_cots = Vec::new();
+    for (mi, cot_key) in all_cot_indices {
+        let Some(map) = messages.get_mut(mi).and_then(Value::as_object_mut) else {
             continue;
         };
         if !tail_cot_keep.contains(&mi) {
-            saved += strip_assistant_cot(map, adapter);
-            continue;
-        }
-        if preserve_prefix {
+            let stripped = strip_assistant_cot(map, adapter);
+            saved += stripped;
+            if stripped > 0 {
+                newly_committed_cots.push(cot_key);
+            }
             continue;
         }
         let is_active_step = ctx.last_real_user_idx.is_none_or(|lu| mi > lu);
@@ -2390,7 +2512,7 @@ fn prune_ephemeral_cot(
         };
         saved += collapse_kept_assistant_cot(map, adapter, threshold, collapse_target);
     }
-    saved
+    (saved, newly_committed_cots)
 }
 
 fn plan_text_refold(
@@ -2549,9 +2671,71 @@ fn plan_text_refold(
         }
     }
 
-    let total_input_chars: usize = inputs.iter().map(|i| i.content.len()).sum();
-    let base_prompt_chars =
-        total_messages_chars.saturating_sub(total_input_chars) + ctx.tools_chars;
+    // Pre-resolve committed Near-Dup replays BEFORE `plan_refold_session` so
+    // ReFold sees each collapsed slot's real compact stub size (never inflating
+    // its token budget with raw bytes) and can NEVER overwrite a committed
+    // `[DELTA ...]` / `[IDENTICAL ...]` prefix stub on a later epoch sweep.
+    let mut committed_ndup: HashMap<String, String> = HashMap::new();
+    for key in committed_mem_ids {
+        if let Some(rest) = key.strip_prefix("ndup:") {
+            if let Some((occ_k, base_id)) = rest.split_once('|') {
+                committed_ndup.insert(occ_k.to_string(), base_id.to_string());
+            }
+        }
+    }
+    let mut pre_replayed_ndup: HashMap<usize, (String, String, usize)> = HashMap::new();
+    if !committed_ndup.is_empty() {
+        let mut occ_counts: HashMap<String, usize> = HashMap::new();
+        let mut prev_by_id: HashMap<String, usize> = HashMap::new();
+        for (slot_pos, inp) in inputs.iter().enumerate() {
+            if !matches!(
+                inp.kind,
+                BlockKind::Tool | BlockKind::Bash | BlockKind::Read
+            ) || inp.content.len() < sfoltire_core::neardup::MIN_NEARDUP_BYTES
+            {
+                continue;
+            }
+            let self_mem_id = FoldedBlock::mem_id_for_salted(&inp.content, ctx.project);
+            let occ_n = occ_counts.entry(self_mem_id.clone()).or_insert(0);
+            *occ_n += 1;
+            let occ_key = format!("{self_mem_id}#{occ_n}");
+            if let Some(base_mem_id) = committed_ndup.get(&occ_key) {
+                if let Some(&base_pos) = prev_by_id.get(base_mem_id) {
+                    if let Some(stub) = sfoltire_core::neardup::replay_near_duplicate_collapse(
+                        &inputs[base_pos].content,
+                        base_mem_id,
+                        &inp.content,
+                        inp.path.as_deref(),
+                    ) {
+                        pre_replayed_ndup
+                            .insert(slot_pos, (self_mem_id.clone(), stub, inp.content.len()));
+                    }
+                }
+            }
+            prev_by_id.entry(self_mem_id).or_insert(slot_pos);
+        }
+    }
+
+    let refold_inputs_owned: Option<Vec<RefoldInput>> = if pre_replayed_ndup.is_empty() {
+        None
+    } else {
+        let mut cloned = inputs.clone();
+        for (&pos, (_, stub, _)) in &pre_replayed_ndup {
+            cloned[pos].content = stub.clone();
+        }
+        Some(cloned)
+    };
+    let refold_inputs: &[RefoldInput] = refold_inputs_owned.as_deref().unwrap_or(&inputs);
+    let pre_ndup_saved: usize = pre_replayed_ndup
+        .values()
+        .map(|(_, stub, orig)| orig.saturating_sub(stub.len()))
+        .sum();
+
+    let total_input_chars: usize = refold_inputs.iter().map(|i| i.content.len()).sum();
+    let base_prompt_chars = total_messages_chars
+        .saturating_sub(pre_ndup_saved)
+        .saturating_sub(total_input_chars)
+        + ctx.tools_chars;
 
     let chars_per_token_x100 = ctx
         .session
@@ -2584,11 +2768,35 @@ fn plan_text_refold(
         has_recall_tool: ctx.has_recall_tool,
     };
 
-    let input_occ_keys = compute_occurrence_keys(&inputs, &ctx.refold_cfg);
-    let decisions = plan_refold_session(&inputs, &ctx.refold_cfg, &session_opts);
+    let input_occ_keys = compute_occurrence_keys(refold_inputs, &ctx.refold_cfg);
+    let decisions = plan_refold_session(refold_inputs, &ctx.refold_cfg, &session_opts);
     let mut plan = PrunePlan::default();
 
     for (slot_pos, decision) in decisions.iter().enumerate() {
+        if let Some((self_mem_id, stub, original_chars)) = pre_replayed_ndup.get(&slot_pos) {
+            let saved_chars = original_chars.saturating_sub(stub.len());
+            plan.mutations.push(PendingMutation {
+                slot: slots[slot_pos].clone(),
+                replacement: stub.clone(),
+                mem_id: Some(self_mem_id.clone()),
+                is_new_block: false,
+                is_monotonic: true,
+                saved_chars,
+                record: Some(FoldedRecord {
+                    mem_id: self_mem_id.clone(),
+                    kind: inputs[slot_pos].kind.as_str().to_string(),
+                    path: inputs[slot_pos].path.clone().unwrap_or_default(),
+                    symbol: String::new(),
+                    line_start: 0,
+                    line_end: 0,
+                    reason: "FoldedMonotonic".to_string(),
+                    original_chars: *original_chars,
+                    saved_chars,
+                }),
+                commit_key: None,
+            });
+            continue;
+        }
         if decision.reason == FoldReason::KeptRecent {
             plan.kept_large_blocks += 1;
         }
@@ -2740,11 +2948,251 @@ fn plan_text_refold(
         }
     }
 
+    // ── Tail-Only Near-Duplicate Diff Collapse (new tail admissions) ────────
+    // Only newly admitted tail observations (after the latest assistant turn,
+    // >= 1024 bytes) can initiate a new collapse against live observations of
+    // the current epoch. Previously committed `ndup:<occ_key>|<base_mem_id>`
+    // entries were already replayed monotonically above before ReFold.
+    let last_assistant_idx = messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"));
+    let mut ndup_occ_counts: HashMap<String, usize> = HashMap::new();
+    let mut live_bases: Vec<(String, Option<String>, usize)> = Vec::new();
+    let mut all_prev_by_id: HashMap<String, usize> = HashMap::new();
+    let mut planned_new_ids: HashSet<String> =
+        plan.new_blocks.iter().map(|b| b.mem_id.clone()).collect();
+
+    for (slot_pos, decision) in decisions.iter().enumerate() {
+        let inp = &inputs[slot_pos];
+        if !matches!(
+            inp.kind,
+            BlockKind::Tool | BlockKind::Bash | BlockKind::Read
+        ) || inp.content.len() < sfoltire_core::neardup::MIN_NEARDUP_BYTES
+        {
+            continue;
+        }
+        let self_mem_id = FoldedBlock::mem_id_for_salted(&inp.content, ctx.project);
+        let occ_n = ndup_occ_counts.entry(self_mem_id.clone()).or_insert(0);
+        *occ_n += 1;
+        let occ_key = format!("{self_mem_id}#{occ_n}");
+        let msg_idx = match &slots[slot_pos] {
+            Slot::Content(mi, _) => *mi,
+            Slot::ToolArg { msg_idx, .. } => *msg_idx,
+        };
+
+        // Already replayed as Near-Dup or folded by ReFold: remember raw
+        // content for base lookup, but do not double-mutate.
+        if pre_replayed_ndup.contains_key(&slot_pos) || decision.replacement.is_some() {
+            all_prev_by_id.entry(self_mem_id).or_insert(slot_pos);
+            continue;
+        }
+
+        // Case B: Tail-only admission (strictly after the latest assistant turn).
+        let is_tail_admission = last_assistant_idx.is_some_and(|la| msg_idx > la);
+        if is_tail_admission && !live_bases.is_empty() {
+            let bases_ref: Vec<sfoltire_core::neardup::NearDupBase<'_>> = live_bases
+                .iter()
+                .map(|(bid, bpath, bpos)| sfoltire_core::neardup::NearDupBase {
+                    mem_id: bid.as_str(),
+                    path: bpath.as_deref(),
+                    raw: inputs[*bpos].content.as_str(),
+                })
+                .collect();
+            if let Some(collapse) = sfoltire_core::neardup::try_collapse_near_duplicate(
+                &inp.content,
+                inp.path.as_deref(),
+                &bases_ref,
+            ) {
+                let base_id = collapse.base_mem_id().to_string();
+                let stub = collapse.stub().to_string();
+                let original_chars = inp.content.len();
+                let saved_chars = original_chars.saturating_sub(stub.len());
+
+                // Persist-before-mutate: persist full raw_content of BOTH the
+                // new observation and its live base so neither mem_id is orphan.
+                if planned_new_ids.insert(self_mem_id.clone()) {
+                    let fb = FoldedBlock {
+                        mem_id: self_mem_id.clone(),
+                        kind: inp.kind,
+                        path: inp.path.clone().unwrap_or_default(),
+                        symbol: inp.symbol.clone().unwrap_or_default(),
+                        line_start: inp.line_start.unwrap_or(1),
+                        line_end: inp
+                            .line_end
+                            .unwrap_or(inp.content.lines().count().max(1) as i32),
+                        raw_content: inp.content.clone(),
+                        summary: format!("Near-duplicate observation collapsed against {base_id}"),
+                        kept_symbols: Vec::new(),
+                        content_sha256: FoldedBlock::content_hash(&inp.content),
+                    };
+                    let mut nb = NewMemoryBlock::from_folded(&fb, ctx.project);
+                    nb.session_id = ctx.session.map(|s| s.id);
+                    plan.new_blocks.push(nb);
+                }
+                if let Some(&base_pos) = all_prev_by_id.get(&base_id) {
+                    if planned_new_ids.insert(base_id.clone()) {
+                        let base_inp = &inputs[base_pos];
+                        let fb_base = FoldedBlock {
+                            mem_id: base_id.clone(),
+                            kind: base_inp.kind,
+                            path: base_inp.path.clone().unwrap_or_default(),
+                            symbol: base_inp.symbol.clone().unwrap_or_default(),
+                            line_start: base_inp.line_start.unwrap_or(1),
+                            line_end: base_inp
+                                .line_end
+                                .unwrap_or(base_inp.content.lines().count().max(1) as i32),
+                            raw_content: base_inp.content.clone(),
+                            summary: format!(
+                                "Live base observation referenced by near-duplicate {self_mem_id}"
+                            ),
+                            kept_symbols: Vec::new(),
+                            content_sha256: FoldedBlock::content_hash(&base_inp.content),
+                        };
+                        let mut nb_base = NewMemoryBlock::from_folded(&fb_base, ctx.project);
+                        nb_base.session_id = ctx.session.map(|s| s.id);
+                        plan.new_blocks.push(nb_base);
+                    }
+                }
+
+                plan.mutations.push(PendingMutation {
+                    slot: slots[slot_pos].clone(),
+                    replacement: stub,
+                    mem_id: Some(self_mem_id.clone()),
+                    is_new_block: true,
+                    is_monotonic: false,
+                    saved_chars,
+                    record: Some(FoldedRecord {
+                        mem_id: self_mem_id.clone(),
+                        kind: inp.kind.as_str().to_string(),
+                        path: inp.path.clone().unwrap_or_default(),
+                        symbol: String::new(),
+                        line_start: 0,
+                        line_end: 0,
+                        reason: "FoldedNearDup".to_string(),
+                        original_chars,
+                        saved_chars,
+                    }),
+                    commit_key: Some(format!("ndup:{occ_key}|{base_id}")),
+                });
+                all_prev_by_id.entry(self_mem_id).or_insert(slot_pos);
+                continue;
+            }
+        }
+
+        // Uncollapsed live observation becomes an eligible base for later tail observations.
+        all_prev_by_id
+            .entry(self_mem_id.clone())
+            .or_insert(slot_pos);
+        live_bases.push((self_mem_id, inp.path.clone(), slot_pos));
+    }
+
+    // ── EpochPolicy & Pure-Chat Episodic Turn Rollup ────────────────────────
+    let refold_saved_chars: usize = plan.mutations.iter().map(|m| m.saved_chars).sum();
+    let post_refold_chars = total_messages_chars
+        .saturating_sub(refold_saved_chars)
+        .saturating_add(ctx.tools_chars);
+    let cpt = if chars_per_token_x100 > 0 {
+        chars_per_token_x100
+    } else {
+        355
+    };
+    let post_refold_tokens = (post_refold_chars.saturating_mul(100)) / cpt;
+
+    let backend = sfoltire_core::BackendKind::infer_from_upstream(
+        &ctx.active_cfg.upstream_url,
+        &format!("{:?}", ctx.active_cfg.thinking_mode()),
+    );
+    let l_work = sfoltire_core::compute_watermark_tokens(
+        ctx.refold_cfg.max_ctx_tokens,
+        ctx.reserve_output_tokens,
+        ctx.fixed_prefix_tokens,
+        ctx.refold_cfg.target_low_pct,
+    )
+    .saturating_sub(ctx.fixed_prefix_tokens)
+    .max(2_048);
+    let epoch_policy = sfoltire_core::EpochPolicy::compute(
+        backend,
+        ctx.refold_cfg.max_ctx_tokens,
+        ctx.reserve_output_tokens,
+        ctx.fixed_prefix_tokens,
+        l_work,
+        1_024,
+    );
+    let high_wm = sfoltire_core::compute_watermark_tokens(
+        ctx.refold_cfg.max_ctx_tokens,
+        ctx.reserve_output_tokens,
+        ctx.fixed_prefix_tokens,
+        ctx.refold_cfg.activate_pct,
+    );
+    if ctx.refold_cfg.max_ctx_tokens > 0
+        && high_wm > 0
+        && (post_refold_tokens >= high_wm
+            || plan.mutations.iter().any(|m| {
+                !m.is_monotonic
+                    && m.record.as_ref().is_some_and(|r| {
+                        !matches!(r.reason.as_str(), "FoldedAtAdmission" | "FoldedNearDup")
+                    })
+            }))
+    {
+        plan.epoch_sweep_triggered = true;
+    }
+
+    let has_committed_episodes = committed_mem_ids.iter().any(|k| k.starts_with("ep:"));
+    let rollup_trigger = epoch_policy
+        .h_star
+        .max(sfoltire_core::compute_watermark_tokens(
+            ctx.refold_cfg.max_ctx_tokens,
+            ctx.reserve_output_tokens,
+            ctx.fixed_prefix_tokens,
+            0.75,
+        ));
+    let rollup_low = epoch_policy.l_min.min(rollup_trigger);
+    if has_committed_episodes
+        || (ctx.refold_cfg.max_ctx_tokens > 0
+            && rollup_trigger > 0
+            && post_refold_tokens > rollup_trigger
+            && plan.kept_large_blocks == 0)
+    {
+        let episodes = sfoltire_core::rollup::plan_episodic_rollup(
+            messages,
+            ctx.project,
+            committed_mem_ids,
+            post_refold_tokens,
+            rollup_trigger,
+            rollup_low,
+            epoch_policy.c_safe,
+            cpt,
+        );
+        for ep in &episodes {
+            if !ep.is_monotonic {
+                plan.epoch_sweep_triggered = true;
+                if planned_new_ids.insert(ep.mem_id.clone()) {
+                    plan.new_blocks.push(NewMemoryBlock {
+                        mem_id: ep.mem_id.clone(),
+                        project: ctx.project.to_string(),
+                        source_kind: "folded".to_string(),
+                        path: ep.path.clone(),
+                        symbol: format!("turns-{:04}-{:04}", ep.start_turn, ep.end_turn),
+                        line_start: 1,
+                        line_end: ep.raw_content.lines().count().max(1) as i32,
+                        raw_content: ep.raw_content.clone(),
+                        folded_summary: ep.summary.clone(),
+                        content_sha256: hex::decode(&ep.content_sha256_hex).unwrap_or_default(),
+                        embedding: None,
+                        priority: 0.5,
+                        session_id: ctx.session.map(|s| s.id),
+                    });
+                }
+            }
+        }
+        plan.episode_plans = episodes;
+    }
+
     plan
 }
 
 fn apply_prune_plan(
-    messages: &mut [Value],
+    messages: &mut Vec<Value>,
     plan: &PrunePlan,
     new_block_ids: &HashSet<String>,
     new_blocks_persisted: bool,
@@ -2801,6 +3249,40 @@ fn apply_prune_plan(
             if !newly_committed.contains(ck) {
                 newly_committed.push(ck.clone());
             }
+        }
+    }
+
+    // Apply episodic turn rollups last (splicing `messages` changes indices).
+    // Respect persist-before-mutate: skip non-monotonic episodes if DB insert failed.
+    if !plan.episode_plans.is_empty() {
+        let mut safe_episodes = Vec::with_capacity(plan.episode_plans.len());
+        for ep in &plan.episode_plans {
+            if !ep.is_monotonic && !new_blocks_persisted {
+                continue;
+            }
+            safe_episodes.push(ep.clone());
+            outcome.saved_chars += ep.saved_chars;
+            outcome.folded.push(FoldedRecord {
+                mem_id: ep.mem_id.clone(),
+                kind: "folded".to_string(),
+                path: ep.path.clone(),
+                symbol: format!("turns-{:04}-{:04}", ep.start_turn, ep.end_turn),
+                line_start: 1,
+                line_end: ep.raw_content.lines().count().max(1) as i32,
+                reason: if ep.is_monotonic {
+                    "FoldedMonotonic".to_string()
+                } else {
+                    "FoldedEpisode".to_string()
+                },
+                original_chars: ep.raw_content.len(),
+                saved_chars: ep.saved_chars,
+            });
+            if !ep.is_monotonic && !newly_committed.contains(&ep.commit_key) {
+                newly_committed.push(ep.commit_key.clone());
+            }
+        }
+        if !safe_episodes.is_empty() {
+            sfoltire_core::rollup::apply_episodic_rollup_plans(messages, &safe_episodes);
         }
     }
 
@@ -3070,6 +3552,22 @@ fn raw_mem_ids_from_committed(committed: &HashSet<String>, extra: &[String]) -> 
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for key in committed.iter().chain(extra.iter()) {
+        if let Some(rest) = key.strip_prefix("ep:") {
+            let raw = rest.trim();
+            if raw.starts_with("mem:") && seen.insert(raw.to_string()) {
+                out.push(raw.to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = key.strip_prefix("ndup:") {
+            for part in rest.split('|') {
+                let raw = part.split('#').next().unwrap_or(part).trim();
+                if raw.starts_with("mem:") && seen.insert(raw.to_string()) {
+                    out.push(raw.to_string());
+                }
+            }
+            continue;
+        }
         let raw = key.split('#').next().unwrap_or(key).trim();
         if raw.starts_with("mem:") && seen.insert(raw.to_string()) {
             out.push(raw.to_string());

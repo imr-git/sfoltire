@@ -7662,3 +7662,327 @@ async fn migration_004_lz4_csls_hub_baseline_and_query_bank(pool: PgPool) {
 
     srv_handle.abort();
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn epoch_cot_monotonicity_preserves_epoch2_prefix_after_committed_folds(pool: PgPool) {
+    let proj = "cot-epoch2";
+    let mut cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        preserve_prefix_below_watermark: true,
+        strip_reasoning: false,
+        upstream_max_ctx: Some(16_384),
+        ..Config::default()
+    };
+    cfg.refold.activate_pct = 0.40;
+    cfg.refold.admission_crush_chars = 4_000;
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    let sess = store::ensure_session_with_hash(&pool, proj, "qwen4", Some("h-cot"))
+        .await
+        .unwrap();
+
+    // Epoch 1: raw tool output (26K chars ~ 8.6K tokens > 40% of 16K watermark)
+    // gets swept and folded in Epoch 1, along with an Epoch 1 CoT.
+    let huge_epoch1_log = "epoch1 log line with payload data\n".repeat(800);
+    let epoch1_cot = "Epoch 1 old reasoning that should be pruned on sweep";
+    let mut body_e1 = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            {"role": "system", "content": "You are a coding assistant."},
+            {"role": "user", "content": "Inspect huge log"},
+            {"role": "assistant", "reasoning_content": epoch1_cot, "content": "", "tool_calls": [
+                {"id": "tc_e1", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\":\"cat huge.log\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "tc_e1", "content": huge_epoch1_log},
+            {"role": "assistant", "reasoning_content": "Epoch 1 step 2 cot", "content": "Done E1 step 2."},
+            {"role": "user", "content": "Next?"},
+            {"role": "assistant", "reasoning_content": "Epoch 1 step 3 cot", "content": "Done E1 step 3."},
+            {"role": "user", "content": "Proceed to Epoch 2"}
+        ]
+    });
+    gw.prune_chat_request_session(&mut body_e1, proj, Some("Proceed to Epoch 2"), Some(&sess))
+        .await
+        .unwrap();
+
+    // Reload session with Epoch 1's committed fold + `cot:` keys.
+    let sess_e2 = store::ensure_session_with_hash(&pool, proj, "qwen4", Some("h-cot"))
+        .await
+        .unwrap();
+    assert!(!sess_e2.folded_mem_ids.is_empty());
+
+    // Epoch 2: stateless client resends FULL raw `huge_epoch1_log` (raw > watermark!)
+    // plus 3 new active-epoch CoTs. After monotonic replay, live tokens are well
+    // below watermark, so ALL 3 Epoch 2 CoTs must stay 100% intact.
+    let cot1 = "Epoch 2 step 1 reasoning chain that must stay untouched below H*";
+    let cot2 = "Epoch 2 step 2 reasoning chain that must stay untouched below H*";
+    let cot3 = "Epoch 2 step 3 reasoning chain that must stay untouched below H*";
+    let mut body = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            {"role": "system", "content": "You are a coding assistant."},
+            {"role": "user", "content": "Inspect huge log"},
+            {"role": "assistant", "reasoning_content": epoch1_cot, "content": "", "tool_calls": [
+                {"id": "tc_e1", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\":\"cat huge.log\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "tc_e1", "content": huge_epoch1_log},
+            {"role": "user", "content": "Investigate module A"},
+            {"role": "assistant", "reasoning_content": cot1, "content": "Checking A."},
+            {"role": "user", "content": "Now check module B"},
+            {"role": "assistant", "reasoning_content": cot2, "content": "Checking B."},
+            {"role": "user", "content": "Now check module C"},
+            {"role": "assistant", "reasoning_content": cot3, "content": "Checking C."},
+            {"role": "user", "content": "Summarize findings"}
+        ]
+    });
+
+    gw.prune_chat_request_session(&mut body, proj, Some("Summarize findings"), Some(&sess_e2))
+        .await
+        .unwrap();
+
+    let out = body["messages"].as_array().unwrap();
+    assert!(
+        out[3]["content"].as_str().unwrap().starts_with("[folded:"),
+        "Epoch 1 raw log must stay monotonically folded"
+    );
+    assert_eq!(
+        out[5]["reasoning_content"].as_str(),
+        Some(cot1),
+        "Epoch 2 CoT #1 must NOT be stripped below watermark despite raw Epoch 1 history"
+    );
+    assert_eq!(
+        out[7]["reasoning_content"].as_str(),
+        Some(cot2),
+        "Epoch 2 CoT #2 must remain intact below watermark"
+    );
+    assert_eq!(
+        out[9]["reasoning_content"].as_str(),
+        Some(cot3),
+        "Epoch 2 CoT #3 must remain intact below watermark"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn tail_only_near_dup_diff_collapse_replays_byte_identically_and_persists_raw(pool: PgPool) {
+    let proj = "ndup-proj";
+    let mut cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        upstream_max_ctx: Some(131_072),
+        ..Config::default()
+    };
+    cfg.refold.activate_pct = 0.60;
+    cfg.refold.admission_crush_chars = 10_000;
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    let sess = store::ensure_session_with_hash(&pool, proj, "qwen4", Some("h-ndup"))
+        .await
+        .unwrap();
+
+    let mut base_log = String::new();
+    for i in 0..45 {
+        base_log.push_str(&format!(
+            "2026-12-19T10:00:{:02}Z INFO runner ptr=0x7f1000{:04x} case_{i:03} result=PASS\n",
+            i % 60,
+            i
+        ));
+    }
+    let delta_log = base_log.replace("case_022 result=PASS", "case_022 result=FAIL_ASSERTION");
+
+    // Turn 2: `tool 1` (base_log) is in prefix; `tool 2` (delta_log) arrives in tail.
+    let mut body_t2 = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            {"role": "system", "content": "You are a coding assistant."},
+            {"role": "user", "content": "Run tests"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "tc1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"logs/run.log\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "tc1", "content": base_log},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "tc2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"logs/run.log\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "tc2", "content": delta_log}
+        ]
+    });
+
+    gw.prune_chat_request_session(&mut body_t2, proj, Some("Run tests"), Some(&sess))
+        .await
+        .unwrap();
+
+    let msgs_t2 = body_t2["messages"].as_array().unwrap();
+    // Prefix observation `tool 1` is untouched.
+    assert_eq!(msgs_t2[3]["content"].as_str().unwrap(), base_log);
+    // Tail observation `tool 2` collapsed to compact DELTA stub.
+    let stub_t2 = msgs_t2[5]["content"].as_str().unwrap().to_string();
+    assert!(
+        stub_t2.starts_with("[DELTA vs mem:"),
+        "expected DELTA stub, got: {stub_t2}"
+    );
+    assert!(stub_t2.contains("FAIL_ASSERTION"));
+
+    // Both raw_contents persisted losslessly in Postgres.
+    let persisted_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_blocks WHERE project = $1")
+            .bind(proj)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        persisted_count >= 2,
+        "expected both base and delta raw blocks in DB"
+    );
+
+    // Turn 3: stateless client resends raw `tool 1` + raw `tool 2` + new assistant + `tool 3`.
+    // `tool 2` must replay byte-identically to `stub_t2`.
+    let sess_t3 = store::ensure_session_with_hash(&pool, proj, "qwen4", Some("h-ndup"))
+        .await
+        .unwrap();
+    let mut body_t3 = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            {"role": "system", "content": "You are a coding assistant."},
+            {"role": "user", "content": "Run tests"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "tc1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"logs/run.log\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "tc1", "content": base_log},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "tc2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"logs/run.log\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "tc2", "content": delta_log},
+            {"role": "assistant", "content": "Analyzing case_022 failure."},
+            {"role": "user", "content": "Fix it"}
+        ]
+    });
+
+    gw.prune_chat_request_session(&mut body_t3, proj, Some("Fix it"), Some(&sess_t3))
+        .await
+        .unwrap();
+    let msgs_t3 = body_t3["messages"].as_array().unwrap();
+    assert_eq!(msgs_t3[3]["content"].as_str().unwrap(), base_log);
+    assert_eq!(
+        msgs_t3[5]["content"].as_str().unwrap(),
+        stub_t2,
+        "Turn 3 stateless replay must reproduce exact same DELTA stub bytes"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn pure_chat_episodic_rollup_persists_lossless_and_preserves_role_alternation(pool: PgPool) {
+    let proj = "rollup-chat";
+    let cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        upstream_max_ctx: Some(131_072),
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let sess = store::ensure_session_with_hash(&pool, proj, "qwen4", Some("h-rollup"))
+        .await
+        .unwrap();
+
+    // Build ~270 short pure-chat turns (~1.8K chars/turn => ~486K chars ~137K+ tokens > 131K).
+    let mut msgs = vec![serde_json::json!({
+        "role": "system",
+        "content": "You are a concise assistant."
+    })];
+    for t in 0..270usize {
+        let u = format!("Turn {t:04} user spec: {}", "topic ".repeat(145));
+        let a = format!("Turn {t:04} reply: {}", "detail ".repeat(125));
+        msgs.push(serde_json::json!({"role": "user", "content": u}));
+        msgs.push(serde_json::json!({"role": "assistant", "content": a}));
+    }
+    msgs.push(serde_json::json!({"role": "user", "content": "What was in Turn 0005?"}));
+
+    let mut body = serde_json::json!({
+        "model": "qwen4",
+        "max_tokens": 4096,
+        "messages": msgs.clone()
+    });
+
+    let outcome = gw
+        .prune_chat_request_session(&mut body, proj, Some("What was in Turn 0005?"), Some(&sess))
+        .await
+        .unwrap();
+    assert!(
+        outcome.saved_chars > 100_000,
+        "expected substantial episodic savings"
+    );
+
+    let out_msgs = body["messages"].as_array().unwrap();
+    // Strict Jinja role alternation: system -> (user -> assistant)* -> user.
+    assert_eq!(out_msgs[0]["role"], "system");
+    for (idx, m) in out_msgs.iter().enumerate().skip(1) {
+        let expected = if idx % 2 == 1 { "user" } else { "assistant" };
+        assert_eq!(
+            m["role"].as_str().unwrap(),
+            expected,
+            "broken alternation at {idx}"
+        );
+    }
+    // First complete turn (spec) pinned intact.
+    assert!(out_msgs[1]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("Turn 0000 user spec:"));
+    assert!(out_msgs[2]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("Turn 0000 reply:"));
+    // Episode stubs present and persisted in Postgres with `source_kind = 'folded'`.
+    let ep_blocks: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT mem_id, source_kind, path FROM memory_blocks WHERE project = $1 AND path LIKE 'episode/turns-%' ORDER BY path",
+    )
+    .bind(proj)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !ep_blocks.is_empty(),
+        "expected persisted episode blocks in DB"
+    );
+    for (mem_id, kind, path) in &ep_blocks {
+        assert_eq!(kind, "folded");
+        assert!(path.starts_with("episode/turns-"));
+        let recalled = gw.recall(mem_id).await.unwrap().expect("recall episode");
+        assert!(
+            recalled.raw_content.contains("[turn "),
+            "episode raw_content must preserve full lossless transcript"
+        );
+    }
+
+    // Subsequent turn replays committed episode batches identically.
+    let sess_next = store::ensure_session_with_hash(&pool, proj, "qwen4", Some("h-rollup"))
+        .await
+        .unwrap();
+    let mut body_next = serde_json::json!({
+        "model": "qwen4",
+        "max_tokens": 4096,
+        "messages": msgs
+    });
+    gw.prune_chat_request_session(
+        &mut body_next,
+        proj,
+        Some("What was in Turn 0005?"),
+        Some(&sess_next),
+    )
+    .await
+    .unwrap();
+    let ep_stubs_t1: Vec<&str> = out_msgs
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .filter(|s| s.starts_with("[folded:episode "))
+        .collect();
+    let ep_stubs_t2: Vec<&str> = body_next["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .filter(|s| s.starts_with("[folded:episode "))
+        .collect();
+    assert_eq!(
+        ep_stubs_t1, ep_stubs_t2,
+        "subsequent turn must replay committed episode stubs byte-identically"
+    );
+}
