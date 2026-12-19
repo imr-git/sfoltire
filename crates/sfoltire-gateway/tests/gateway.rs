@@ -5965,3 +5965,478 @@ async fn project_scoped_url_rejects_traversal_encoded_slashes_and_enforces_beare
         assert_eq!(status, 400, "expected 400 for raw URI {bad_uri}");
     }
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn migration_003_backfill_batches_chunks_and_preserves_unchanged_hashes(pool: PgPool) {
+    struct BatchEmbedResponder {
+        batch_sizes: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl Respond for BatchEmbedResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let payload: serde_json::Value =
+                serde_json::from_slice(&request.body).unwrap_or_default();
+            let inputs = payload["input"].as_array().cloned().unwrap_or_default();
+            self.batch_sizes.lock().unwrap().push(inputs.len());
+            let data: Vec<serde_json::Value> = inputs
+                .iter()
+                .enumerate()
+                .map(|(idx, val)| {
+                    let txt = val.as_str().unwrap_or("");
+                    let hv = vector_for(txt);
+                    let floats: Vec<f32> = hv.as_slice().iter().map(|x| x.to_f32()).collect();
+                    serde_json::json!({
+                        "index": idx,
+                        "embedding": floats,
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data }))
+        }
+    }
+
+    // 1. Verify 003 schema and indexes exist in the temporary database.
+    let idx_names: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname FROM pg_indexes WHERE tablename = 'memory_block_chunks' ORDER BY indexname",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for required in [
+        "idx_memory_block_chunks_embedding",
+        "idx_memory_block_chunks_legacy",
+        "idx_memory_block_chunks_project",
+    ] {
+        assert!(
+            idx_names.iter().any(|n| n == required),
+            "missing index {required} in {idx_names:?}"
+        );
+    }
+
+    // 2. Seed three pre-003 single-vector rows and apply the exact 003 seed predicate:
+    //    - Block A: 850-char AST symbol (`symbol != ''` and `<= 1200` chars) -> is_legacy_single = FALSE
+    //    - Block B: ~3.4K-char prose/tool output (`symbol == ''` and `> 600` chars) -> is_legacy_single = TRUE
+    //    - Block C: ~2.9K-char oversized AST symbol (`symbol != ''` and `> 1200` chars) -> is_legacy_single = TRUE
+    let mut compact_sym = String::from("pub fn parse_cfg(input: &str) -> usize {\n");
+    while compact_sym.chars().count() < 830 {
+        compact_sym.push_str("    let acc = input.len() + 1;\n");
+    }
+    compact_sym.push_str("    42\n}\n");
+    assert!(
+        (800..=1100).contains(&compact_sym.chars().count()),
+        "unexpected compact_sym len {}",
+        compact_sym.chars().count()
+    );
+
+    let mut prose_tool = String::new();
+    for i in 1..=32 {
+        prose_tool.push_str(&format!(
+            "Paragraph {i:02} records long contextual telemetry and architectural notes across multiple sentences.\n\n"
+        ));
+    }
+    assert!(prose_tool.chars().count() > 3_000);
+
+    let mut huge_sym = String::from("pub fn big_fn(seed: usize) -> usize {\n");
+    for i in 0..85 {
+        huge_sym.push_str(&format!("    let stage_{i:02} = seed.wrapping_add({i});\n"));
+    }
+    huge_sym.push_str("    seed\n}\n");
+    assert!(huge_sym.chars().count() > 2_600);
+
+    let blk_a = block(
+        "proj-c2",
+        "read",
+        "src/cfg.rs",
+        "parse_cfg",
+        &compact_sym,
+        None,
+    );
+    let blk_b = block(
+        "proj-c2",
+        "tool",
+        "logs/chapter_003.txt",
+        "",
+        &prose_tool,
+        None,
+    );
+    let blk_c = block(
+        "proj-c2",
+        "read",
+        "src/engine.rs",
+        "big_fn",
+        &huge_sym,
+        None,
+    );
+
+    for b in [&blk_a, &blk_b, &blk_c] {
+        let seed_vec = vector_for(&b.mem_id);
+        sqlx::query(
+            r#"
+            INSERT INTO memory_blocks
+                (mem_id, project, source_kind, path, symbol, line_start, line_end,
+                 raw_content, folded_summary, content_sha256, embedding, embedding_dim, priority)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1024, 1.0)
+            "#,
+        )
+        .bind(&b.mem_id)
+        .bind(&b.project)
+        .bind(&b.source_kind)
+        .bind(&b.path)
+        .bind(&b.symbol)
+        .bind(b.line_start)
+        .bind(b.line_end)
+        .bind(&b.raw_content)
+        .bind(&b.folded_summary)
+        .bind(&b.content_sha256)
+        .bind(&seed_vec)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Run the exact 003 zero-downtime seed INSERT ... SELECT.
+    sqlx::query(
+        r#"
+        INSERT INTO memory_block_chunks
+            (block_id, project, chunk_idx, line_start, line_end, chunk_chars,
+             is_legacy_single, embedding, embedding_dim)
+        SELECT mem_id,
+               project,
+               0::smallint,
+               GREATEST(line_start, 1),
+               GREATEST(line_end, line_start, 1),
+               LEAST(char_length(raw_content), 1600),
+               (char_length(raw_content) > 600 AND (symbol = '' OR char_length(raw_content) > 1200)),
+               embedding,
+               COALESCE(embedding_dim, 1024::smallint)
+        FROM memory_blocks
+        WHERE project = 'proj-c2' AND embedding IS NOT NULL
+        ON CONFLICT (block_id, chunk_idx) DO NOTHING
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let legacy_a: bool = sqlx::query_scalar(
+        "SELECT is_legacy_single FROM memory_block_chunks WHERE block_id = $1 AND chunk_idx = 0",
+    )
+    .bind(&blk_a.mem_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let legacy_b: bool = sqlx::query_scalar(
+        "SELECT is_legacy_single FROM memory_block_chunks WHERE block_id = $1 AND chunk_idx = 0",
+    )
+    .bind(&blk_b.mem_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let legacy_c: bool = sqlx::query_scalar(
+        "SELECT is_legacy_single FROM memory_block_chunks WHERE block_id = $1 AND chunk_idx = 0",
+    )
+    .bind(&blk_c.mem_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!legacy_a, "850-char AST symbol must NOT be flagged legacy");
+    assert!(legacy_b, "3.4K prose/tool block must be flagged legacy");
+    assert!(legacy_c, "2.9K AST symbol must be flagged legacy");
+    assert!(store::has_blocks_needing_chunk_backfill(&pool)
+        .await
+        .unwrap());
+
+    // 3. Mount wiremock embedder and run background backfill (`spawn_reembed_job`).
+    let mock_embed = MockServer::start().await;
+    let batch_sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(BatchEmbedResponder {
+            batch_sizes: batch_sizes.clone(),
+        })
+        .mount(&mock_embed)
+        .await;
+
+    let cfg = Config {
+        project: "proj-c2".to_string(),
+        embed_enabled: true,
+        embed_url: format!("{}/v1", mock_embed.uri()),
+        embed_model: "microsoft/harrier-oss-v1-0.6b".to_string(),
+        embed_dim: 1024,
+        embed_batch: 64,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let job_id = sfoltire_gateway::indexer::spawn_reembed_job(
+        gw.clone(),
+        Some("proj-c2".to_string()),
+        false,
+    );
+
+    for _ in 0..80 {
+        let snap = gw.activity.snapshot();
+        if snap
+            .recent_jobs
+            .iter()
+            .any(|j| j.id == job_id && j.status != "running")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(!store::has_blocks_needing_chunk_backfill(&pool)
+        .await
+        .unwrap());
+
+    let expected_b_chunks = sfoltire_gateway::chunking::chunk_new_block(&blk_b).len();
+    let expected_c_chunks = sfoltire_gateway::chunking::chunk_new_block(&blk_c).len();
+    assert!(expected_b_chunks >= 6);
+    assert!(expected_c_chunks >= 2);
+
+    let recorded_batches = batch_sizes.lock().unwrap().clone();
+    assert_eq!(
+        recorded_batches,
+        vec![expected_b_chunks + expected_c_chunks],
+        "backfill must send sub-chunks in batched HTTP requests and skip non-legacy 850c AST symbols"
+    );
+
+    let count_a: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_block_chunks WHERE block_id = $1")
+            .bind(&blk_a.mem_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let count_b: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_block_chunks WHERE block_id = $1")
+            .bind(&blk_b.mem_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let count_c: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_block_chunks WHERE block_id = $1")
+            .bind(&blk_c.mem_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count_a, 1);
+    assert_eq!(count_b, expected_b_chunks as i64);
+    assert_eq!(count_c, expected_c_chunks as i64);
+
+    // Check centroid compatibility shim in `memory_blocks.embedding` is unit-norm.
+    let updated_b = store::get_memory_block(&pool, &blk_b.mem_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let centroid_b = updated_b.embedding.expect("centroid shim populated");
+    let norm_sq: f32 = centroid_b
+        .as_slice()
+        .iter()
+        .map(|v| {
+            let f = v.to_f32();
+            f * f
+        })
+        .sum();
+    assert!((norm_sq - 1.0).abs() < 1e-2, "centroid norm_sq={norm_sq}");
+
+    // 4. Re-upsert Block B with IDENTICAL `content_sha256` and `embedding: None`:
+    //    existing sub-chunks and centroid must NOT be wiped.
+    store::upsert_memory_blocks(&pool, std::slice::from_ref(&blk_b))
+        .await
+        .unwrap();
+    let count_b_after_same: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_block_chunks WHERE block_id = $1")
+            .bind(&blk_b.mem_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let still_embedded_b = store::get_memory_block(&pool, &blk_b.mem_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .embedding;
+    assert_eq!(count_b_after_same, expected_b_chunks as i64);
+    assert!(still_embedded_b.is_some());
+
+    // 5. Re-upsert Block C (`same mem_id`) with shortened content (`changed content_sha256`):
+    //    stale chunks are purged immediately and re-embedding leaves 0 orphaned tail chunks.
+    let short_body = "pub fn big_fn(seed: usize) -> usize {\n    seed + 1\n}\n";
+    let mut shrunk_c = blk_c.clone();
+    shrunk_c.raw_content = short_body.to_string();
+    shrunk_c.line_end = 3;
+    shrunk_c.content_sha256 =
+        hex::decode(FoldedBlock::content_hash(short_body)).unwrap_or_default();
+    shrunk_c.embedding = None;
+
+    store::upsert_memory_blocks(&pool, std::slice::from_ref(&shrunk_c))
+        .await
+        .unwrap();
+    let purged_c: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_block_chunks WHERE block_id = $1")
+            .bind(&shrunk_c.mem_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let nulled_c = store::get_memory_block(&pool, &shrunk_c.mem_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .embedding;
+    assert_eq!(purged_c, 0, "stale chunks must be purged on hash change");
+    assert!(nulled_c.is_none());
+
+    let job_id2 = sfoltire_gateway::indexer::spawn_reembed_job(
+        gw.clone(),
+        Some("proj-c2".to_string()),
+        false,
+    );
+    for _ in 0..80 {
+        let snap = gw.activity.snapshot();
+        if snap
+            .recent_jobs
+            .iter()
+            .any(|j| j.id == job_id2 && j.status != "running")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let final_c_indices: Vec<i16> = sqlx::query_scalar(
+        "SELECT chunk_idx FROM memory_block_chunks WHERE block_id = $1 ORDER BY chunk_idx",
+    )
+    .bind(&shrunk_c.mem_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        final_c_indices,
+        vec![0],
+        "shrunk block must have exactly chunk 0 with zero orphaned tail chunks"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn chunk_cleanup_on_space_signature_change_project_delete_and_db_reset(pool: PgPool) {
+    let populate_two_projects = |pool: PgPool| async move {
+        store::upsert_project(&pool, "proj-a", "Proj A", "", "code", "")
+            .await
+            .unwrap();
+        store::upsert_project(&pool, "proj-b", "Proj B", "", "code", "")
+            .await
+            .unwrap();
+        let ba = block(
+            "proj-a",
+            "tool",
+            "logs/a.log",
+            "",
+            &"alpha line with details\n".repeat(45),
+            None,
+        );
+        let bb = block(
+            "proj-b",
+            "tool",
+            "logs/b.log",
+            "",
+            &"beta line with details\n".repeat(45),
+            None,
+        );
+        store::upsert_memory_blocks(&pool, &[ba.clone(), bb.clone()])
+            .await
+            .unwrap();
+        for b in [&ba, &bb] {
+            let prep = sfoltire_gateway::chunking::chunk_new_block(b);
+            assert!(prep.len() >= 2);
+            let encoded = EncodedBlockChunks {
+                mem_id: b.mem_id.clone(),
+                project: b.project.clone(),
+                centroid: vector_for(&b.mem_id),
+                raw_dim: 1024,
+                chunks: prep
+                    .into_iter()
+                    .map(|c| EncodedChunk {
+                        chunk_idx: c.chunk_idx,
+                        line_start: c.line_start,
+                        line_end: c.line_end,
+                        chunk_chars: c.chunk_chars,
+                        embedding: vector_for(&c.embed_text),
+                    })
+                    .collect(),
+            };
+            store::replace_block_chunks_and_centroids(&pool, &[encoded])
+                .await
+                .unwrap();
+        }
+    };
+
+    populate_two_projects(pool.clone()).await;
+
+    // 1. `delete_project_cascade` cleans `proj-a` chunks while leaving `proj-b` intact.
+    assert!(store::delete_project_cascade(&pool, "proj-a")
+        .await
+        .unwrap());
+    let chunks_a: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_block_chunks WHERE project = 'proj-a'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let chunks_b: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_block_chunks WHERE project = 'proj-b'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(chunks_a, 0);
+    assert!(chunks_b >= 2);
+
+    // 2. `sync_embed_space_signature` change invalidates both `memory_block_chunks` and centroids atomically.
+    assert_eq!(
+        store::sync_embed_space_signature(&pool, "harrier-oss-v1-0.6b")
+            .await
+            .unwrap(),
+        0
+    );
+    let invalidated = store::sync_embed_space_signature(&pool, "bge-m3")
+        .await
+        .unwrap();
+    assert!(invalidated >= 1);
+    let total_chunks_after_sig: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_block_chunks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let non_null_centroids: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_blocks WHERE embedding IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(total_chunks_after_sig, 0);
+    assert_eq!(non_null_centroids, 0);
+
+    // 3. `POST /v1/db/reset` truncates `memory_block_chunks` along with all other tables.
+    populate_two_projects(pool.clone()).await;
+    let before_reset: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_block_chunks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(before_reset >= 4);
+
+    let base = spawn_router(gateway(pool.clone())).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/db/reset"))
+        .json(&serde_json::json!({ "confirm": "RESET_ALL" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let after_reset_chunks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_block_chunks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let after_reset_blocks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_blocks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(after_reset_chunks, 0);
+    assert_eq!(after_reset_blocks, 0);
+}

@@ -880,7 +880,56 @@ fn parse_embeddings(payload: &Value) -> Result<Vec<Vec<f32>>, GatewayError> {
 #[derive(Debug, Clone)]
 pub struct EmbedJob {
     pub mem_id: String,
-    pub text: String,
+    pub project: String,
+    pub chunks: Vec<crate::chunking::PreparedChunk>,
+}
+
+impl EmbedJob {
+    pub fn from_new_block(block: &crate::db::models::NewMemoryBlock) -> Self {
+        Self {
+            mem_id: block.mem_id.clone(),
+            project: block.project.clone(),
+            chunks: crate::chunking::chunk_new_block(block),
+        }
+    }
+
+    pub fn from_memory_block(block: &crate::db::models::MemoryBlock) -> Self {
+        Self {
+            mem_id: block.mem_id.clone(),
+            project: block.project.clone(),
+            chunks: crate::chunking::chunk_memory_block(block),
+        }
+    }
+}
+
+/// Defer background embedding batches when an LLM request is active on a
+/// shared single-process server (e.g. Ollama / LM Studio), reading `embed_defer_secs`
+/// live so runtime Settings changes apply immediately.
+pub(crate) async fn defer_while_llm_active(
+    activity: &crate::activity::ActivityRegistry,
+    runtime: &Arc<std::sync::RwLock<Arc<Config>>>,
+) {
+    let live = runtime.read().ok().map(|g| Arc::clone(&g));
+    let Some(cfg) = live else {
+        return;
+    };
+    let defer_secs = cfg.embed_defer_secs;
+    if defer_secs > 0 && crate::config::same_host_port(&cfg.embed_url, &cfg.upstream_url) {
+        let limit = Duration::from_secs(defer_secs);
+        let mut waited = Duration::ZERO;
+        let mut logged = false;
+        while activity.active_request_count() > 0 && waited < limit {
+            if !logged {
+                logged = true;
+                tracing::debug!(
+                    defer_secs,
+                    "embedding batch deferred while an LLM request is active"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            waited += Duration::from_millis(250);
+        }
+    }
 }
 
 /// Spawn the background embedder. Returns the bounded sender: `try_send` never
@@ -920,29 +969,7 @@ async fn embed_worker_loop(
         let Some(client) = active_client else {
             continue;
         };
-        // One Ollama / LM Studio process serves both LLM and embeddings: a
-        // background batch must not steal CPU from the user's next turn. The
-        // setting is read live so a Settings-UI change applies immediately.
-        let live = runtime.read().ok().map(|g| Arc::clone(&g));
-        if let Some(cfg) = live {
-            let defer_secs = cfg.embed_defer_secs;
-            if defer_secs > 0 && crate::config::same_host_port(&cfg.embed_url, &cfg.upstream_url) {
-                let limit = Duration::from_secs(defer_secs);
-                let mut waited = Duration::ZERO;
-                let mut logged = false;
-                while activity.active_request_count() > 0 && waited < limit {
-                    if !logged {
-                        logged = true;
-                        tracing::debug!(
-                            defer_secs,
-                            "embedding batch deferred while an LLM request is active"
-                        );
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    waited += Duration::from_millis(250);
-                }
-            }
-        }
+        defer_while_llm_active(&activity, &runtime).await;
         if let Err(e) = embed_batch(&pool, &client, &jobs).await {
             tracing::warn!(error = %e, count = jobs.len(), "embedding batch failed; retrying once");
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -954,20 +981,83 @@ async fn embed_worker_loop(
     tracing::debug!("embed worker stopped");
 }
 
+/// Flatten all sub-chunks across `jobs` into batched HTTP `embed_documents`
+/// calls and assemble per-block `EncodedBlockChunks` + compatibility L2 centroids.
+pub async fn encode_jobs_with_client(
+    client: &EmbedClient,
+    jobs: &[EmbedJob],
+) -> Result<Vec<crate::db::models::EncodedBlockChunks>, GatewayError> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total_chunks: usize = jobs.iter().map(|j| j.chunks.len()).sum();
+    let mut flat_texts = Vec::with_capacity(total_chunks);
+    for job in jobs {
+        for ch in &job.chunks {
+            flat_texts.push(ch.embed_text.clone());
+        }
+    }
+    if flat_texts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let vectors = client.embed_documents(&flat_texts).await?;
+    if vectors.len() != flat_texts.len() {
+        return Err(GatewayError::Embed(format!(
+            "embedding count mismatch: sent {}, received {}",
+            flat_texts.len(),
+            vectors.len()
+        )));
+    }
+
+    let mut out = Vec::with_capacity(jobs.len());
+    let mut offset = 0usize;
+    for job in jobs {
+        let count = job.chunks.len();
+        if count == 0 {
+            continue;
+        }
+        let slice = &vectors[offset..offset + count];
+        offset += count;
+
+        let Some((centroid, raw_dim)) = crate::chunking::centroid_halfvec(slice) else {
+            continue;
+        };
+        let encoded_chunks = job
+            .chunks
+            .iter()
+            .zip(slice.iter())
+            .map(|(ch, raw_vec)| crate::db::models::EncodedChunk {
+                chunk_idx: ch.chunk_idx,
+                line_start: ch.line_start,
+                line_end: ch.line_end,
+                chunk_chars: ch.chunk_chars,
+                embedding: to_storage_halfvec(raw_vec).0,
+            })
+            .collect();
+
+        out.push(crate::db::models::EncodedBlockChunks {
+            mem_id: job.mem_id.clone(),
+            project: job.project.clone(),
+            centroid,
+            raw_dim,
+            chunks: encoded_chunks,
+        });
+    }
+    Ok(out)
+}
+
 pub async fn embed_batch(
     pool: &PgPool,
     client: &EmbedClient,
     jobs: &[EmbedJob],
 ) -> Result<(), GatewayError> {
-    let texts: Vec<String> = jobs.iter().map(|j| j.text.clone()).collect();
-    let vectors = client.embed_documents(&texts).await?;
-    for (job, vector) in jobs.iter().zip(vectors.iter()) {
-        let (hv, raw_dim) = to_storage_halfvec(vector);
-        if let Err(e) = store::set_embedding_with_dim(pool, &job.mem_id, &hv, raw_dim).await {
-            tracing::warn!(mem_id = %job.mem_id, error = %e, "failed to store embedding");
-        }
-    }
-    tracing::debug!(count = jobs.len(), "embedded memory blocks");
+    let encoded = encode_jobs_with_client(client, jobs).await?;
+    store::replace_block_chunks_and_centroids(pool, &encoded).await?;
+    tracing::debug!(
+        blocks = encoded.len(),
+        "embedded memory blocks and sub-chunks"
+    );
     Ok(())
 }
 

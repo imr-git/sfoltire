@@ -211,7 +211,7 @@ pub struct Gateway {
     pub pool: PgPool,
     pub http: reqwest::Client,
     /// Hot-swappable runtime configuration (Settings UI / `POST /v1/settings`).
-    runtime: Arc<std::sync::RwLock<Arc<Config>>>,
+    pub(crate) runtime: Arc<std::sync::RwLock<Arc<Config>>>,
     /// Hot-swappable embedder client (rebuilt when URL/model/dim change).
     embed_slot: Arc<std::sync::RwLock<Option<EmbedClient>>>,
     pub adapter: Arc<dyn ReasoningAdapter>,
@@ -745,6 +745,11 @@ impl Gateway {
         let invalidated = store::sync_embed_space_signature(&self.pool, &sig).await?;
         if invalidated > 0 {
             let _ = crate::indexer::spawn_reembed_job(self.clone(), None, true);
+        } else if store::has_blocks_needing_chunk_backfill(&self.pool)
+            .await
+            .unwrap_or(false)
+        {
+            let _ = crate::indexer::spawn_reembed_job(self.clone(), None, false);
         }
         Ok(invalidated)
     }
@@ -1903,10 +1908,7 @@ impl Gateway {
             store::upsert_memory_blocks(&self.pool, &new_blocks).await?;
             if let Some(tx) = &self.embed_tx {
                 for block in &new_blocks {
-                    let job = EmbedJob {
-                        mem_id: block.mem_id.clone(),
-                        text: block.text_for_embedding(),
-                    };
+                    let job = EmbedJob::from_new_block(block);
                     if tx.try_send(job).is_err() {
                         tracing::warn!("embedding queue full; block stored without vector");
                     }

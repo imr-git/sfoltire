@@ -660,28 +660,103 @@ where
         session_ids.push(b.session_id);
     }
 
-    let result = sqlx::query(
+    let count = sqlx::query_scalar::<_, i64>(
         r#"
-        INSERT INTO memory_blocks
-            (mem_id, project, source_kind, path, symbol, line_start, line_end,
-             raw_content, folded_summary, content_sha256, embedding, priority, session_id)
-        SELECT * FROM UNNEST(
-            $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
-            $6::int[], $7::int[], $8::text[], $9::text[], $10::bytea[],
-            $11::halfvec[], $12::real[], $13::uuid[]
+        WITH input_rows AS (
+            SELECT DISTINCT ON (mem_id)
+                   mem_id, project, source_kind, path, symbol,
+                   line_start, line_end, raw_content, folded_summary,
+                   content_sha256, embedding, priority, session_id
+            FROM UNNEST(
+                $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+                $6::int[], $7::int[], $8::text[], $9::text[], $10::bytea[],
+                $11::halfvec[], $12::real[], $13::uuid[]
+            ) AS t(
+                mem_id, project, source_kind, path, symbol,
+                line_start, line_end, raw_content, folded_summary,
+                content_sha256, embedding, priority, session_id
+            )
+            ORDER BY mem_id
+        ),
+        stale_null_embed AS (
+            SELECT mb.mem_id
+            FROM memory_blocks mb
+            JOIN input_rows ir ON ir.mem_id = mb.mem_id
+            WHERE mb.project = ir.project
+              AND ir.embedding IS NULL
+              AND mb.content_sha256 IS DISTINCT FROM ir.content_sha256
+        ),
+        inline_embed_rows AS (
+            SELECT ir.mem_id
+            FROM input_rows ir
+            LEFT JOIN memory_blocks mb ON mb.mem_id = ir.mem_id
+            WHERE ir.embedding IS NOT NULL
+              AND (mb.mem_id IS NULL OR mb.project = ir.project)
+        ),
+        purged_chunks AS (
+            DELETE FROM memory_block_chunks
+            WHERE block_id IN (SELECT mem_id FROM stale_null_embed)
+               OR (chunk_idx > 0 AND block_id IN (SELECT mem_id FROM inline_embed_rows))
+        ),
+        upserted AS (
+            INSERT INTO memory_blocks
+                (mem_id, project, source_kind, path, symbol, line_start, line_end,
+                 raw_content, folded_summary, content_sha256, embedding, embedding_dim,
+                 priority, session_id)
+            SELECT mem_id, project, source_kind, path, symbol, line_start, line_end,
+                   raw_content, folded_summary, content_sha256, embedding,
+                   CASE WHEN embedding IS NOT NULL THEN 1024::smallint ELSE NULL END,
+                   priority, session_id
+            FROM input_rows
+            ON CONFLICT (mem_id) DO UPDATE SET
+                raw_content    = EXCLUDED.raw_content,
+                folded_summary = EXCLUDED.folded_summary,
+                content_sha256 = EXCLUDED.content_sha256,
+                line_start     = EXCLUDED.line_start,
+                line_end       = EXCLUDED.line_end,
+                embedding      = CASE
+                    WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embedding
+                    WHEN memory_blocks.content_sha256 IS DISTINCT FROM EXCLUDED.content_sha256 THEN NULL
+                    ELSE memory_blocks.embedding
+                END,
+                embedding_dim  = CASE
+                    WHEN EXCLUDED.embedding IS NOT NULL THEN 1024::smallint
+                    WHEN memory_blocks.content_sha256 IS DISTINCT FROM EXCLUDED.content_sha256 THEN NULL
+                    ELSE memory_blocks.embedding_dim
+                END,
+                priority       = GREATEST(memory_blocks.priority, EXCLUDED.priority),
+                session_id     = CASE
+                    WHEN EXCLUDED.session_id IS NULL THEN NULL
+                    ELSE COALESCE(memory_blocks.session_id, EXCLUDED.session_id)
+                END
+            WHERE memory_blocks.project = EXCLUDED.project
+            RETURNING mem_id, project, line_start, line_end, raw_content, embedding, embedding_dim
+        ),
+        mirrored_inline_chunks AS (
+            INSERT INTO memory_block_chunks
+                (block_id, project, chunk_idx, line_start, line_end, chunk_chars,
+                 is_legacy_single, embedding, embedding_dim)
+            SELECT u.mem_id,
+                   u.project,
+                   0::smallint,
+                   GREATEST(u.line_start, 1),
+                   GREATEST(u.line_end, u.line_start, 1),
+                   char_length(u.raw_content),
+                   FALSE,
+                   u.embedding,
+                   COALESCE(u.embedding_dim, 1024::smallint)
+            FROM upserted u
+            WHERE u.embedding IS NOT NULL
+            ON CONFLICT (block_id, chunk_idx) DO UPDATE SET
+                project          = EXCLUDED.project,
+                line_start       = EXCLUDED.line_start,
+                line_end         = EXCLUDED.line_end,
+                chunk_chars      = EXCLUDED.chunk_chars,
+                is_legacy_single = FALSE,
+                embedding        = EXCLUDED.embedding,
+                embedding_dim    = EXCLUDED.embedding_dim
         )
-        ON CONFLICT (mem_id) DO UPDATE SET
-            raw_content    = EXCLUDED.raw_content,
-            folded_summary = EXCLUDED.folded_summary,
-            line_start     = EXCLUDED.line_start,
-            line_end       = EXCLUDED.line_end,
-            embedding      = COALESCE(EXCLUDED.embedding, memory_blocks.embedding),
-            priority       = GREATEST(memory_blocks.priority, EXCLUDED.priority),
-            session_id     = CASE
-                WHEN EXCLUDED.session_id IS NULL THEN NULL
-                ELSE COALESCE(memory_blocks.session_id, EXCLUDED.session_id)
-            END
-        WHERE memory_blocks.project = EXCLUDED.project
+        SELECT COUNT(*)::bigint FROM upserted
         "#,
     )
     .bind(&mem_ids)
@@ -697,10 +772,10 @@ where
     .bind(&embeddings)
     .bind(&priorities)
     .bind(&session_ids)
-    .execute(executor)
+    .fetch_one(executor)
     .await?;
 
-    Ok(result.rows_affected())
+    Ok(count.max(0) as u64)
 }
 
 pub async fn get_memory_block(
@@ -736,19 +811,185 @@ pub async fn set_embedding(
     set_embedding_with_dim(pool, mem_id, embedding, dim).await
 }
 
+/// Write a single-vector embedding to `memory_blocks.embedding` (compatibility
+/// shim) and mirror it as `chunk_idx = 0` in `memory_block_chunks`.
+/// Multi-chunk pipelines use [`replace_block_chunks_and_centroids`] instead.
 pub async fn set_embedding_with_dim(
     pool: &PgPool,
     mem_id: &str,
     embedding: &HalfVector,
     raw_dim: i16,
 ) -> Result<(), GatewayError> {
-    sqlx::query("UPDATE memory_blocks SET embedding = $2, embedding_dim = $3 WHERE mem_id = $1")
+    let mut tx = pool.begin().await?;
+    let meta = sqlx::query_as::<_, (String, i32, i32, i32)>(
+        r#"
+        UPDATE memory_blocks
+        SET embedding = $2, embedding_dim = $3
+        WHERE mem_id = $1
+        RETURNING project, line_start, line_end, char_length(raw_content)
+        "#,
+    )
+    .bind(mem_id)
+    .bind(embedding)
+    .bind(raw_dim)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some((project, line_start, line_end, chunk_chars)) = meta {
+        sqlx::query("DELETE FROM memory_block_chunks WHERE block_id = $1 AND chunk_idx > 0")
+            .bind(mem_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO memory_block_chunks
+                (block_id, project, chunk_idx, line_start, line_end, chunk_chars,
+                 is_legacy_single, embedding, embedding_dim)
+            VALUES ($1, $2, 0, GREATEST($3, 1), GREATEST($4, $3, 1), $5, FALSE, $6, $7)
+            ON CONFLICT (block_id, chunk_idx) DO UPDATE SET
+                project          = EXCLUDED.project,
+                line_start       = EXCLUDED.line_start,
+                line_end         = EXCLUDED.line_end,
+                chunk_chars      = EXCLUDED.chunk_chars,
+                is_legacy_single = FALSE,
+                embedding        = EXCLUDED.embedding,
+                embedding_dim    = EXCLUDED.embedding_dim
+            "#,
+        )
         .bind(mem_id)
+        .bind(project)
+        .bind(line_start)
+        .bind(line_end)
+        .bind(chunk_chars)
         .bind(embedding)
         .bind(raw_dim)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    }
+    tx.commit().await?;
     Ok(())
+}
+
+/// Atomically replace all `memory_block_chunks` for `batch` (leaving zero
+/// orphaned tail chunks when a block shrinks) and write each block's
+/// L2-normalized centroid compatibility shim into `memory_blocks.embedding`.
+pub async fn replace_block_chunks_and_centroids(
+    pool: &PgPool,
+    batch: &[EncodedBlockChunks],
+) -> Result<usize, GatewayError> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+
+    let mut block_ids = Vec::with_capacity(batch.len());
+    let mut centroids = Vec::with_capacity(batch.len());
+    let mut block_dims = Vec::with_capacity(batch.len());
+
+    let total_chunks: usize = batch.iter().map(|b| b.chunks.len()).sum();
+    let mut c_block_ids = Vec::with_capacity(total_chunks);
+    let mut c_projects = Vec::with_capacity(total_chunks);
+    let mut c_indices = Vec::with_capacity(total_chunks);
+    let mut c_line_starts = Vec::with_capacity(total_chunks);
+    let mut c_line_ends = Vec::with_capacity(total_chunks);
+    let mut c_chars = Vec::with_capacity(total_chunks);
+    let mut c_embeddings = Vec::with_capacity(total_chunks);
+    let mut c_dims = Vec::with_capacity(total_chunks);
+
+    for blk in batch {
+        let clean_id = sfoltire_core::strip_nul(&blk.mem_id);
+        let clean_proj = sfoltire_core::strip_nul(&blk.project);
+        block_ids.push(clean_id.clone());
+        centroids.push(blk.centroid.clone());
+        block_dims.push(blk.raw_dim);
+        for ch in &blk.chunks {
+            c_block_ids.push(clean_id.clone());
+            c_projects.push(clean_proj.clone());
+            c_indices.push(ch.chunk_idx);
+            c_line_starts.push(ch.line_start.max(1));
+            c_line_ends.push(ch.line_end.max(ch.line_start).max(1));
+            c_chars.push(ch.chunk_chars.max(0));
+            c_embeddings.push(ch.embedding.clone());
+            c_dims.push(blk.raw_dim);
+        }
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM memory_block_chunks WHERE block_id = ANY($1)")
+        .bind(&block_ids)
+        .execute(&mut *tx)
+        .await?;
+
+    if !c_block_ids.is_empty() {
+        sqlx::query(
+            r#"
+            INSERT INTO memory_block_chunks
+                (block_id, project, chunk_idx, line_start, line_end, chunk_chars,
+                 is_legacy_single, embedding, embedding_dim)
+            SELECT block_id, project, chunk_idx, line_start, line_end, chunk_chars,
+                   FALSE, embedding, embedding_dim
+            FROM UNNEST(
+                $1::text[], $2::text[], $3::smallint[], $4::int[],
+                $5::int[], $6::int[], $7::halfvec[], $8::smallint[]
+            ) AS t(
+                block_id, project, chunk_idx, line_start,
+                line_end, chunk_chars, embedding, embedding_dim
+            )
+            "#,
+        )
+        .bind(&c_block_ids)
+        .bind(&c_projects)
+        .bind(&c_indices)
+        .bind(&c_line_starts)
+        .bind(&c_line_ends)
+        .bind(&c_chars)
+        .bind(&c_embeddings)
+        .bind(&c_dims)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE memory_blocks AS mb
+        SET embedding = u.centroid,
+            embedding_dim = u.raw_dim
+        FROM UNNEST($1::text[], $2::halfvec[], $3::smallint[])
+             AS u(mem_id, centroid, raw_dim)
+        WHERE mb.mem_id = u.mem_id
+        "#,
+    )
+    .bind(&block_ids)
+    .bind(&centroids)
+    .bind(&block_dims)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(batch.len())
+}
+
+/// True when any persisted block lacks an embedding, lacks `memory_block_chunks`
+/// rows, or still carries a pre-`003` `is_legacy_single = TRUE` seed row.
+pub async fn has_blocks_needing_chunk_backfill(pool: &PgPool) -> Result<bool, GatewayError> {
+    let needs = sqlx::query_scalar::<_, bool>(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM memory_blocks mb
+            WHERE mb.embedding IS NULL
+               OR NOT EXISTS (
+                      SELECT 1 FROM memory_block_chunks c WHERE c.block_id = mb.mem_id
+                  )
+               OR EXISTS (
+                      SELECT 1 FROM memory_block_chunks c
+                      WHERE c.block_id = mb.mem_id AND c.is_legacy_single
+                  )
+        )
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(needs)
 }
 
 pub async fn delete_memory_block(pool: &PgPool, mem_id: &str) -> Result<bool, GatewayError> {
@@ -998,6 +1239,10 @@ pub async fn project_paths(pool: &PgPool, project: &str) -> Result<Vec<String>, 
 
 pub async fn clear_project(pool: &PgPool, project: &str) -> Result<(), GatewayError> {
     let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM memory_block_chunks WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?;
     // code_edges cascade from memory_blocks.
     sqlx::query("DELETE FROM memory_blocks WHERE project = $1")
         .bind(project)
@@ -1062,6 +1307,11 @@ pub async fn delete_project_cascade(pool: &PgPool, project: &str) -> Result<bool
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    affected += sqlx::query("DELETE FROM memory_block_chunks WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     affected += sqlx::query("DELETE FROM memory_blocks WHERE project = $1")
         .bind(project)
         .execute(&mut *tx)
@@ -1083,7 +1333,7 @@ pub async fn delete_project_cascade(pool: &PgPool, project: &str) -> Result<bool
 
 pub async fn reset_all_tables(pool: &PgPool) -> Result<(), GatewayError> {
     sqlx::query(
-        "TRUNCATE TABLE truth_facts, code_edges, indexed_files, memory_blocks, messages, sessions, projects CASCADE",
+        "TRUNCATE TABLE truth_facts, code_edges, indexed_files, memory_block_chunks, memory_blocks, messages, sessions, projects CASCADE",
     )
     .execute(pool)
     .await?;
@@ -1156,8 +1406,9 @@ pub async fn count_edges(pool: &PgPool, project: &str) -> Result<i64, GatewayErr
 
 /// Compare `signature` against the stored `embed_space_signature` setting.
 /// If a different embedding model vector space was previously indexed, invalidate
-/// incompatible stored vectors (`SET embedding = NULL, embedding_dim = NULL`)
-/// so background backfill re-embeds cleanly in the new vector space.
+/// incompatible stored vectors (`DELETE FROM memory_block_chunks` and
+/// `SET embedding = NULL, embedding_dim = NULL` in one transaction) so background
+/// backfill re-embeds cleanly in the new vector space.
 pub async fn sync_embed_space_signature(
     pool: &PgPool,
     signature: &str,
@@ -1166,10 +1417,11 @@ pub async fn sync_embed_space_signature(
     if sig.is_empty() || sig.eq_ignore_ascii_case("auto") {
         return Ok(0);
     }
+    let mut tx = pool.begin().await?;
     let prev: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT value_json FROM gateway_settings WHERE key = 'embed_space_signature'",
     )
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
 
     let mut invalidated = 0u64;
@@ -1179,27 +1431,37 @@ pub async fn sync_embed_space_signature(
                 && !prev_str.eq_ignore_ascii_case("auto")
                 && prev_str != sig
             {
+                let chunks_res = sqlx::query("DELETE FROM memory_block_chunks")
+                    .execute(&mut *tx)
+                    .await?;
                 let res = sqlx::query(
                     "UPDATE memory_blocks SET embedding = NULL, embedding_dim = NULL WHERE embedding IS NOT NULL",
                 )
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
-                invalidated = res.rows_affected();
+                invalidated = res.rows_affected().max(chunks_res.rows_affected());
                 tracing::warn!(
                     previous = %prev_str,
                     current = %sig,
                     invalidated,
-                    "embedding vector space changed; invalidated prior embeddings for re-indexing"
+                    "embedding vector space changed; invalidated prior embeddings and sub-chunks for re-indexing"
                 );
             }
         }
     }
-    save_gateway_setting(
-        pool,
-        "embed_space_signature",
-        &serde_json::Value::String(sig.to_string()),
+    sqlx::query(
+        r#"
+        INSERT INTO gateway_settings (key, value_json, updated_at)
+        VALUES ('embed_space_signature', $1, now())
+        ON CONFLICT (key) DO UPDATE SET
+            value_json = EXCLUDED.value_json,
+            updated_at = now()
+        "#,
     )
+    .bind(serde_json::Value::String(sig.to_string()))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(invalidated)
 }
 

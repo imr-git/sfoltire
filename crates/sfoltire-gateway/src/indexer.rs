@@ -867,10 +867,7 @@ fn queue_embeddings(gateway: &Gateway, blocks: &[NewMemoryBlock]) -> usize {
     };
     let mut queued = 0;
     for block in blocks {
-        let job = crate::embed::EmbedJob {
-            mem_id: block.mem_id.clone(),
-            text: block.text_for_embedding(),
-        };
+        let job = crate::embed::EmbedJob::from_new_block(block);
         if tx.try_send(job).is_ok() {
             queued += 1;
         }
@@ -890,24 +887,21 @@ pub(crate) async fn embed_sync_with_job(
     let Some(client) = gateway.embed_client() else {
         return 0;
     };
-    let texts: Vec<(String, String)> = blocks
+    let jobs: Vec<crate::embed::EmbedJob> = blocks
         .iter()
-        .map(|b| (b.mem_id.clone(), b.text_for_embedding()))
+        .map(crate::embed::EmbedJob::from_new_block)
         .collect();
-    let total = texts.len();
+    let total = jobs.len();
     let mut embedded = 0;
-    for chunk in texts.chunks(32) {
-        let inputs: Vec<String> = chunk.iter().map(|(_, t)| t.clone()).collect();
-        match client.embed_documents(&inputs).await {
-            Ok(vectors) => {
-                for ((mem_id, _), vector) in chunk.iter().zip(vectors.iter()) {
-                    let (hv, raw_dim) = crate::embed::to_storage_halfvec(vector);
-                    if let Err(e) =
-                        store::set_embedding_with_dim(&gateway.pool, mem_id, &hv, raw_dim).await
-                    {
-                        tracing::warn!(error = %e, mem_id = %mem_id, "failed to store embedding");
-                    } else {
-                        embedded += 1;
+    for batch in jobs.chunks(24) {
+        match crate::embed::encode_jobs_with_client(&client, batch).await {
+            Ok(encoded) => {
+                match store::replace_block_chunks_and_centroids(&gateway.pool, &encoded).await {
+                    Ok(saved) => {
+                        embedded += saved;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to store sub-chunk embeddings");
                     }
                 }
                 if let Some(jid) = job_id {
@@ -1241,16 +1235,23 @@ pub fn spawn_reembed_job(gateway: Gateway, project: Option<String>, upgrade_lega
         let target_dim = client.dimension().min(i16::MAX as usize) as i16;
         let rows = sqlx::query_as::<_, crate::db::models::MemoryBlock>(
             r#"
-            SELECT mem_id, project, source_kind, path, symbol, line_start, line_end,
-                   raw_content, folded_summary, content_sha256, embedding, priority,
-                   session_id, created_at
-            FROM memory_blocks
-            WHERE ($1::text IS NULL OR project = $1)
+            SELECT mb.mem_id, mb.project, mb.source_kind, mb.path, mb.symbol,
+                   mb.line_start, mb.line_end, mb.raw_content, mb.folded_summary,
+                   mb.content_sha256, mb.embedding, mb.priority, mb.session_id, mb.created_at
+            FROM memory_blocks mb
+            WHERE ($1::text IS NULL OR mb.project = $1)
               AND (
-                    embedding IS NULL
-                 OR ($2::bool AND COALESCE(embedding_dim, 512) < $3)
+                    mb.embedding IS NULL
+                 OR NOT EXISTS (
+                        SELECT 1 FROM memory_block_chunks c WHERE c.block_id = mb.mem_id
+                    )
+                 OR EXISTS (
+                        SELECT 1 FROM memory_block_chunks c
+                        WHERE c.block_id = mb.mem_id AND c.is_legacy_single
+                    )
+                 OR ($2::bool AND COALESCE(mb.embedding_dim, 512) < $3)
               )
-            ORDER BY project ASC, created_at ASC
+            ORDER BY mb.project ASC, mb.created_at ASC
             "#,
         )
         .bind(project.as_deref())
@@ -1272,55 +1273,50 @@ pub fn spawn_reembed_job(gateway: Gateway, project: Option<String>, upgrade_lega
         let total = blocks.len();
         gateway
             .activity
-            .update_job(job_id, 0, total, Some("embedding 1024d"));
+            .update_job(job_id, 0, total, Some("embedding sub-chunks (1024d)"));
         if total == 0 {
             gateway.activity.finish_job(
                 job_id,
                 true,
                 0,
-                Some("all blocks already at target dimension".to_string()),
+                Some("all blocks and sub-chunks already embedded".to_string()),
             );
             return;
         }
 
         let mut done = 0usize;
-        for batch in blocks.chunks(32) {
-            let texts: Vec<String> = batch
+        // 24 blocks/batch (~130-220 sub-chunks on legacy >600c blocks):
+        // sent in batched HTTP `embed_documents` requests and committed per
+        // batch in a short transaction so backfill is resumable on interruption.
+        for batch in blocks.chunks(24) {
+            crate::embed::defer_while_llm_active(&gateway.activity, &gateway.runtime).await;
+            let jobs: Vec<crate::embed::EmbedJob> = batch
                 .iter()
-                .map(|b| {
-                    let nb = NewMemoryBlock {
-                        mem_id: b.mem_id.clone(),
-                        project: b.project.clone(),
-                        source_kind: b.source_kind.clone(),
-                        path: b.path.clone(),
-                        symbol: b.symbol.clone(),
-                        line_start: b.line_start,
-                        line_end: b.line_end,
-                        raw_content: b.raw_content.clone(),
-                        folded_summary: b.folded_summary.clone(),
-                        content_sha256: b.content_sha256.clone(),
-                        embedding: None,
-                        priority: b.priority,
-                        session_id: b.session_id,
-                    };
-                    nb.text_for_embedding()
-                })
+                .map(crate::embed::EmbedJob::from_memory_block)
                 .collect();
 
-            match client.embed_documents(&texts).await {
-                Ok(vectors) => {
-                    for (b, vec) in batch.iter().zip(vectors.iter()) {
-                        let (hv, raw_dim) = crate::embed::to_storage_halfvec(vec);
-                        if store::set_embedding_with_dim(&gateway.pool, &b.mem_id, &hv, raw_dim)
-                            .await
-                            .is_ok()
-                        {
-                            done += 1;
+            match crate::embed::encode_jobs_with_client(&client, &jobs).await {
+                Ok(encoded) => {
+                    match store::replace_block_chunks_and_centroids(&gateway.pool, &encoded).await {
+                        Ok(saved) => {
+                            done += saved;
+                        }
+                        Err(e) => {
+                            gateway.activity.finish_job(
+                                job_id,
+                                false,
+                                done,
+                                Some(format!("db commit failed at {done}/{total}: {e}")),
+                            );
+                            return;
                         }
                     }
-                    gateway
-                        .activity
-                        .update_job(job_id, done, total, Some("embedding 1024d"));
+                    gateway.activity.update_job(
+                        job_id,
+                        done,
+                        total,
+                        Some("embedding sub-chunks (1024d)"),
+                    );
                 }
                 Err(e) => {
                     gateway.activity.finish_job(

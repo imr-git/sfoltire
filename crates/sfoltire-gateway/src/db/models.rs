@@ -76,6 +76,9 @@ pub struct MemoryBlock {
     pub folded_summary: String,
     #[serde(skip)]
     pub content_sha256: Vec<u8>,
+    /// Compatibility L2-normalized centroid across this block's sub-chunks
+    /// (retained for `/health` counters, diagnostics, and legacy callers).
+    /// `memory_block_chunks` is the authoritative vector index.
     #[serde(skip)]
     pub embedding: Option<HalfVector>,
     pub priority: f32,
@@ -97,6 +100,8 @@ pub struct NewMemoryBlock {
     pub raw_content: String,
     pub folded_summary: String,
     pub content_sha256: Vec<u8>,
+    /// Optional inline single-vector embedding (used by synthetic benchmarks/tests)
+    /// or compatibility L2-normalized chunk centroid shim.
     pub embedding: Option<HalfVector>,
     pub priority: f32,
     pub session_id: Option<Uuid>,
@@ -151,6 +156,26 @@ impl NewMemoryBlock {
 
 /// Character cap for `text_for_embedding` (~400 tokens of mixed prose/code).
 pub const EMBED_TEXT_MAX_CHARS: usize = 1_600;
+
+#[derive(Debug, Clone)]
+pub struct EncodedChunk {
+    pub chunk_idx: i16,
+    pub line_start: i32,
+    pub line_end: i32,
+    pub chunk_chars: i32,
+    pub embedding: HalfVector,
+}
+
+/// Prepared sub-chunks + compatibility L2 centroid for atomic persistence into
+/// `memory_block_chunks` and `memory_blocks.embedding`.
+#[derive(Debug, Clone)]
+pub struct EncodedBlockChunks {
+    pub mem_id: String,
+    pub project: String,
+    pub centroid: HalfVector,
+    pub raw_dim: i16,
+    pub chunks: Vec<EncodedChunk>,
+}
 
 #[derive(Debug, Clone)]
 pub struct NewCodeEdge {

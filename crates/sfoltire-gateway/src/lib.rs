@@ -15,6 +15,7 @@
 
 pub mod activity;
 pub mod bench;
+pub mod chunking;
 pub mod config;
 pub mod db;
 pub mod embed;
