@@ -195,6 +195,7 @@ pub async fn run(gateway: &Gateway, opts: &BenchOptions) -> Result<BenchReport, 
                 exclude_session_folds: crate::db::search::DEFAULT_EXCLUDE_SESSION_FOLDS,
                 csls_lambda: gateway.config().csls_lambda,
                 use_selroute: true,
+                ..SearchParams::default()
             };
             hybrid_search(pool, &params, Some(&query_vec))
                 .await

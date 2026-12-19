@@ -18,7 +18,9 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use pgvector::HalfVector;
+use regex::Regex;
 use serde::Serialize;
 use sqlx::{Acquire, FromRow, PgPool};
 
@@ -57,8 +59,18 @@ pub struct SearchParams {
     /// CSLS hubness penalty weight (`0.0` disables hubness scaling).
     pub csls_lambda: f64,
     /// When true (default), `SelRoute` dynamically modulates `weights` by query
-    /// class (`exact_literal`, `ast_symbol`, `conceptual`, `global_count`, `mixed`).
+    /// class (`exact_literal`, `ast_symbol`, `conceptual`, `global_count`,
+    /// `temporal`, `state_update`, `mixed`).
     pub use_selroute: bool,
+    /// Optional agentic expansion terms (max 8 clean non-empty terms), run as
+    /// an explicit disjunctive FTS leg (`0.80x`) separate from primary `AND`.
+    pub expand_terms: Vec<String>,
+    /// Optional validated regex pattern run as a deterministic lexical arm
+    /// under `SET LOCAL statement_timeout = '2000ms'`.
+    pub regex: Option<String>,
+    /// Optional lower-bound timestamp (`created_at >= since`) applied across
+    /// FTS, trigram, HNSW (`JOIN memory_blocks`), and hydration.
+    pub since: Option<DateTime<Utc>>,
 }
 
 impl Default for SearchParams {
@@ -78,8 +90,64 @@ impl Default for SearchParams {
             exclude_session_folds: DEFAULT_EXCLUDE_SESSION_FOLDS,
             csls_lambda: crate::csls::DEFAULT_CSLS_LAMBDA,
             use_selroute: true,
+            expand_terms: Vec::new(),
+            regex: None,
+            since: None,
         }
     }
+}
+
+/// Maximum number of agentic `expand_terms` accepted per search request.
+pub const MAX_EXPAND_TERMS: usize = 8;
+
+/// Weight multiplier for the explicit agentic `expand_terms` disjunctive FTS arm
+/// (separate from primary conjunctive `AND` at `1.0x` so `Suite B6` R@1 is never
+/// degraded).
+const EXPAND_TERMS_FTS_WEIGHT_FACTOR: f64 = 0.80;
+
+/// Parse an ISO-8601 date (`YYYY-MM-DD`) or RFC3339 timestamp into `DateTime<Utc>`.
+pub fn parse_since_timestamp(raw: &str) -> Result<DateTime<Utc>, GatewayError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(GatewayError::bad_request(
+            "`since` timestamp must not be empty",
+        ));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        if let Some(naive_dt) = date.and_hms_opt(0, 0, 0) {
+            return Ok(naive_dt.and_utc());
+        }
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
+        if let Ok(naive_dt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Ok(naive_dt.and_utc());
+        }
+    }
+    Err(GatewayError::bad_request(format!(
+        "invalid `since` timestamp '{trimmed}'; expected ISO-8601 date (YYYY-MM-DD) or RFC3339 timestamp"
+    )))
+}
+
+fn clean_expand_terms(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for term in raw {
+        let trimmed = term.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_EXPAND_TERMS {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Sub-chunk vector candidate returned by the 2-stage HNSW CTE (`RN <= 2`
@@ -230,7 +298,19 @@ pub async fn hybrid_search_with_truth(
 ) -> Result<(Vec<SearchHit>, Vec<TruthFact>, SearchTimings), GatewayError> {
     let started = Instant::now();
     let mut timings = SearchTimings::default();
-    if params.query.trim().is_empty() && query_vector.is_none() {
+    let clean_expand = clean_expand_terms(&params.expand_terms);
+    let validated_regex = match params.regex.as_deref() {
+        Some(raw) => Some(
+            sfoltire_core::regex_guard::validate_and_translate_regex(raw)
+                .map_err(|e| GatewayError::bad_request(e.to_string()))?,
+        ),
+        None => None,
+    };
+    if params.query.trim().is_empty()
+        && query_vector.is_none()
+        && validated_regex.is_none()
+        && clean_expand.is_empty()
+    {
         timings.total_ms = started.elapsed().as_secs_f64() * 1000.0;
         return Ok((Vec::new(), Vec::new(), timings));
     }
@@ -280,6 +360,11 @@ pub async fn hybrid_search_with_truth(
         ))
         .execute(&mut *conn)
         .await?;
+        if validated_regex.is_some() {
+            sqlx::query("SET LOCAL statement_timeout = '2000ms'")
+                .execute(&mut *conn)
+                .await?;
+        }
     }
 
     let kinds = params.source_kinds.clone();
@@ -319,14 +404,16 @@ pub async fn hybrid_search_with_truth(
               )
               AND ($3::text[] IS NULL OR source_kind = ANY($3))
               AND ($4::text IS NULL OR path LIKE $4 || '%' ESCAPE '\')
+              AND ($5::timestamptz IS NULL OR created_at >= $5)
             ORDER BY score DESC, mem_id
-            LIMIT $5
+            LIMIT $6
             "#,
         )
         .bind(&params.project)
         .bind(query_text)
         .bind(&kinds)
         .bind(&prefix)
+        .bind(params.since)
         .bind(cand as i64)
         .fetch_all(&mut *tx)
         .await?;
@@ -377,14 +464,16 @@ pub async fn hybrid_search_with_truth(
                       )
                       AND ($3::text[] IS NULL OR mb.source_kind = ANY($3))
                       AND ($4::text IS NULL OR mb.path LIKE $4 || '%' ESCAPE '\')
+                      AND ($5::timestamptz IS NULL OR mb.created_at >= $5)
                     ORDER BY score DESC, mb.mem_id
-                    LIMIT $5
+                    LIMIT $6
                     "#,
                 )
                 .bind(&params.project)
                 .bind(&sig_terms)
                 .bind(&kinds)
                 .bind(&prefix)
+                .bind(params.since)
                 .bind(cand as i64)
                 .fetch_all(&mut *tx)
                 .await?;
@@ -395,7 +484,7 @@ pub async fn hybrid_search_with_truth(
             }
         }
 
-        timings.fts_ms = leg.elapsed().as_secs_f64() * 1000.0;
+        timings.fts_ms += leg.elapsed().as_secs_f64() * 1000.0;
         lists.push(RankedList {
             candidates: rows,
             weight: effective_weights[0],
@@ -431,14 +520,16 @@ pub async fn hybrid_search_with_truth(
               AND (path % $2 OR symbol % $2)
               AND ($3::text[] IS NULL OR source_kind = ANY($3))
               AND ($4::text IS NULL OR path LIKE $4 || '%' ESCAPE '\')
+              AND ($5::timestamptz IS NULL OR created_at >= $5)
             ORDER BY score DESC, mem_id
-            LIMIT $5
+            LIMIT $6
             "#,
         )
         .bind(&params.project)
         .bind(query_text)
         .bind(&kinds)
         .bind(&prefix)
+        .bind(params.since)
         .bind(cand as i64)
         .fetch_all(&mut *tx)
         .await?;
@@ -448,6 +539,125 @@ pub async fn hybrid_search_with_truth(
             weight: effective_weights[1],
             signal: SignalKind::Trgm,
         });
+    }
+
+    // 1b. Explicit agentic `expand_terms` disjunctive FTS arm (0.80x weight,
+    //     kept separate from primary conjunctive `AND` so literal R@1 is untouched).
+    if !clean_expand.is_empty() {
+        let leg = Instant::now();
+        let expand_rows = sqlx::query_as::<_, Candidate>(
+            r#"
+            WITH q AS (
+                SELECT
+                    NULLIF(
+                        (
+                            SELECT string_agg('(' || tq::text || ')', ' | ')
+                            FROM unnest($2::text[]) AS t(term)
+                            CROSS JOIN LATERAL plainto_tsquery('english', t.term) AS tq
+                            WHERE tq <> ''::tsquery
+                        ),
+                        ''
+                    )::tsquery AS q_en,
+                    NULLIF(
+                        (
+                            SELECT string_agg('(' || tq::text || ')', ' | ')
+                            FROM unnest($2::text[]) AS t(term)
+                            CROSS JOIN LATERAL plainto_tsquery('simple', t.term) AS tq
+                            WHERE tq <> ''::tsquery
+                        ),
+                        ''
+                    )::tsquery AS q_simple
+            )
+            SELECT mb.mem_id,
+                   GREATEST(
+                       CASE WHEN q.q_en IS NOT NULL THEN COALESCE(ts_rank_cd(mb.fts, q.q_en), 0.0) ELSE 0.0 END,
+                       CASE WHEN q.q_simple IS NOT NULL THEN COALESCE(ts_rank_cd(mb.fts_simple, q.q_simple), 0.0) ELSE 0.0 END
+                   )::float8 AS score
+            FROM memory_blocks mb, q
+            WHERE ($1 = '*' OR mb.project = $1)
+              AND (
+                    (q.q_en IS NOT NULL AND mb.fts @@ q.q_en)
+                 OR (q.q_simple IS NOT NULL AND mb.fts_simple @@ q.q_simple)
+              )
+              AND ($3::text[] IS NULL OR mb.source_kind = ANY($3))
+              AND ($4::text IS NULL OR mb.path LIKE $4 || '%' ESCAPE '\')
+              AND ($5::timestamptz IS NULL OR mb.created_at >= $5)
+            ORDER BY score DESC, mb.mem_id
+            LIMIT $6
+            "#,
+        )
+        .bind(&params.project)
+        .bind(&clean_expand)
+        .bind(&kinds)
+        .bind(&prefix)
+        .bind(params.since)
+        .bind(cand as i64)
+        .fetch_all(&mut *tx)
+        .await?;
+        timings.fts_ms += leg.elapsed().as_secs_f64() * 1000.0;
+        if !expand_rows.is_empty() {
+            let expand_w = if effective_weights[0] > 0.0 {
+                effective_weights[0] * EXPAND_TERMS_FTS_WEIGHT_FACTOR
+            } else {
+                EXPAND_TERMS_FTS_WEIGHT_FACTOR
+            };
+            lists.push(RankedList {
+                candidates: expand_rows,
+                weight: expand_w,
+                signal: SignalKind::Fts,
+            });
+        }
+    }
+
+    // 1c. Deterministic regex lexical arm (validated & translated `\b -> \y`,
+    //     guarded by `SET LOCAL statement_timeout = '2000ms'`).
+    if let Some(ref re) = validated_regex {
+        let leg = Instant::now();
+        let regex_rows = sqlx::query_as::<_, Candidate>(
+            r#"
+            SELECT mem_id, 1.0::float8 AS score
+            FROM memory_blocks
+            WHERE ($1 = '*' OR project = $1)
+              AND (raw_content ~ $2 OR path ~ $2 OR symbol ~ $2)
+              AND ($3::text[] IS NULL OR source_kind = ANY($3))
+              AND ($4::text IS NULL OR path LIKE $4 || '%' ESCAPE '\')
+              AND ($5::timestamptz IS NULL OR created_at >= $5)
+            ORDER BY priority DESC, created_at DESC, mem_id
+            LIMIT $6
+            "#,
+        )
+        .bind(&params.project)
+        .bind(&re.pg_pattern)
+        .bind(&kinds)
+        .bind(&prefix)
+        .bind(params.since)
+        .bind(cand as i64)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|err| {
+            if let sqlx::Error::Database(ref db_err) = err {
+                if db_err.code().as_deref() == Some("2201B") {
+                    return GatewayError::bad_request(format!(
+                        "invalid regex: {}",
+                        db_err.message()
+                    ));
+                }
+            }
+            GatewayError::Db(err)
+        })?;
+        timings.fts_ms += leg.elapsed().as_secs_f64() * 1000.0;
+        if !regex_rows.is_empty() {
+            let regex_w = if effective_weights[0] > 0.0 {
+                effective_weights[0]
+            } else {
+                1.0
+            };
+            lists.push(RankedList {
+                candidates: regex_rows,
+                weight: regex_w,
+                signal: SignalKind::Fts,
+            });
+        }
     }
 
     // 3. Semantic (2-stage CTE HNSW + CSLS hubness + `RN <= 2` multi-chunk pool
@@ -461,7 +671,7 @@ pub async fn hybrid_search_with_truth(
     if let Some(qv) = query_vector {
         let leg = Instant::now();
         let is_global = params.project == "*";
-        let has_block_filter = kinds.is_some() || prefix.is_some();
+        let has_block_filter = kinds.is_some() || prefix.is_some() || params.since.is_some();
         let csls_lambda = if params.csls_lambda.is_finite() {
             params
                 .csls_lambda
@@ -570,54 +780,8 @@ pub async fn hybrid_search_with_truth(
                         JOIN memory_blocks mb ON mb.mem_id = c.block_id
                         WHERE ($2::text[] IS NULL OR mb.source_kind = ANY($2))
                           AND ($3::text IS NULL OR mb.path LIKE $3 || '%' ESCAPE '\')
+                          AND ($4::timestamptz IS NULL OR mb.created_at >= $4)
                         ORDER BY c.embedding <=> $1::halfvec ASC
-                        LIMIT $4
-                    ),
-                    scored_chunks AS (
-                        SELECT block_id AS mem_id,
-                               chunk_idx,
-                               line_start,
-                               line_end,
-                               (1.0 - dist)::float8 AS raw_cos,
-                               ((1.0 - dist) - $5::float8 * hub_baseline)::float8 AS csls_score,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY block_id
-                                   ORDER BY ((1.0 - dist) - $5::float8 * hub_baseline) DESC, chunk_idx ASC
-                               ) AS rn
-                        FROM top_chunks
-                    )
-                    SELECT mem_id, chunk_idx, line_start, line_end, raw_cos, csls_score
-                    FROM scored_chunks
-                    WHERE rn <= 2
-                    ORDER BY csls_score DESC, mem_id ASC, chunk_idx ASC
-                    LIMIT $6
-                    "#,
-                )
-                .bind(qv)
-                .bind(&kinds)
-                .bind(&prefix)
-                .bind(chunk_limit as i64)
-                .bind(csls_lambda)
-                .bind(pool_limit)
-                .fetch_all(&mut *tx)
-                .await?
-            }
-            (false, true) => {
-                sqlx::query_as::<_, VectorChunkCandidate>(
-                    r#"
-                    WITH top_chunks AS MATERIALIZED (
-                        SELECT c.block_id,
-                               c.chunk_idx,
-                               c.line_start,
-                               c.line_end,
-                               (c.embedding <=> $2::halfvec)::float8 AS dist,
-                               COALESCE(c.hub_baseline, 0.0)::float8 AS hub_baseline
-                        FROM memory_block_chunks c
-                        JOIN memory_blocks mb ON mb.mem_id = c.block_id
-                        WHERE c.project = $1
-                          AND ($3::text[] IS NULL OR mb.source_kind = ANY($3))
-                          AND ($4::text IS NULL OR mb.path LIKE $4 || '%' ESCAPE '\')
-                        ORDER BY c.embedding <=> $2::halfvec ASC
                         LIMIT $5
                     ),
                     scored_chunks AS (
@@ -640,10 +804,60 @@ pub async fn hybrid_search_with_truth(
                     LIMIT $7
                     "#,
                 )
+                .bind(qv)
+                .bind(&kinds)
+                .bind(&prefix)
+                .bind(params.since)
+                .bind(chunk_limit as i64)
+                .bind(csls_lambda)
+                .bind(pool_limit)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+            (false, true) => {
+                sqlx::query_as::<_, VectorChunkCandidate>(
+                    r#"
+                    WITH top_chunks AS MATERIALIZED (
+                        SELECT c.block_id,
+                               c.chunk_idx,
+                               c.line_start,
+                               c.line_end,
+                               (c.embedding <=> $2::halfvec)::float8 AS dist,
+                               COALESCE(c.hub_baseline, 0.0)::float8 AS hub_baseline
+                        FROM memory_block_chunks c
+                        JOIN memory_blocks mb ON mb.mem_id = c.block_id
+                        WHERE c.project = $1
+                          AND ($3::text[] IS NULL OR mb.source_kind = ANY($3))
+                          AND ($4::text IS NULL OR mb.path LIKE $4 || '%' ESCAPE '\')
+                          AND ($5::timestamptz IS NULL OR mb.created_at >= $5)
+                        ORDER BY c.embedding <=> $2::halfvec ASC
+                        LIMIT $6
+                    ),
+                    scored_chunks AS (
+                        SELECT block_id AS mem_id,
+                               chunk_idx,
+                               line_start,
+                               line_end,
+                               (1.0 - dist)::float8 AS raw_cos,
+                               ((1.0 - dist) - $7::float8 * hub_baseline)::float8 AS csls_score,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY block_id
+                                   ORDER BY ((1.0 - dist) - $7::float8 * hub_baseline) DESC, chunk_idx ASC
+                               ) AS rn
+                        FROM top_chunks
+                    )
+                    SELECT mem_id, chunk_idx, line_start, line_end, raw_cos, csls_score
+                    FROM scored_chunks
+                    WHERE rn <= 2
+                    ORDER BY csls_score DESC, mem_id ASC, chunk_idx ASC
+                    LIMIT $8
+                    "#,
+                )
                 .bind(&params.project)
                 .bind(qv)
                 .bind(&kinds)
                 .bind(&prefix)
+                .bind(params.since)
                 .bind(chunk_limit as i64)
                 .bind(csls_lambda)
                 .bind(pool_limit)
@@ -809,6 +1023,11 @@ pub async fn hybrid_search_with_truth(
                 continue;
             }
         }
+        if let Some(since_ts) = params.since {
+            if block.created_at < since_ts {
+                continue;
+            }
+        }
         let explicitly_wants_think = params
             .source_kinds
             .as_ref()
@@ -849,7 +1068,14 @@ pub async fn hybrid_search_with_truth(
             }
         }
         let winning_span = winning_chunk_spans.get(&block.mem_id).copied();
-        let mut excerpt = make_excerpt(block, &params.query, 700, winning_span);
+        let mut excerpt = make_excerpt(
+            block,
+            &params.query,
+            &clean_expand,
+            validated_regex.as_ref().map(|r| &r.compiled),
+            700,
+            winning_span,
+        );
         let mut folded_summary = block.folded_summary.clone();
         let mut truth_status = None;
         let mut truth_note = None;
@@ -1222,6 +1448,8 @@ fn escape_like_prefix(value: &str) -> String {
 fn make_excerpt(
     block: &MemoryBlock,
     query: &str,
+    expand_terms: &[String],
+    compiled_regex: Option<&Regex>,
     max_chars: usize,
     winning_span: Option<(i32, i32)>,
 ) -> String {
@@ -1232,7 +1460,7 @@ fn make_excerpt(
     } else {
         &block.raw_content
     };
-    let rel_span = if block.raw_content.trim().is_empty() {
+    let mut rel_span = if block.raw_content.trim().is_empty() {
         None
     } else {
         winning_span.map(|(ls, le)| {
@@ -1242,9 +1470,66 @@ fn make_excerpt(
             (r_start, r_end)
         })
     };
-    if (!query.trim().is_empty() || rel_span.is_some()) && source.chars().count() > max_chars {
-        let targeted =
-            crate::service::extract_relevant_snippet_with_span(source, query, max_chars, rel_span);
+
+    // Combine query + expand_terms so `extract_relevant_snippet_with_span`
+    // scores lines containing expanded terms (e.g. "Kiasma" in TAIL when
+    // `query` is "Helsinki").
+    let effective_query = if expand_terms.is_empty() {
+        query.to_string()
+    } else if query.trim().is_empty() {
+        expand_terms.join(" ")
+    } else {
+        format!("{} {}", query.trim(), expand_terms.join(" "))
+    };
+
+    // Prevent snippet starvation in TAIL when `winning_span` is `None` or does
+    // not match `regex` / `expand_terms`: anchor `rel_span` directly on the
+    // first line matching `regex` or `expand_terms`.
+    if !expand_terms.is_empty() || compiled_regex.is_some() {
+        let lines: Vec<&str> = source.lines().collect();
+        let expand_low: Vec<String> = expand_terms.iter().map(|t| t.to_lowercase()).collect();
+        let span_has_match = rel_span.is_some_and(|(rs, re)| {
+            let s0 = rs.saturating_sub(1).min(lines.len());
+            let e0 = re.min(lines.len());
+            lines[s0..e0].iter().any(|line| {
+                if let Some(rx) = compiled_regex {
+                    return rx.is_match(line);
+                }
+                let low = line.to_lowercase();
+                expand_low.iter().any(|t| low.contains(t.as_str()))
+            })
+        });
+        if !span_has_match {
+            let regex_line = compiled_regex.and_then(|rx| {
+                lines
+                    .iter()
+                    .position(|line| rx.is_match(line))
+                    .map(|idx| idx + 1)
+            });
+            let expand_line = regex_line.or_else(|| {
+                lines
+                    .iter()
+                    .position(|line| {
+                        let low = line.to_lowercase();
+                        expand_low.iter().any(|t| low.contains(t.as_str()))
+                    })
+                    .map(|idx| idx + 1)
+            });
+            if let Some(ln) = expand_line {
+                rel_span = Some((ln, ln));
+            }
+        }
+    }
+
+    if (!effective_query.trim().is_empty() || rel_span.is_some())
+        && source.chars().count() > max_chars
+    {
+        let targeted = crate::service::extract_relevant_snippet_with_span(
+            source,
+            &effective_query,
+            max_chars,
+            rel_span,
+        );
         if !targeted.trim().is_empty() {
             return targeted;
         }

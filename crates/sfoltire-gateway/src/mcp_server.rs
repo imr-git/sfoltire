@@ -103,7 +103,10 @@ pub fn compact_input_schema(schema: &mut Arc<JsonObject>) {
 }
 
 fn internal(e: crate::GatewayError) -> ErrorData {
-    ErrorData::internal_error(e.to_string(), None)
+    match e {
+        crate::GatewayError::BadRequest(msg) => ErrorData::invalid_params(msg, None),
+        other => ErrorData::internal_error(other.to_string(), None),
+    }
 }
 
 fn json_result<T: Serialize>(payload: &T) -> Result<CallToolResult, ErrorData> {
@@ -284,9 +287,12 @@ pub struct RecallInput {
     pub max_chars: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct SearchInput {
-    #[schemars(description = "Natural-language, symbol, or code query")]
+    #[serde(default)]
+    #[schemars(
+        description = "Natural-language, symbol, or code query (may be empty if `regex` is set)"
+    )]
     pub query: String,
     #[serde(default)]
     #[schemars(
@@ -310,6 +316,56 @@ pub struct SearchInput {
         description = "Default false (keeps read/tool/bash/prose/folded session blocks visible; `think` is omitted unless explicitly requested in `source_kinds`). Set true to hide all ephemeral session folds."
     )]
     pub exclude_session_folds: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Up to 8 synonym/2-hop FTS expansion terms (separate 0.80x disjunctive leg)"
+    )]
+    pub expand_terms: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(
+        description = "Validated linear-time regex pattern (<=256 chars, no backrefs/lookarounds)"
+    )]
+    pub regex: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Lower-bound ISO-8601 date (YYYY-MM-DD) or RFC3339 timestamp")]
+    pub since: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CountExactInput {
+    #[schemars(description = "Counting mode: literal, regex, events, or symbols")]
+    pub mode: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Literal token or regex pattern (required for literal/regex; optional filter for events/symbols)"
+    )]
+    pub pattern: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "KB slug or \"*\" (defaults to active KB)")]
+    pub project: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Scope: canonical_corpus (default, anti-double-count) or session_blocks"
+    )]
+    pub scope: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional session UUID filter")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Filter kinds: read, bash, think, prose, tool")]
+    pub source_kinds: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(description = "Path prefix filter")]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Lower-bound ISO-8601 date (YYYY-MM-DD) or RFC3339 timestamp")]
+    pub since: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Filter event_kind in events mode")]
+    pub event_kind: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Case-sensitive matching in literal mode (default false)")]
+    pub case_sensitive: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -701,6 +757,21 @@ impl SfoltireMcp {
                 input.grep.as_deref(),
                 input.max_chars,
             );
+            crate::db::session_events::record_event_best_effort(
+                &self.gateway.pool,
+                &crate::db::session_events::NewSessionEvent {
+                    project: &block.project,
+                    session_id: block.session_id,
+                    turn_idx: None,
+                    block_id: &block.mem_id,
+                    event_kind: "mcp_recall",
+                    tool_name: "recall_memory",
+                    target_ref: &block.path,
+                    error_sig: "",
+                    outcome: "ok",
+                },
+            )
+            .await;
             return json_result(&RecalledBlock {
                 mem_id: block.mem_id,
                 project: block.project,
@@ -729,6 +800,21 @@ impl SfoltireMcp {
                         input.grep.as_deref(),
                         input.max_chars,
                     );
+                    crate::db::session_events::record_event_best_effort(
+                        &self.gateway.pool,
+                        &crate::db::session_events::NewSessionEvent {
+                            project: &block.project,
+                            session_id: block.session_id,
+                            turn_idx: None,
+                            block_id: &block.mem_id,
+                            event_kind: "mcp_recall",
+                            tool_name: "recall_memory",
+                            target_ref: &block.path,
+                            error_sig: "",
+                            outcome: "ok",
+                        },
+                    )
+                    .await;
                     blocks.push(RecalledBlock {
                         mem_id: block.mem_id,
                         project: block.project,
@@ -762,6 +848,7 @@ impl SfoltireMcp {
             _ => self.gateway.active_default_project().await,
         };
         let top_k = Some(input.top_k.unwrap_or(8).clamp(1, 50));
+        let query_for_event = input.query.clone();
         let (hits, facts, timings) = self
             .gateway
             .search_full(SearchRequest {
@@ -774,8 +861,27 @@ impl SfoltireMcp {
                 exclude_session_folds: input
                     .exclude_session_folds
                     .unwrap_or(crate::db::search::DEFAULT_EXCLUDE_SESSION_FOLDS),
+                expand_terms: input.expand_terms,
+                regex: input.regex,
+                since: input.since,
             })
             .await?;
+        let outcome_str = format!("hits={}", hits.len());
+        crate::db::session_events::record_event_best_effort(
+            &self.gateway.pool,
+            &crate::db::session_events::NewSessionEvent {
+                project: &project,
+                session_id: None,
+                turn_idx: None,
+                block_id: "",
+                event_kind: "mcp_search",
+                tool_name: "search_hybrid",
+                target_ref: &query_for_event,
+                error_sig: "",
+                outcome: &outcome_str,
+            },
+        )
+        .await;
         Ok(SearchOutput {
             project,
             count: hits.len(),
@@ -1044,6 +1150,49 @@ impl SfoltireMcp {
             .map_err(internal)?;
         json_result(&outcome)
     }
+    #[tool(
+        description = "Exact full-corpus count without top-k truncation (`VERIFIED_TRUE`): modes `literal`, `regex`, `events`, or `symbols` with anti-double-count deduplication across AST & doc chunks.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn count_exact(
+        &self,
+        Parameters(input): Parameters<CountExactInput>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let session_id = match input
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(uuid::Uuid::parse_str(raw).map_err(|_| {
+                ErrorData::invalid_params(format!("invalid session_id UUID: '{raw}'"), None)
+            })?),
+            None => None,
+        };
+        let resp = self
+            .gateway
+            .count_exact(crate::db::count::CountExactRequest {
+                project: input.project,
+                mode: input.mode,
+                pattern: input.pattern,
+                scope: input.scope,
+                session_id,
+                source_kinds: input.source_kinds,
+                path_prefix: input.path_prefix,
+                since: input.since,
+                event_kind: input.event_kind,
+                case_sensitive: input.case_sensitive,
+            })
+            .await
+            .map_err(internal)?;
+        json_result(&resp)
+    }
+
     #[tool(
         description = "Inspect indexed AST/graph code cleanly: `symbol` (full untruncated source), `neighbors` (1-2 hop call/inherit graph + imports), `outline` (file symbols + tree-sitter syntax errors), or `similar` (nearest code symbols).",
         annotations(

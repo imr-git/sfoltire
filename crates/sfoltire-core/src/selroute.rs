@@ -15,6 +15,10 @@ pub enum QueryRoute {
     Conceptual,
     /// Global counting/aggregation phrasing (`how many times`, `count all`, `cuántas veces`, `多少次`).
     GlobalCount,
+    /// Temporal / time-bounded phrasing (`before`, `after`, `when`, `yesterday`, `since`, `ayer`, `antes`, `después`, ISO `YYYY-MM-DD`).
+    Temporal,
+    /// Current/latest state query (`current`, `latest`, `updated`, `changed`, `actual`, `vigente`, `estado actual`).
+    StateUpdate,
     /// Balanced mixed query (keeps caller/default weights).
     Mixed,
 }
@@ -26,6 +30,8 @@ impl QueryRoute {
             Self::AstSymbol => "ast_symbol",
             Self::Conceptual => "conceptual",
             Self::GlobalCount => "global_count",
+            Self::Temporal => "temporal",
+            Self::StateUpdate => "state_update",
             Self::Mixed => "mixed",
         }
     }
@@ -37,12 +43,15 @@ pub struct RouteDecision {
     /// Modulated `[fts, trgm, vector, ppr]` leg weights.
     pub weights: [f64; 4],
     /// Optional non-intrusive hint (e.g. pointing global-count queries toward
-    /// `sfoltire_count_exact`).
+    /// `count_exact` or state-update queries toward `truth_query`).
     pub routing_hint: Option<&'static str>,
 }
 
 const GLOBAL_COUNT_HINT: &str =
-    "Global count/aggregation query detected; prefer `sfoltire_count_exact` for lossless exact totals without top-k truncation.";
+    "Global count/aggregation query detected; prefer `count_exact` for lossless exact totals without top-k truncation.";
+
+const STATE_UPDATE_HINT: &str =
+    "State/recency query detected; prefer `truth_query` for authoritative current state before trusting older memory blocks.";
 
 fn has_non_ascii(s: &str) -> bool {
     !s.is_ascii()
@@ -69,6 +78,85 @@ fn is_global_count_query(low: &str) -> bool {
         "统计所有",
     ];
     PATTERNS.iter().any(|p| low.contains(p))
+}
+
+fn has_word_token(low: &str, targets: &[&str]) -> bool {
+    low.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .any(|w| targets.contains(&w))
+}
+
+fn has_iso_date(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 10 {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let next_ok = i + 10 == bytes.len() || !bytes[i + 10].is_ascii_alphanumeric();
+        if !prev_ok || !next_ok {
+            continue;
+        }
+        let seg = &bytes[i..i + 10];
+        if seg[4] == b'-'
+            && seg[7] == b'-'
+            && seg[0..4].iter().all(u8::is_ascii_digit)
+            && seg[5..7].iter().all(u8::is_ascii_digit)
+            && seg[8..10].iter().all(u8::is_ascii_digit)
+        {
+            let month = (seg[5] - b'0') * 10 + (seg[6] - b'0');
+            let day = (seg[8] - b'0') * 10 + (seg[9] - b'0');
+            if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_state_update_query(low: &str) -> bool {
+    if low.contains("estado actual") || low.contains("最新") || low.contains("当前") {
+        return true;
+    }
+    const WORDS: &[&str] = &[
+        "current",
+        "currently",
+        "latest",
+        "updated",
+        "changed",
+        "actual",
+        "vigente",
+        "actualizado",
+        "actualizada",
+    ];
+    has_word_token(low, WORDS)
+}
+
+fn is_temporal_query(raw: &str, low: &str) -> bool {
+    if has_iso_date(raw) {
+        return true;
+    }
+    if low.contains("昨天")
+        || low.contains("之前")
+        || low.contains("之后")
+        || low.contains("什么时候")
+    {
+        return true;
+    }
+    const WORDS: &[&str] = &[
+        "before",
+        "after",
+        "when",
+        "yesterday",
+        "since",
+        "ayer",
+        "antes",
+        "después",
+        "despues",
+        "cuándo",
+        "cuando",
+    ];
+    has_word_token(low, WORDS)
 }
 
 fn is_code_like_token(tok: &str) -> bool {
@@ -284,7 +372,7 @@ pub fn route_query(query: &str, base_weights: [f64; 4]) -> RouteDecision {
         };
     }
 
-    let low = trimmed.to_ascii_lowercase();
+    let low = trimmed.to_lowercase();
 
     // 1. Global counting / aggregation phrasing.
     if is_global_count_query(&low) {
@@ -340,7 +428,26 @@ pub fn route_query(query: &str, base_weights: [f64; 4]) -> RouteDecision {
         };
     }
 
-    // 4. Conceptual / cross-lingual natural-language queries.
+    // 4. State-update / current-truth queries (prefer `truth_query`).
+    if is_state_update_query(&low) {
+        return RouteDecision {
+            route: QueryRoute::StateUpdate,
+            weights: scale_weights(base_weights, [1.15, 0.75, 1.25, 1.0]),
+            routing_hint: Some(STATE_UPDATE_HINT),
+        };
+    }
+
+    // 5. Temporal / time-bounded queries (`before`, `after`, `when`, `yesterday`,
+    //    `since`, `ayer`, `antes`, `después`, ISO `YYYY-MM-DD`).
+    if is_temporal_query(trimmed, &low) {
+        return RouteDecision {
+            route: QueryRoute::Temporal,
+            weights: scale_weights(base_weights, [1.1, 0.7, 1.25, 0.9]),
+            routing_hint: None,
+        };
+    }
+
+    // 6. Conceptual / cross-lingual natural-language queries.
     if non_ascii || tokens.len() >= 4 || trimmed.contains('?') {
         return RouteDecision {
             route: QueryRoute::Conceptual,
@@ -411,7 +518,41 @@ mod tests {
         ] {
             let gc = route_query(q, BASE);
             assert_eq!(gc.route, QueryRoute::GlobalCount, "query={q}");
-            assert!(gc.routing_hint.is_some());
+            let hint = gc.routing_hint.expect("global_count must include hint");
+            assert!(hint.contains("`count_exact`"), "hint={hint}");
+            assert!(!hint.contains("sfoltire_count_exact"), "hint={hint}");
+        }
+    }
+
+    #[test]
+    fn temporal_and_state_update_routes_classify_cleanly() {
+        for q in [
+            "what happened before the deploy?",
+            "errors after 2026-12-19",
+            "when did the cache expire yesterday?",
+            "changes since last sprint",
+            "qué falló ayer después del reinicio",
+            "eventos antes de 2026-01-15",
+        ] {
+            let d = route_query(q, BASE);
+            assert_eq!(d.route, QueryRoute::Temporal, "query={q}");
+            assert!(d.weights[2] > BASE[2]);
+            assert!(d.routing_hint.is_none());
+        }
+
+        for q in [
+            "what is the current postgres port?",
+            "latest benchmark latency",
+            "was the schema updated?",
+            "what changed in the retry policy?",
+            "cuál es el estado actual del despliegue",
+            "configuración vigente del embedder",
+        ] {
+            let d = route_query(q, BASE);
+            assert_eq!(d.route, QueryRoute::StateUpdate, "query={q}");
+            assert!(d.weights[2] > BASE[2]);
+            let hint = d.routing_hint.expect("state_update must include hint");
+            assert!(hint.contains("`truth_query`"), "hint={hint}");
         }
     }
 

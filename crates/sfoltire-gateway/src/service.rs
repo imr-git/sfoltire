@@ -26,8 +26,9 @@ use crate::db::{search, store, truth};
 use crate::embed::{spawn_embed_worker, EmbedClient, EmbedJob};
 use crate::error::GatewayError;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchRequest {
+    #[serde(default)]
     pub query: String,
     #[serde(default)]
     pub project: Option<String>,
@@ -42,6 +43,16 @@ pub struct SearchRequest {
     /// Strictly omit ephemeral session scratchpad folds (`think`, pathless tool output).
     #[serde(default = "default_exclude_session_folds")]
     pub exclude_session_folds: bool,
+    /// Optional agentic expansion terms (max 8 non-empty terms), run as a
+    /// separate disjunctive FTS leg (`0.80x`).
+    #[serde(default)]
+    pub expand_terms: Option<Vec<String>>,
+    /// Optional validated regex pattern (`<= 256` chars, anti-ReDoS, `\b -> \y`).
+    #[serde(default)]
+    pub regex: Option<String>,
+    /// Optional lower-bound ISO-8601 date (`YYYY-MM-DD`) or RFC3339 timestamp.
+    #[serde(default)]
+    pub since: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -918,8 +929,17 @@ impl Gateway {
         };
         let top_k = req.top_k.unwrap_or(self.config().top_k).clamp(1, 100);
 
+        let since_ts = match req.since.as_deref() {
+            Some(raw) => Some(search::parse_since_timestamp(raw)?),
+            None => None,
+        };
+        if let Some(raw_re) = req.regex.as_deref() {
+            sfoltire_core::regex_guard::validate_and_translate_regex(raw_re)
+                .map_err(|e| GatewayError::bad_request(e.to_string()))?;
+        }
+
         let leg = Instant::now();
-        let query_vector = match (&self.embed_client(), req.query.is_empty()) {
+        let query_vector = match (&self.embed_client(), req.query.trim().is_empty()) {
             (Some(client), false) => match client.embed_query(&req.query).await {
                 Ok(v) => Some(crate::embed::to_storage_halfvec(&v).0),
                 Err(e) => {
@@ -948,6 +968,9 @@ impl Gateway {
             exclude_session_folds: req.exclude_session_folds,
             csls_lambda: self.config().csls_lambda,
             use_selroute: true,
+            expand_terms: req.expand_terms.unwrap_or_default(),
+            regex: req.regex,
+            since: since_ts,
         };
         self.activity.record_search();
         let (hits, facts, mut leg_timings) =
@@ -958,6 +981,17 @@ impl Gateway {
 
     pub async fn recall(&self, mem_id: &str) -> Result<Option<MemoryBlock>, GatewayError> {
         store::get_memory_block(&self.pool, mem_id).await
+    }
+
+    pub async fn count_exact(
+        &self,
+        req: crate::db::count::CountExactRequest,
+    ) -> Result<crate::db::count::CountExactResponse, GatewayError> {
+        let project = match req.project.clone() {
+            Some(p) if !p.trim().is_empty() => p,
+            _ => self.active_default_project().await,
+        };
+        crate::db::count::execute_count_exact(&self.pool, &project, &req).await
     }
 
     pub async fn truth(
@@ -1394,6 +1428,25 @@ impl Gateway {
                         session = %sess.id,
                         "failed to append session folded_mem_ids (best-effort)"
                     );
+                }
+                for rec in &outcome.folded {
+                    if newly_committed.iter().any(|id| id == &rec.mem_id) {
+                        crate::db::session_events::record_event_best_effort(
+                            &self.pool,
+                            &crate::db::session_events::NewSessionEvent {
+                                project,
+                                session_id: Some(sess.id),
+                                turn_idx: None,
+                                block_id: &rec.mem_id,
+                                event_kind: "fold",
+                                tool_name: &rec.kind,
+                                target_ref: &rec.path,
+                                error_sig: "",
+                                outcome: &rec.reason,
+                            },
+                        )
+                        .await;
+                    }
                 }
             }
             let final_chars =

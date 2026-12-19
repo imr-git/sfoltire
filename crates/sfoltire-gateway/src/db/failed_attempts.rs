@@ -399,6 +399,23 @@ pub async fn observe_proxy_edit_and_test_outcomes(
     }
 
     if !succeeded_paths.is_empty() {
+        for p in &succeeded_paths {
+            crate::db::session_events::record_event_best_effort(
+                pool,
+                &crate::db::session_events::NewSessionEvent {
+                    project,
+                    session_id,
+                    turn_idx: Some(last_asst_idx as i32),
+                    block_id: "",
+                    event_kind: "file_edit",
+                    tool_name: "edit",
+                    target_ref: p,
+                    error_sig: "",
+                    outcome: "ok",
+                },
+            )
+            .await;
+        }
         if let Err(e) = truth::propagate_stale(pool, project, &succeeded_paths).await {
             tracing::warn!(
                 error = %e,
@@ -410,7 +427,7 @@ pub async fn observe_proxy_edit_and_test_outcomes(
     }
 
     // 2 & 3. Check if the trailing tool wave ran a real test/build command.
-    let mut test_failed_output: Option<String> = None;
+    let mut test_failed_output: Option<(String, String, String)> = None;
     let mut test_passed = false;
     if let Some(calls) = messages[last_asst_idx]
         .get("tool_calls")
@@ -458,7 +475,7 @@ pub async fn observe_proxy_edit_and_test_outcomes(
                 continue;
             };
             if is_failing_test_output(out) {
-                test_failed_output = Some(out.clone());
+                test_failed_output = Some((name.to_string(), cmd_str.clone(), out.clone()));
             } else if is_passing_test_output(out) {
                 test_passed = true;
             }
@@ -501,9 +518,24 @@ pub async fn observe_proxy_edit_and_test_outcomes(
         }
     }
 
-    if let Some(fail_out) = test_failed_output {
+    if let Some((fail_tool, fail_cmd, fail_out)) = test_failed_output {
         let err_sig = error_signature_sha256(&fail_out);
         let err_snip = compact_error_snippet(&fail_out, 220);
+        crate::db::session_events::record_event_best_effort(
+            pool,
+            &crate::db::session_events::NewSessionEvent {
+                project,
+                session_id,
+                turn_idx: Some(last_asst_idx as i32),
+                block_id: "",
+                event_kind: "tool_error",
+                tool_name: &fail_tool,
+                target_ref: &fail_cmd,
+                error_sig: &err_sig,
+                outcome: &err_snip,
+            },
+        )
+        .await;
         for edit in &latest_edit_wave {
             let diff_sum = compact_diff_summary(
                 (!edit.path.is_empty()).then_some(edit.path.as_str()),

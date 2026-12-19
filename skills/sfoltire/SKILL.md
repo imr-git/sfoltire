@@ -18,6 +18,8 @@ description: Use sfoltire MCP for folded-context surgical/batch recall (`mem:id`
 - Call `list_projects()` once if the target Knowledge Base (`project`) is unknown.
 - To create/isolate a new KB (workspace or docs), call `upsert_project({ project: "slug", title: "...", root_path: "/abs/dir", index_root: true, activate: false })` (or pass `documents: [{ title, content }]`). Keep `activate: false` (default) so parallel sessions are not hijacked: pass `project: "slug"` explicitly in MCP calls and use `/p/<slug>/v1` (or `X-Sfoltire-Project: <slug>`) for HTTP clients. Pass `activate: true` only when the user explicitly asks to switch the global default KB.
 - Run `search_hybrid({ query, project, top_k: 6, source_kinds, path_prefix })` (FTS `english`+`simple` + trigrams + dense vectors + graph PPR). Pass `project: "*"` for global cross-KB search; pass `exclude_session_folds: false` to include folded chat history (`think`/`tool`/`bash`/`read`).
+- Agentic filters on `search_hybrid`: `expand_terms: ["..."]` (up to 8 synonym/2-hop FTS terms), `regex: "..."` (validated linear-time regex, works even with empty `query`), and `since: "YYYY-MM-DD"` (RFC3339/ISO-8601 time floor across all legs).
+- For lossless full-corpus counts without `top_k` truncation, call `count_exact({ mode: "literal"|"regex"|"events"|"symbols", pattern, project, scope, since })` (returns `VERIFIED_TRUE` exact totals + distribution + sample evidence).
 - Hits marked `STALE`, `SUPERSEDED`, or `FALSIFIED` are outdated; rely on `truth_facts` returned alongside hits or re-verify on disk.
 
 ## 3. Multi-Agent Blackboard (`truth_query`, `report_fact`, `blackboard_stats`)

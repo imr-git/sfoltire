@@ -530,6 +530,7 @@ async fn hybrid_search_via_gateway_hydrates_excerpts(pool: PgPool) {
             path_prefix: None,
             include_ppr: true,
             exclude_session_folds: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -794,6 +795,7 @@ async fn indexer_builds_blocks_edges_and_searchable_symbols(pool: PgPool) {
             path_prefix: None,
             include_ppr: true,
             exclude_session_folds: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2655,6 +2657,7 @@ async fn dual_fts_matches_spanish_numbers_and_code_identifiers(pool: PgPool) {
                 path_prefix: None,
                 include_ppr: false,
                 exclude_session_folds: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2759,6 +2762,7 @@ async fn doc_graph_edges_and_session_fold_depollution_work(pool: PgPool) {
             path_prefix: None,
             include_ppr: true,
             exclude_session_folds: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2833,6 +2837,7 @@ async fn doc_graph_edges_and_session_fold_depollution_work(pool: PgPool) {
             path_prefix: None,
             include_ppr: false,
             exclude_session_folds: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2850,6 +2855,7 @@ async fn doc_graph_edges_and_session_fold_depollution_work(pool: PgPool) {
             path_prefix: None,
             include_ppr: false,
             exclude_session_folds: true,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3369,6 +3375,7 @@ async fn session_isolation_and_global_cross_kb_search(pool: PgPool) {
             path_prefix: None,
             include_ppr: false,
             exclude_session_folds: true,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3388,6 +3395,7 @@ async fn session_isolation_and_global_cross_kb_search(pool: PgPool) {
             path_prefix: None,
             include_ppr: false,
             exclude_session_folds: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3410,6 +3418,7 @@ async fn session_isolation_and_global_cross_kb_search(pool: PgPool) {
             path_prefix: None,
             include_ppr: false,
             exclude_session_folds: true,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -7029,6 +7038,7 @@ async fn mcp_and_rest_search_defaults_parity_and_chunk_span_exposure(pool: PgPoo
             path_prefix: None,
             include_ppr: Some(false),
             exclude_session_folds: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -7072,6 +7082,7 @@ async fn mcp_and_rest_search_defaults_parity_and_chunk_span_exposure(pool: PgPoo
             path_prefix: None,
             include_ppr: Some(false),
             exclude_session_folds: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -8476,4 +8487,574 @@ async fn failed_attempts_records_warns_on_retry_and_resolves_on_exit_zero(pool: 
         unresolved_after, 0,
         "passing test (exit 0) must mark matching failed_attempts resolved"
     );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn count_exact_full_corpus_avoids_ast_and_doc_overlap_double_counting(pool: PgPool) {
+    let proj = "count-exact-proj";
+    let gw = Gateway::for_tests(
+        Config {
+            project: proj.to_string(),
+            embed_enabled: false,
+            ..Config::default()
+        },
+        pool.clone(),
+    );
+
+    // 1. 40 blocks (> top_k = 10), each with exactly one token `12` (plus a
+    //    distractor `123` so `\b12\b` vs literal `"12"` is also verified).
+    let mut blocks = Vec::new();
+    for i in 0..40usize {
+        let raw = format!("entry_{i:02} value=12 distractor=123\n");
+        blocks.push(NewMemoryBlock {
+            mem_id: format!("mem:cnt_{i:02}"),
+            project: proj.to_string(),
+            source_kind: "prose".to_string(),
+            path: format!("notes/entry_{i:02}.txt"),
+            symbol: String::new(),
+            line_start: 1,
+            line_end: 1,
+            raw_content: raw.clone(),
+            folded_summary: format!("entry {i}"),
+            content_sha256: hex::decode(FoldedBlock::content_hash(&raw)).unwrap(),
+            embedding: None,
+            priority: 0.5,
+            session_id: None,
+        });
+    }
+
+    // 2. Indexed code file with 1 full-file `code:` block (`symbol = ''`) PLUS
+    //    3 child AST symbol blocks (`symbol <> ''`) whose bodies duplicate the
+    //    exact same `12` occurrences (1 per function = 3 total in the file).
+    let full_code = "\
+fn alpha() -> i32 { 12 }
+fn beta() -> i32 { 12 }
+fn gamma() -> i32 { 12 }
+";
+    let file_id = FoldedBlock::file_mem_id(proj, "src/math.rs");
+    blocks.push(NewMemoryBlock {
+        mem_id: file_id,
+        project: proj.to_string(),
+        source_kind: "read".to_string(),
+        path: "src/math.rs".to_string(),
+        symbol: String::new(),
+        line_start: 1,
+        line_end: 3,
+        raw_content: full_code.to_string(),
+        folded_summary: "src/math.rs (3 lines, rust)".to_string(),
+        content_sha256: hex::decode(FoldedBlock::content_hash(full_code)).unwrap(),
+        embedding: None,
+        priority: 0.4,
+        session_id: None,
+    });
+    for (idx, (sym, body)) in [
+        ("alpha", "fn alpha() -> i32 { 12 }"),
+        ("beta", "fn beta() -> i32 { 12 }"),
+        ("gamma", "fn gamma() -> i32 { 12 }"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        blocks.push(NewMemoryBlock {
+            mem_id: FoldedBlock::symbol_mem_id(proj, "src/math.rs", sym, 0),
+            project: proj.to_string(),
+            source_kind: "read".to_string(),
+            path: "src/math.rs".to_string(),
+            symbol: sym.to_string(),
+            line_start: (idx + 1) as i32,
+            line_end: (idx + 1) as i32,
+            raw_content: body.to_string(),
+            folded_summary: format!("function {sym}"),
+            content_sha256: hex::decode(FoldedBlock::content_hash(body)).unwrap(),
+            embedding: None,
+            priority: 1.0,
+            session_id: None,
+        });
+    }
+
+    // 3. Multi-chunk indexed `code:` `prose` doc where line 3 (`overlap 12`)
+    //    appears in both chunk #1 (L1..L3) and chunk #2 (L3..L5). Must be
+    //    counted ONCE, not twice!
+    let doc_c1 = "heading\nintro\noverlap token 12 here\n";
+    let doc_c2 = "overlap token 12 here\nsecond unique 12 here\nclosing\n";
+    blocks.push(NewMemoryBlock {
+        mem_id: FoldedBlock::symbol_chunk_mem_id(proj, "docs/guide.md", "guide", 0, 0),
+        project: proj.to_string(),
+        source_kind: "prose".to_string(),
+        path: "docs/guide.md".to_string(),
+        symbol: "guide#1".to_string(),
+        line_start: 1,
+        line_end: 3,
+        raw_content: doc_c1.to_string(),
+        folded_summary: "guide chunk 1".to_string(),
+        content_sha256: hex::decode(FoldedBlock::content_hash(doc_c1)).unwrap(),
+        embedding: None,
+        priority: 0.6,
+        session_id: None,
+    });
+    blocks.push(NewMemoryBlock {
+        mem_id: FoldedBlock::symbol_chunk_mem_id(proj, "docs/guide.md", "guide", 0, 1),
+        project: proj.to_string(),
+        source_kind: "prose".to_string(),
+        path: "docs/guide.md".to_string(),
+        symbol: "guide#2".to_string(),
+        line_start: 3,
+        line_end: 5,
+        raw_content: doc_c2.to_string(),
+        folded_summary: "guide chunk 2".to_string(),
+        content_sha256: hex::decode(FoldedBlock::content_hash(doc_c2)).unwrap(),
+        embedding: None,
+        priority: 0.6,
+        session_id: None,
+    });
+
+    store::upsert_memory_blocks(&pool, &blocks).await.unwrap();
+
+    // Regex `\b12\b` (translated to `\y12\y` in PG):
+    //   40 (notes) + 3 (src/math.rs, NOT 6) + 2 (docs/guide.md, NOT 3) = 45 exact!
+    let regex_resp = gw
+        .count_exact(sfoltire_gateway::db::count::CountExactRequest {
+            project: Some(proj.to_string()),
+            mode: "regex".to_string(),
+            pattern: Some(r"\b12\b".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(regex_resp.source, "VERIFIED_TRUE");
+    assert_eq!(regex_resp.counted_scope, "canonical_corpus");
+    assert_eq!(
+        regex_resp.exact_count, 45,
+        "must count 40 notes + 3 code lines + 2 deduplicated doc lines = 45"
+    );
+    assert_eq!(regex_resp.matched_blocks, 43);
+    assert!(regex_resp.sample_evidence.len() <= 5);
+
+    // Literal `"12"` matches `12` and `123` (2 per note = 80, plus `entry_12` = 81) + 3 code + 2 doc = 86.
+    let lit_resp = gw
+        .count_exact(sfoltire_gateway::db::count::CountExactRequest {
+            project: Some(proj.to_string()),
+            mode: "literal".to_string(),
+            pattern: Some("12".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(lit_resp.exact_count, 86);
+
+    // `symbols` mode counts the 3 canonical AST symbols in `src/math.rs`.
+    let sym_resp = gw
+        .count_exact(sfoltire_gateway::db::count::CountExactRequest {
+            project: Some(proj.to_string()),
+            mode: "symbols".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(sym_resp.exact_count, 3);
+    assert_eq!(sym_resp.source, "VERIFIED_TRUE");
+
+    // REST `/p/<slug>/v1/count` works with project prefix routing.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = sfoltire_gateway::proxy::router(gw.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let res = reqwest::Client::new()
+        .post(format!("http://{addr}/p/{proj}/v1/count"))
+        .json(&serde_json::json!({ "mode": "regex", "pattern": r"\b12\b" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    let json: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(json["exact_count"], 45);
+    assert_eq!(json["source"], "VERIFIED_TRUE");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn search_hybrid_expand_terms_tail_needle_and_regex_empty_query(pool: PgPool) {
+    let proj = "expand-tail-proj";
+    let gw = Gateway::for_tests(
+        Config {
+            project: proj.to_string(),
+            embed_enabled: false,
+            ..Config::default()
+        },
+        pool.clone(),
+    );
+
+    // Build a >6,000-char block where the needle "Kiasma" sits at the TAIL
+    // (>5,500 chars) and the word "Helsinki" NEVER appears anywhere in the block.
+    let mut filler = String::new();
+    for i in 1..=95 {
+        filler.push_str(&format!(
+            "Paragraph {i:03}: architectural survey notes covering Nordic gallery lighting and concrete acoustics.\n"
+        ));
+    }
+    assert!(filler.chars().count() > 5_500);
+    let tail_raw = format!(
+        "{filler}Final note: Yuki visits Kiasma museum every autumn to sketch timber facades.\n"
+    );
+
+    // Distractor blocks that do NOT contain Kiasma.
+    let distractor = "Travel log: Stockholm ferry timetable and Baltic weather forecast.\n";
+
+    store::upsert_memory_blocks(
+        &pool,
+        &[
+            NewMemoryBlock {
+                mem_id: "mem:tail_kiasma".to_string(),
+                project: proj.to_string(),
+                source_kind: "prose".to_string(),
+                path: "notes/nordic.md".to_string(),
+                symbol: String::new(),
+                line_start: 1,
+                line_end: 96,
+                raw_content: tail_raw.clone(),
+                folded_summary: "nordic survey".to_string(),
+                content_sha256: hex::decode(FoldedBlock::content_hash(&tail_raw)).unwrap(),
+                embedding: None,
+                priority: 0.5,
+                session_id: None,
+            },
+            NewMemoryBlock {
+                mem_id: "mem:distractor".to_string(),
+                project: proj.to_string(),
+                source_kind: "prose".to_string(),
+                path: "notes/ferry.md".to_string(),
+                symbol: String::new(),
+                line_start: 1,
+                line_end: 1,
+                raw_content: distractor.to_string(),
+                folded_summary: "ferry log".to_string(),
+                content_sha256: hex::decode(FoldedBlock::content_hash(distractor)).unwrap(),
+                embedding: None,
+                priority: 0.5,
+                session_id: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let mcp = sfoltire_gateway::mcp_server::SfoltireMcp::new(gw.clone());
+    let out = mcp
+        .execute_search_hybrid(sfoltire_gateway::mcp_server::SearchInput {
+            query: "Helsinki".to_string(),
+            project: Some(proj.to_string()),
+            top_k: Some(5),
+            expand_terms: Some(vec!["Kiasma".to_string()]),
+            include_ppr: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        !out.hits.is_empty(),
+        "expand_terms must surface TAIL needle"
+    );
+    assert_eq!(out.hits[0].mem_id, "mem:tail_kiasma", "must rank #1");
+    assert!(
+        out.hits[0].excerpt.contains("Kiasma"),
+        "TAIL needle must appear intact in excerpt (no L1 starvation): {}",
+        out.hits[0].excerpt
+    );
+
+    // Empty `query` with `regex` must succeed and surface the matching line in excerpt.
+    let rx_out = mcp
+        .execute_search_hybrid(sfoltire_gateway::mcp_server::SearchInput {
+            query: String::new(),
+            project: Some(proj.to_string()),
+            top_k: Some(5),
+            regex: Some(r"\bKiasma\b".to_string()),
+            include_ppr: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(rx_out.hits.len(), 1);
+    assert_eq!(rx_out.hits[0].mem_id, "mem:tail_kiasma");
+    assert!(
+        rx_out.hits[0].excerpt.contains("Kiasma"),
+        "regex-matched TAIL line must appear in excerpt: {}",
+        rx_out.hits[0].excerpt
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn search_rejects_bad_regex_and_since_and_filters_hnsw_before_limit(pool: PgPool) {
+    let proj = "since-hnsw-proj";
+    let gw = Gateway::for_tests(
+        Config {
+            project: proj.to_string(),
+            embed_enabled: false,
+            ..Config::default()
+        },
+        pool.clone(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = sfoltire_gateway::proxy::router(gw.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+
+    // 1. Reject backreference `\1`, lookahead `(?=foo)`, and malformed `since` with HTTP 400.
+    for payload in [
+        serde_json::json!({ "project": proj, "query": "", "regex": r"(foo)\1" }),
+        serde_json::json!({ "project": proj, "query": "", "regex": r"(?=foo)bar" }),
+        serde_json::json!({ "project": proj, "query": "test", "since": "not-a-date" }),
+    ] {
+        let res = client
+            .post(format!("http://{addr}/v1/search"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "payload {payload} must be rejected with 400"
+        );
+    }
+
+    // 2. Verify `since` filters old blocks BEFORE the HNSW `LIMIT` in the vector leg.
+    let mut vec_raw = vec![0.0f32; 1024];
+    vec_raw[0] = 1.0;
+    let unit_vec = pgvector::HalfVector::from_f32_slice(&vec_raw);
+
+    let old_txt = "archived quantum calibration baseline";
+    let new_txt = "fresh quantum calibration baseline";
+    store::upsert_memory_blocks(
+        &pool,
+        &[
+            NewMemoryBlock {
+                mem_id: "mem:old_vec".to_string(),
+                project: proj.to_string(),
+                source_kind: "prose".to_string(),
+                path: "notes/old.md".to_string(),
+                symbol: String::new(),
+                line_start: 1,
+                line_end: 1,
+                raw_content: old_txt.to_string(),
+                folded_summary: "old".to_string(),
+                content_sha256: hex::decode(FoldedBlock::content_hash(old_txt)).unwrap(),
+                embedding: Some(unit_vec.clone()),
+                priority: 1.0,
+                session_id: None,
+            },
+            NewMemoryBlock {
+                mem_id: "mem:new_vec".to_string(),
+                project: proj.to_string(),
+                source_kind: "prose".to_string(),
+                path: "notes/new.md".to_string(),
+                symbol: String::new(),
+                line_start: 1,
+                line_end: 1,
+                raw_content: new_txt.to_string(),
+                folded_summary: "new".to_string(),
+                content_sha256: hex::decode(FoldedBlock::content_hash(new_txt)).unwrap(),
+                embedding: Some(unit_vec.clone()),
+                priority: 1.0,
+                session_id: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Stamp `mem:old_vec` far in the past (2024-01-01) and `mem:new_vec` to now().
+    sqlx::query(
+        "UPDATE memory_blocks SET created_at = '2024-01-01T00:00:00Z' WHERE mem_id = 'mem:old_vec'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Run pure vector search (empty query text, only query_vector) with `since = 2025-01-01`.
+    let since_ts = sfoltire_gateway::db::search::parse_since_timestamp("2025-01-01").unwrap();
+    let params = sfoltire_gateway::db::search::SearchParams {
+        project: proj.to_string(),
+        query: String::new(),
+        top_k: 5,
+        include_ppr: false,
+        since: Some(since_ts),
+        ..Default::default()
+    };
+    let (hits, _, _) =
+        sfoltire_gateway::db::search::hybrid_search_with_truth(&pool, &params, Some(&unit_vec))
+            .await
+            .unwrap();
+    assert_eq!(
+        hits.len(),
+        1,
+        "HNSW with `since` must exclude old block: {hits:?}"
+    );
+    assert_eq!(hits[0].mem_id, "mem:new_vec");
+    assert!(hits[0].signals.vector.is_some());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn session_events_records_mcp_recall_detects_doom_loop_and_cleans_up(pool: PgPool) {
+    let proj = "events-ledger-proj";
+    let gw = Gateway::for_tests(
+        Config {
+            project: proj.to_string(),
+            embed_enabled: false,
+            ..Config::default()
+        },
+        pool.clone(),
+    );
+    let sess = store::ensure_session_with_hash(&pool, proj, "qwen4", Some("h-ev"))
+        .await
+        .unwrap();
+
+    // Record 2 `tool_error` events -> below threshold (no doom loop yet).
+    for turn in 1..=2 {
+        sfoltire_gateway::db::session_events::record_event(
+            &pool,
+            &sfoltire_gateway::db::session_events::NewSessionEvent {
+                project: proj,
+                session_id: Some(sess.id),
+                turn_idx: Some(turn),
+                block_id: "",
+                event_kind: "tool_error",
+                tool_name: "bash",
+                target_ref: "cargo test",
+                error_sig: "sig_e0502",
+                outcome: "error[E0502]",
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let before_loop =
+        sfoltire_gateway::db::session_events::detect_session_doom_loop(&pool, proj, sess.id)
+            .await
+            .unwrap();
+    assert!(
+        before_loop.is_none(),
+        "2 repeats must not trigger doom loop"
+    );
+
+    // 3rd identical `tool_error` triggers doom loop.
+    sfoltire_gateway::db::session_events::record_event(
+        &pool,
+        &sfoltire_gateway::db::session_events::NewSessionEvent {
+            project: proj,
+            session_id: Some(sess.id),
+            turn_idx: Some(3),
+            block_id: "",
+            event_kind: "tool_error",
+            tool_name: "bash",
+            target_ref: "cargo test",
+            error_sig: "sig_e0502",
+            outcome: "error[E0502]",
+        },
+    )
+    .await
+    .unwrap();
+    let loop_hit =
+        sfoltire_gateway::db::session_events::detect_session_doom_loop(&pool, proj, sess.id)
+            .await
+            .unwrap()
+            .expect("3 identical tool_errors must trigger doom loop");
+    assert_eq!(loop_hit.tool_name, "bash");
+    assert_eq!(loop_hit.target_ref, "cargo test");
+    assert_eq!(loop_hit.error_sig, "sig_e0502");
+    assert_eq!(loop_hit.count, 3);
+
+    // Record `mcp_recall` event with `block_id` and verify `count_exact` `events` mode.
+    sfoltire_gateway::db::session_events::record_event(
+        &pool,
+        &sfoltire_gateway::db::session_events::NewSessionEvent {
+            project: proj,
+            session_id: Some(sess.id),
+            turn_idx: None,
+            block_id: "mem:recalled_01",
+            event_kind: "mcp_recall",
+            tool_name: "recall_memory",
+            target_ref: "src/lib.rs",
+            error_sig: "",
+            outcome: "ok",
+        },
+    )
+    .await
+    .unwrap();
+
+    let ev_count = gw
+        .count_exact(sfoltire_gateway::db::count::CountExactRequest {
+            project: Some(proj.to_string()),
+            mode: "events".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ev_count.exact_count, 4);
+    assert_eq!(ev_count.matched_blocks, 1);
+    assert_eq!(ev_count.source, "VERIFIED_TRUE");
+
+    // 1. `clear_project` cleans `session_events` for the project.
+    store::clear_project(&pool, proj).await.unwrap();
+    let after_clear: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE project = $1")
+            .bind(proj)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after_clear, 0);
+
+    // 2. `delete_project_cascade` cleans `session_events`.
+    sfoltire_gateway::db::session_events::record_event(
+        &pool,
+        &sfoltire_gateway::db::session_events::NewSessionEvent {
+            project: proj,
+            session_id: Some(sess.id),
+            turn_idx: None,
+            block_id: "mem:recalled_02",
+            event_kind: "mcp_recall",
+            tool_name: "recall_memory",
+            target_ref: "src/main.rs",
+            error_sig: "",
+            outcome: "ok",
+        },
+    )
+    .await
+    .unwrap();
+    store::delete_project_cascade(&pool, proj).await.unwrap();
+    let after_del: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE project = $1")
+            .bind(proj)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after_del, 0);
+
+    // 3. `reset_all_tables` truncates `session_events`.
+    sfoltire_gateway::db::session_events::record_event(
+        &pool,
+        &sfoltire_gateway::db::session_events::NewSessionEvent {
+            project: "other-proj",
+            session_id: None,
+            turn_idx: None,
+            block_id: "",
+            event_kind: "mcp_search",
+            tool_name: "search_hybrid",
+            target_ref: "hello",
+            error_sig: "",
+            outcome: "hits=0",
+        },
+    )
+    .await
+    .unwrap();
+    store::reset_all_tables(&pool).await.unwrap();
+    let after_reset: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(after_reset, 0);
 }

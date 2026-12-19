@@ -13,6 +13,7 @@ pub mod fusion;
 pub mod graph;
 pub mod neardup;
 pub mod refold;
+pub mod regex_guard;
 pub mod rollup;
 pub mod selroute;
 pub mod semantic;

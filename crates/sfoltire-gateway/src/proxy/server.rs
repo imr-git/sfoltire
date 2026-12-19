@@ -177,6 +177,7 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/blocks/{mem_id}", delete(delete_block))
         .route("/v1/diagnostics", get(diagnostics).post(diagnostics))
         .route("/v1/search", post(search))
+        .route("/v1/count", post(count_exact))
         .route("/v1/inspect", post(inspect_code))
         .route("/v1/memory/{mem_id}", get(recall))
         .route("/v1/truth", get(truth_get).post(truth_report))
@@ -755,6 +756,9 @@ async fn search_diagnostics(gw: &Gateway) -> (bool, Value) {
         path_prefix: None,
         include_ppr: true,
         exclude_session_folds: crate::db::search::DEFAULT_EXCLUDE_SESSION_FOLDS,
+        expand_terms: None,
+        regex: None,
+        since: None,
     };
     match gw.search_timed(request).await {
         Ok((hits, timings)) => (
@@ -2534,6 +2538,19 @@ async fn search(
         }
     }
     Ok(Json(payload).into_response())
+}
+
+async fn count_exact(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
+    Json(mut req): Json<crate::db::count::CountExactRequest>,
+) -> Result<Response, GatewayError> {
+    if let Some(p) = explicit_route_project(&headers, scoped.as_ref())? {
+        req.project = Some(p);
+    }
+    let resp = gw.count_exact(req).await?;
+    Ok(Json(resp).into_response())
 }
 
 async fn recall(
