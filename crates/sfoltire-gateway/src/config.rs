@@ -152,6 +152,9 @@ pub struct Config {
     /// Optional explicit cosine similarity floor overriding the embedder-family
     /// calibrated gate for Rama B session semantic recall (`SFOLTIRE_SEMANTIC_RECALL_MIN_SIM`).
     pub semantic_recall_min_sim: Option<f64>,
+    /// Target Unicode character length for prose/log/tool sub-chunks
+    /// (`SFOLTIRE_CHUNK_TARGET_CHARS`, default `800`, clamped to `300..=1400`).
+    pub chunk_target_chars: usize,
 }
 
 impl Default for Config {
@@ -209,6 +212,7 @@ impl Default for Config {
             max_video_tokens: 3_600,
             max_image_edge: 1_536,
             semantic_recall_min_sim: None,
+            chunk_target_chars: crate::chunking::DEFAULT_PROSE_CHUNK_TARGET_CHARS,
         }
     }
 }
@@ -404,6 +408,16 @@ impl Config {
                 if parsed.is_finite() {
                     cfg.semantic_recall_min_sim = Some(parsed.clamp(0.0, 1.0));
                 }
+            }
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_CHUNK_TARGET_CHARS") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.chunk_target_chars =
+                    parse_env::<usize>("SFOLTIRE_CHUNK_TARGET_CHARS", trimmed)?.clamp(
+                        crate::chunking::MIN_PROSE_CHUNK_TARGET_CHARS,
+                        crate::chunking::MAX_PROSE_CHUNK_TARGET_CHARS,
+                    );
             }
         }
         if let Ok(v) = std::env::var("SFOLTIRE_LOG") {

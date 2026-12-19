@@ -15,7 +15,7 @@
 
 ---
 
-## Hito 1 — Sub-Chunk Vector Indexing, Aislamiento por Proyecto y Refactor Base (Commits 1–6)
+## Hito 1 — Sub-Chunk Vector Indexing, Aislamiento por Proyecto y Refactor Base (Commits 1–6 + Cierre) — **100% CERRADO**
 
 1. - [x] **Commit 1 (`4a8cf35`)** — **Ruteo por proyecto `/p/<slug>/v1` y `activate: false` por defecto**
    - Middleware pre-routing `rewrite_project_prefix` montado por fuera del `Router` interno (preservando `Path<String>` escalar, `query` y auth Bearer previo), validación estricta `validate_project_slug` sobre bytes crudos, `ensure_project_row` en sesiones, `X-Sfoltire-Project` + `/p/<slug>/v1` en endpoints `/v1/*` y `/health?project=<slug>`, `#kb-activate-now` desmarcado por defecto y actualización de `SKILL.md`.
@@ -47,6 +47,14 @@
      - *End-to-end (`cp A` ~76K raw + `cp B` ~218K raw a 35.8K prompt):* **`literal 2/2`, `nolima 6/6`, `overflow400 = False`**.
      - *Criterio B (paráfrasis en `TAIL`):* **PASS** — **`#1 / #1 / #1`** (`T15` `#50 → #1` `vec=0.5976`, `T16` `#35 → #1` `vec=0.5622`, `T17` `#1` `vec=0.6675` con `needle_truncated = False`).
      - *Criterio A (NoLiMa 1-hop puro sin solape léxico en `TAIL`):* **NO alcanzó Top-3** (`T15` `#31` `vec=0.5131`, `T16` `#62` `vec=0.5064`, `T17` `#87` `vec=0.4686`, `fts = None`) — falsación útil: con Harrier 0.6B sobre 1,261 sub-chunks narrativos, el efecto *max-of-chunks* en distractores con múltiples nombres (`vec=0.544–0.576`) supera el salto geográfico implícito 1-hop; además en `chapter_003` (`L32-L35`) una única línea-párrafo `L32` (>600 chars) consumió el presupuesto del snippet antes de `L35` (`needle_truncated = True` en `T15`/`T16`, mientras `T17` `L37-L40` dio `needle_truncated = False`). Quedan ambos puntos registrados para ajuste dirigido.
+
+7. - [x] **Micro-commit de cierre Hito 1** — **Fix de inanición de span por línea larga, `SFOLTIRE_CHUNK_TARGET_CHARS` y guardrails (`scripts/check.sh`, `.github/CODEOWNERS`)**
+   - `extract_relevant_snippet_with_span` prioriza líneas con match dentro del span ganador y acota líneas largas sin match (`max_chars / 2` con `…`, UTF-8 safe), recorriendo empates (`fts == 0`) desde la cola hacia el inicio para descartar primero el overlap inicial.
+   - `SFOLTIRE_CHUNK_TARGET_CHARS` (default `800`, rango `300..=1400`, overlap `~18%` tope `160c`) reduce `bench_test4_v2` de `1,261` chunks (`91` bloques, `13.86/bloque`) a **`937` chunks** (`92` bloques, `10.18/bloque`, **−26.5%**) sin invalidar los `14K` chunks ya generados.
+   - Re-corrida verificada del Gate `test4-needle v2` (`TAIL`, `/p/bench_test4_v2/v1`, `activate: false`, `legacy=0/null=0`, cleanup verificado en `0` filas):
+     - *Criterio B (paráfrasis en `TAIL`):* **`#1 / #1 / #1`** y **`needle_truncated = False` en las 3** (`T15` `L32-L35` `vec=0.5912`, `T16` `L32-L35` `vec=0.5523`, `T17` `L35-L40` `vec=0.6245`).
+     - *Criterio A (`T15` `fts = None`):* `chapter_003` ahora selecciona el span real `L32-L35` con `needle_truncated = False` (`T15` `#34`, `T16` `#67`, `T17` `#85`).
+   - Guardrails agregados: `scripts/check.sh` y `.github/CODEOWNERS`.
 
 ---
 

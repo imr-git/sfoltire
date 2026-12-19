@@ -6208,7 +6208,7 @@ async fn migration_003_backfill_batches_chunks_and_preserves_unchanged_hashes(po
 
     let expected_b_chunks = sfoltire_gateway::chunking::chunk_new_block(&blk_b).len();
     let expected_c_chunks = sfoltire_gateway::chunking::chunk_new_block(&blk_c).len();
-    assert!(expected_b_chunks >= 6);
+    assert!(expected_b_chunks >= 4);
     assert!(expected_c_chunks >= 2);
 
     let recorded_batches = batch_sizes.lock().unwrap().clone();

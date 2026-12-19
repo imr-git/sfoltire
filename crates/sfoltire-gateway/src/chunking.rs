@@ -35,9 +35,23 @@ use crate::db::models::{MemoryBlock, NewMemoryBlock, EMBED_TEXT_MAX_CHARS};
 use crate::embed::{to_storage_halfvec, PG_EMBED_DIM};
 use crate::treesitter::{self, Language, ParsedSymbol};
 
-pub const PROSE_CHUNK_MIN_FLOOR_CHARS: usize = 450;
-pub const PROSE_CHUNK_MAX_CHARS: usize = 600;
-pub const PROSE_CHUNK_OVERLAP_CHARS: usize = 115;
+pub const DEFAULT_PROSE_CHUNK_TARGET_CHARS: usize = 800;
+pub const MIN_PROSE_CHUNK_TARGET_CHARS: usize = 300;
+pub const MAX_PROSE_CHUNK_TARGET_CHARS: usize = 1_400;
+
+pub const PROSE_CHUNK_MIN_FLOOR_CHARS: usize = 600;
+pub const PROSE_CHUNK_MAX_CHARS: usize = DEFAULT_PROSE_CHUNK_TARGET_CHARS;
+pub const PROSE_CHUNK_OVERLAP_CHARS: usize = 144;
+
+/// Resolve `(min_floor_chars, max_chars, overlap_chars)` for prose/log/tool
+/// sub-chunking from a configurable target length (`SFOLTIRE_CHUNK_TARGET_CHARS`,
+/// clamped to `300..=1400`, overlap ~18% capped at `160` chars).
+pub fn prose_chunk_params(target_chars: usize) -> (usize, usize, usize) {
+    let max_c = target_chars.clamp(MIN_PROSE_CHUNK_TARGET_CHARS, MAX_PROSE_CHUNK_TARGET_CHARS);
+    let min_floor = (max_c * 3) / 4;
+    let overlap = ((max_c * 18) / 100).min(160);
+    (min_floor, max_c, overlap)
+}
 
 pub const CODE_CHUNK_MAX_CHARS: usize = 1_200;
 pub const CODE_CHUNK_OVERLAP_CHARS: usize = 200;
@@ -82,30 +96,57 @@ struct RawChunkSpan {
 }
 
 pub fn chunk_new_block(block: &NewMemoryBlock) -> Vec<PreparedChunk> {
-    chunk_block(ChunkInput {
-        mem_id: &block.mem_id,
-        project: &block.project,
-        path: &block.path,
-        symbol: &block.symbol,
-        block_line_start: block.line_start,
-        raw_content: &block.raw_content,
-        folded_summary: &block.folded_summary,
-    })
+    chunk_new_block_with_target(block, DEFAULT_PROSE_CHUNK_TARGET_CHARS)
+}
+
+pub fn chunk_new_block_with_target(
+    block: &NewMemoryBlock,
+    prose_target_chars: usize,
+) -> Vec<PreparedChunk> {
+    chunk_block_with_target(
+        ChunkInput {
+            mem_id: &block.mem_id,
+            project: &block.project,
+            path: &block.path,
+            symbol: &block.symbol,
+            block_line_start: block.line_start,
+            raw_content: &block.raw_content,
+            folded_summary: &block.folded_summary,
+        },
+        prose_target_chars,
+    )
 }
 
 pub fn chunk_memory_block(block: &MemoryBlock) -> Vec<PreparedChunk> {
-    chunk_block(ChunkInput {
-        mem_id: &block.mem_id,
-        project: &block.project,
-        path: &block.path,
-        symbol: &block.symbol,
-        block_line_start: block.line_start,
-        raw_content: &block.raw_content,
-        folded_summary: &block.folded_summary,
-    })
+    chunk_memory_block_with_target(block, DEFAULT_PROSE_CHUNK_TARGET_CHARS)
+}
+
+pub fn chunk_memory_block_with_target(
+    block: &MemoryBlock,
+    prose_target_chars: usize,
+) -> Vec<PreparedChunk> {
+    chunk_block_with_target(
+        ChunkInput {
+            mem_id: &block.mem_id,
+            project: &block.project,
+            path: &block.path,
+            symbol: &block.symbol,
+            block_line_start: block.line_start,
+            raw_content: &block.raw_content,
+            folded_summary: &block.folded_summary,
+        },
+        prose_target_chars,
+    )
 }
 
 pub fn chunk_block(input: ChunkInput<'_>) -> Vec<PreparedChunk> {
+    chunk_block_with_target(input, DEFAULT_PROSE_CHUNK_TARGET_CHARS)
+}
+
+pub fn chunk_block_with_target(
+    input: ChunkInput<'_>,
+    prose_target_chars: usize,
+) -> Vec<PreparedChunk> {
     let source = input.raw_content;
     let base_line = input.block_line_start.max(1) as usize;
 
@@ -132,7 +173,7 @@ pub fn chunk_block(input: ChunkInput<'_>) -> Vec<PreparedChunk> {
 
     let raw_spans = match code_lang {
         Some(lang) => build_code_spans(&input, lang),
-        None => build_prose_spans(&input),
+        None => build_prose_spans(&input, prose_target_chars),
     };
 
     let selected = cap_raw_chunks(source, raw_spans);
@@ -418,20 +459,16 @@ fn split_code_char_ranges(s: &str, max_chars: usize, overlap_chars: usize) -> Ve
     ranges
 }
 
-fn build_prose_spans(input: &ChunkInput<'_>) -> Vec<RawChunkSpan> {
-    split_prose_ranges(
-        input.raw_content,
-        PROSE_CHUNK_MIN_FLOOR_CHARS,
-        PROSE_CHUNK_MAX_CHARS,
-        PROSE_CHUNK_OVERLAP_CHARS,
-    )
-    .into_iter()
-    .map(|range| RawChunkSpan {
-        range,
-        symbol: input.symbol.to_string(),
-        sig_hint: String::new(),
-    })
-    .collect()
+fn build_prose_spans(input: &ChunkInput<'_>, target_chars: usize) -> Vec<RawChunkSpan> {
+    let (min_floor, max_chars, overlap) = prose_chunk_params(target_chars);
+    split_prose_ranges(input.raw_content, min_floor, max_chars, overlap)
+        .into_iter()
+        .map(|range| RawChunkSpan {
+            range,
+            symbol: input.symbol.to_string(),
+            sig_hint: String::new(),
+        })
+        .collect()
 }
 
 /// Split prose/logs/tool output into focused `450..=600` Unicode char windows
@@ -794,8 +831,8 @@ mod tests {
             PROSE_CHUNK_OVERLAP_CHARS,
         );
         assert!(
-            ranges.len() >= 6,
-            "expected >=6 chunks, got {}",
+            ranges.len() >= 5,
+            "expected >=5 chunks, got {}",
             ranges.len()
         );
         assert_eq!(ranges.first().unwrap().start, 0);
@@ -962,6 +999,51 @@ mod tests {
                 "capped chunks must preserve monotonic line order"
             );
         }
+    }
+
+    #[test]
+    fn prose_chunk_params_clamps_range_and_caps_overlap() {
+        assert_eq!(prose_chunk_params(100), (225, 300, 54));
+        assert_eq!(prose_chunk_params(800), (600, 800, 144));
+        assert_eq!(prose_chunk_params(1_400), (1_050, 1_400, 160));
+        assert_eq!(prose_chunk_params(5_000), (1_050, 1_400, 160));
+
+        let mut text = String::new();
+        for p in 1..=40 {
+            text.push_str(&format!(
+                "Paragraph {p:02} carries narrative context for configurable chunk sizing verification.\n\n"
+            ));
+        }
+        let small = chunk_block_with_target(
+            ChunkInput {
+                mem_id: "mem:s",
+                project: "proj",
+                path: "docs/story.txt",
+                symbol: "",
+                block_line_start: 1,
+                raw_content: &text,
+                folded_summary: "",
+            },
+            400,
+        );
+        let default = chunk_block_with_target(
+            ChunkInput {
+                mem_id: "mem:d",
+                project: "proj",
+                path: "docs/story.txt",
+                symbol: "",
+                block_line_start: 1,
+                raw_content: &text,
+                folded_summary: "",
+            },
+            DEFAULT_PROSE_CHUNK_TARGET_CHARS,
+        );
+        assert!(
+            default.len() < small.len(),
+            "800c target ({}) should emit fewer chunks than 400c ({})",
+            default.len(),
+            small.len()
+        );
     }
 
     #[test]

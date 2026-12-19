@@ -865,9 +865,10 @@ fn queue_embeddings(gateway: &Gateway, blocks: &[NewMemoryBlock]) -> usize {
     let Some(tx) = &gateway.embed_tx else {
         return 0;
     };
+    let target_chars = gateway.config().chunk_target_chars;
     let mut queued = 0;
     for block in blocks {
-        let job = crate::embed::EmbedJob::from_new_block(block);
+        let job = crate::embed::EmbedJob::from_new_block_with_target(block, target_chars);
         if tx.try_send(job).is_ok() {
             queued += 1;
         }
@@ -887,9 +888,10 @@ pub(crate) async fn embed_sync_with_job(
     let Some(client) = gateway.embed_client() else {
         return 0;
     };
+    let target_chars = gateway.config().chunk_target_chars;
     let jobs: Vec<crate::embed::EmbedJob> = blocks
         .iter()
-        .map(crate::embed::EmbedJob::from_new_block)
+        .map(|b| crate::embed::EmbedJob::from_new_block_with_target(b, target_chars))
         .collect();
     let total = jobs.len();
     let mut embedded = 0;
@@ -1290,9 +1292,10 @@ pub fn spawn_reembed_job(gateway: Gateway, project: Option<String>, upgrade_lega
         // batch in a short transaction so backfill is resumable on interruption.
         for batch in blocks.chunks(24) {
             crate::embed::defer_while_llm_active(&gateway.activity, &gateway.runtime).await;
+            let target_chars = gateway.config().chunk_target_chars;
             let jobs: Vec<crate::embed::EmbedJob> = batch
                 .iter()
-                .map(crate::embed::EmbedJob::from_memory_block)
+                .map(|b| crate::embed::EmbedJob::from_memory_block_with_target(b, target_chars))
                 .collect();
 
             match crate::embed::encode_jobs_with_client(&client, &jobs).await {

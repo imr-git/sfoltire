@@ -1,0 +1,5 @@
+# Critical invariants, SQL migrations, hygiene tests, and CI workflows
+/migrations/ @jonidimo
+/crates/sfoltire-gateway/tests/hygiene.rs @jonidimo
+/.github/workflows/ @jonidimo
+/AGENTS.md @jonidimo

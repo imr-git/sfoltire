@@ -886,18 +886,35 @@ pub struct EmbedJob {
 
 impl EmbedJob {
     pub fn from_new_block(block: &crate::db::models::NewMemoryBlock) -> Self {
+        Self::from_new_block_with_target(block, crate::chunking::DEFAULT_PROSE_CHUNK_TARGET_CHARS)
+    }
+
+    pub fn from_new_block_with_target(
+        block: &crate::db::models::NewMemoryBlock,
+        prose_target_chars: usize,
+    ) -> Self {
         Self {
             mem_id: block.mem_id.clone(),
             project: block.project.clone(),
-            chunks: crate::chunking::chunk_new_block(block),
+            chunks: crate::chunking::chunk_new_block_with_target(block, prose_target_chars),
         }
     }
 
     pub fn from_memory_block(block: &crate::db::models::MemoryBlock) -> Self {
+        Self::from_memory_block_with_target(
+            block,
+            crate::chunking::DEFAULT_PROSE_CHUNK_TARGET_CHARS,
+        )
+    }
+
+    pub fn from_memory_block_with_target(
+        block: &crate::db::models::MemoryBlock,
+        prose_target_chars: usize,
+    ) -> Self {
         Self {
             mem_id: block.mem_id.clone(),
             project: block.project.clone(),
-            chunks: crate::chunking::chunk_memory_block(block),
+            chunks: crate::chunking::chunk_memory_block_with_target(block, prose_target_chars),
         }
     }
 }

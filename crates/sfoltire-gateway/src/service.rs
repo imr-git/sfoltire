@@ -1199,8 +1199,10 @@ impl Gateway {
             match store::upsert_memory_blocks(&self.pool, &all_new_blocks).await {
                 Ok(_) => {
                     if let Some(tx) = &self.embed_tx {
+                        let chunk_target_chars = self.config().chunk_target_chars;
                         for block in &all_new_blocks {
-                            let job = EmbedJob::from_new_block(block);
+                            let job =
+                                EmbedJob::from_new_block_with_target(block, chunk_target_chars);
                             if tx.try_send(job).is_err() {
                                 tracing::warn!("embedding queue full; block stored without vector");
                             }
@@ -3391,6 +3393,7 @@ pub(crate) fn extract_relevant_snippet_with_span(
         .map(|tok| lowered.iter().filter(|l| l.contains(tok.as_str())).count())
         .collect();
 
+    let mut line_scores: Vec<f64> = vec![0.0; lines.len()];
     let mut scored: Vec<(f64, usize)> = Vec::new();
     for (idx, low) in lowered.iter().enumerate() {
         let mut score = 0.0f64;
@@ -3412,6 +3415,7 @@ pub(crate) fn extract_relevant_snippet_with_span(
                 score += 1.2;
             }
         }
+        line_scores[idx] = score;
         if score > 0.0 {
             scored.push((score, idx));
         }
@@ -3429,27 +3433,33 @@ pub(crate) fn extract_relevant_snippet_with_span(
     // Reserve budget for the winning sub-chunk span FIRST (if present), then
     // highest-scoring lexical centers, so noisy early lines never crowd out a
     // deep needle or FATAL line when `max_chars` is tight.
-    let mut selected_lines: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    // Value is an optional per-line char cap used to prevent a single oversized
+    // unmatched prose paragraph inside a multi-line span from starving later
+    // lines (such as a needle on the final line of the span).
+    let mut selected_lines: std::collections::BTreeMap<usize, Option<usize>> =
+        std::collections::BTreeMap::new();
     let mut used_chars = 0usize;
 
     let try_insert_line = |k: usize,
                            force_if_empty: bool,
-                           selected: &mut std::collections::BTreeSet<usize>,
+                           line_cap: Option<usize>,
+                           selected: &mut std::collections::BTreeMap<usize, Option<usize>>,
                            used: &mut usize|
      -> bool {
-        if k >= lines.len() || selected.contains(&k) {
+        if k >= lines.len() || selected.contains_key(&k) {
             return false;
         }
         let line = lines[k].trim_end();
         if line.trim().is_empty() {
             return false;
         }
-        let flen = format!("L{}: {}", k + 1, line).chars().count() + 1;
-        if (!selected.is_empty() || !force_if_empty) && *used + flen > max_chars {
+        let raw_flen = format!("L{}: {}", k + 1, line).chars().count();
+        let eff_flen = line_cap.map_or(raw_flen, |cap| raw_flen.min(cap)) + 1;
+        if (!selected.is_empty() || !force_if_empty) && *used + eff_flen > max_chars {
             return false;
         }
-        selected.insert(k);
-        *used += flen;
+        selected.insert(k, line_cap.filter(|&cap| raw_flen > cap));
+        *used += eff_flen;
         true
     };
 
@@ -3461,21 +3471,64 @@ pub(crate) fn extract_relevant_snippet_with_span(
             .saturating_sub(1)
             .min(lines.len().saturating_sub(1))
             .max(s0);
-        for k in s0..=e0 {
-            try_insert_line(k, true, &mut selected_lines, &mut used_chars);
+        let span_lines: Vec<usize> = (s0..=e0).filter(|&k| !lines[k].trim().is_empty()).collect();
+        let span_total_chars: usize = span_lines
+            .iter()
+            .map(|&k| {
+                format!("L{}: {}", k + 1, lines[k].trim_end())
+                    .chars()
+                    .count()
+                    + 1
+            })
+            .sum();
+
+        if span_lines.len() >= 2 && span_total_chars > max_chars {
+            // Prioritize highest-scoring lexical/error lines within the span first;
+            // on ties (e.g. fts_score == 0), walk from the tail of the span toward
+            // its head so leading overlap lines are dropped before the unique body
+            // and tail lines of the winning sub-chunk.
+            let mut span_order = span_lines;
+            span_order.sort_by(|&a, &b| {
+                line_scores[b]
+                    .partial_cmp(&line_scores[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.cmp(&a))
+            });
+            let unmatched_long_cap = (max_chars / 2).max(80).min(max_chars);
+            for k in span_order {
+                let raw_flen = format!("L{}: {}", k + 1, lines[k].trim_end())
+                    .chars()
+                    .count();
+                let remaining = max_chars.saturating_sub(used_chars).saturating_sub(1);
+                let cap = if line_scores[k] <= 0.0 && raw_flen > unmatched_long_cap {
+                    let target = unmatched_long_cap.min(remaining);
+                    if target >= 40 {
+                        Some(target)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                try_insert_line(k, true, cap, &mut selected_lines, &mut used_chars);
+            }
+        } else {
+            for k in s0..=e0 {
+                try_insert_line(k, true, None, &mut selected_lines, &mut used_chars);
+            }
         }
         if s0 > 0 {
-            try_insert_line(s0 - 1, false, &mut selected_lines, &mut used_chars);
+            try_insert_line(s0 - 1, false, None, &mut selected_lines, &mut used_chars);
         }
         if e0 + 1 < lines.len() {
-            try_insert_line(e0 + 1, false, &mut selected_lines, &mut used_chars);
+            try_insert_line(e0 + 1, false, None, &mut selected_lines, &mut used_chars);
         }
     }
 
     if !lines[0].trim().is_empty() && lines[0].chars().count() <= 120 {
         let h_len = format!("L1: {}", lines[0].trim_end()).chars().count();
         if h_len + 1 < max_chars / 3 {
-            try_insert_line(0, false, &mut selected_lines, &mut used_chars);
+            try_insert_line(0, false, None, &mut selected_lines, &mut used_chars);
         }
     }
 
@@ -3490,7 +3543,13 @@ pub(crate) fn extract_relevant_snippet_with_span(
             if k_isize < 0 || k_isize >= lines.len() as isize {
                 continue;
             }
-            try_insert_line(k_isize as usize, true, &mut selected_lines, &mut used_chars);
+            try_insert_line(
+                k_isize as usize,
+                true,
+                None,
+                &mut selected_lines,
+                &mut used_chars,
+            );
         }
     }
 
@@ -3500,12 +3559,18 @@ pub(crate) fn extract_relevant_snippet_with_span(
 
     let mut out = String::new();
     let mut out_chars = 0usize;
-    for idx in selected_lines {
+    for (idx, line_cap) in selected_lines {
         let line = lines[idx].trim_end();
         if line.trim().is_empty() {
             continue;
         }
-        let formatted = format!("L{}: {}", idx + 1, line);
+        let mut formatted = format!("L{}: {}", idx + 1, line);
+        if let Some(cap) = line_cap {
+            if formatted.chars().count() > cap && cap >= 2 {
+                let prefix = sfoltire_core::truncate_chars(&formatted, cap - 1);
+                formatted = format!("{prefix}…");
+            }
+        }
         let fchars = formatted.chars().count();
         if !out.is_empty() && out_chars + fchars + 1 > max_chars {
             break;
@@ -4274,6 +4339,61 @@ mod tests {
         assert!(
             snip.contains("Yuki lives next to the European Central Bank"),
             "tail span must survive stopwords and fts==0: {snip}"
+        );
+    }
+
+    #[test]
+    fn extract_relevant_snippet_with_span_prevents_long_line_starvation() {
+        let mut lines = Vec::new();
+        for i in 1..=31 {
+            lines.push(format!(
+                "Chapter filler line {i:02} without relevant terms."
+            ));
+        }
+        // L32: oversized 700+ char single-line narrative paragraph with multi-byte UTF-8.
+        let long_l32 = "Guttering clay lamps illuminate the dun-colored rock—staining the curved walls black with smoke trails. ".repeat(7);
+        assert!(long_l32.chars().count() > 700);
+        lines.push(long_l32);
+        lines.push("L33 brief transitional pause.".to_string());
+        lines.push("L34 another brief pause.".to_string());
+        lines.push(
+            "Actually, Yuki lives next to the European Central Bank. Actually, Stuart lives next to the Semper Opera House."
+                .to_string(),
+        );
+        let raw = lines.join("\n");
+
+        // 1. Paraphrase query (lexical match on L35): L35 must survive intact.
+        let snip_para = super::extract_relevant_snippet_with_span(
+            &raw,
+            "What city does Yuki live in, near the European Central Bank?",
+            600,
+            Some((32, 35)),
+        );
+        assert!(
+            snip_para.contains("Actually, Yuki lives next to the European Central Bank."),
+            "L35 needle was starved by long L32 on paraphrase query: {snip_para}"
+        );
+        assert!(
+            snip_para.chars().count() <= 600,
+            "snippet exceeded max_chars=600: {}",
+            snip_para.chars().count()
+        );
+
+        // 2. Non-literal query (fts == 0): L35 (final line of span) must STILL survive intact.
+        let snip_nolima = super::extract_relevant_snippet_with_span(
+            &raw,
+            "Which character has been to Frankfurt?",
+            600,
+            Some((32, 35)),
+        );
+        assert!(
+            snip_nolima.contains("Actually, Yuki lives next to the European Central Bank."),
+            "L35 needle was starved by long L32 on fts==0 query: {snip_nolima}"
+        );
+        assert!(
+            snip_nolima.chars().count() <= 600,
+            "snippet exceeded max_chars=600: {}",
+            snip_nolima.chars().count()
         );
     }
 
