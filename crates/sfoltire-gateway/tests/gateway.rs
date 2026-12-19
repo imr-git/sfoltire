@@ -5642,3 +5642,326 @@ async fn streamed_real_usage_updates_session_context(pool: PgPool) {
     }
     assert_eq!(session_tokens, 777);
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn project_scoped_url_routing_isolates_parallel_sessions_and_endpoints(pool: PgPool) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-scoped",
+            "model": "qwen4",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "ok" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 50, "completion_tokens": 5 }
+        })))
+        .mount(&mock)
+        .await;
+
+    let cfg = Config {
+        project: "main-project".to_string(),
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", mock.uri()),
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let base = spawn_router(gw.clone()).await;
+    let http = reqwest::Client::new();
+
+    // Activate global default project explicitly.
+    let res = http
+        .post(format!("{base}/v1/projects"))
+        .json(&serde_json::json!({
+            "project": "main-project",
+            "title": "Main Project",
+            "root_path": "/workspace/main",
+            "embed": false,
+            "activate": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    let main_body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(main_body["activated"], true);
+
+    // Create bench KB with defaults (activate omitted -> must stay false).
+    let res = http
+        .post(format!("{base}/v1/projects"))
+        .json(&serde_json::json!({
+            "project": "bench-iso",
+            "title": "Bench Isolated",
+            "source_kind": "docs",
+            "embed": false,
+            "documents": [{
+                "title": "bench.md",
+                "content": "Isolated needle sentinel token ALPHA-9911.",
+                "path": "bench.md"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    let bench_body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(bench_body["activated"], false);
+
+    // Global /health stays pinned to main-project (no hijack).
+    let h: serde_json::Value = http
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(h["project"], "main-project");
+
+    // Two chat requests with the exact same system prompt + a tool_call touching main-project's root_path.
+    let chat_payload = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            { "role": "system", "content": "Shared coding persona for isolation check." },
+            { "role": "assistant", "content": "", "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"/workspace/main/src/lib.rs\"}"
+                }
+            }]},
+            { "role": "tool", "tool_call_id": "c1", "content": "fn main() {}" },
+            { "role": "user", "content": "hello" }
+        ]
+    });
+
+    let r1 = http
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&chat_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    // `/p/brand_new_slug/v1/chat/completions` auto-creates `projects` row and isolates session.
+    let r2 = http
+        .post(format!("{base}/p/brand_new_slug/v1/chat/completions"))
+        .json(&chat_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+
+    let proj_rows: serde_json::Value = http
+        .get(format!("{base}/v1/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(proj_rows["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["project"] == "brand_new_slug"));
+
+    let main_sessions: serde_json::Value = http
+        .get(format!("{base}/p/main-project/v1/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new_sessions: serde_json::Value = http
+        .get(format!("{base}/p/brand_new_slug/v1/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(main_sessions["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(new_sessions["sessions"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        main_sessions["sessions"][0]["id"],
+        new_sessions["sessions"][0]["id"]
+    );
+
+    // `X-Sfoltire-Project` header overrides `/p/<slug>/v1` prefix.
+    let r3 = http
+        .post(format!("{base}/p/brand_new_slug/v1/chat/completions"))
+        .header("x-sfoltire-project", "bench-iso")
+        .json(&chat_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), 200);
+    let bench_sessions: serde_json::Value = http
+        .get(format!("{base}/p/bench-iso/v1/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bench_sessions["sessions"].as_array().unwrap().len(), 1);
+    let bench_session_id = bench_sessions["sessions"][0]["id"].as_str().unwrap();
+
+    // Scalar `Path<String>` routes + query strings must keep working under `/p/<slug>/v1`.
+    let msgs_res = http
+        .get(format!(
+            "{base}/p/bench-iso/v1/sessions/{bench_session_id}/messages?limit=10"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(msgs_res.status(), 200);
+    let msgs_json: serde_json::Value = msgs_res.json().await.unwrap();
+    assert_eq!(msgs_json["session_id"], bench_session_id);
+    assert!(!msgs_json["messages"].as_array().unwrap().is_empty());
+
+    // Scoped truth report & query stay isolated from main-project.
+    let tr = http
+        .post(format!("{base}/p/bench-iso/v1/truth"))
+        .json(&serde_json::json!({
+            "subject": "gate",
+            "predicate": "token",
+            "value": "ALPHA-9911",
+            "truth_status": "VERIFIED_TRUE"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tr.status(), 201);
+
+    let tg_bench: serde_json::Value = http
+        .get(format!("{base}/p/bench-iso/v1/truth?subject=gate"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tg_bench["current"]["value_json"], "ALPHA-9911");
+
+    let tg_main: serde_json::Value = http
+        .get(format!("{base}/p/main-project/v1/truth?subject=gate"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tg_main["current"].is_null());
+
+    // Scoped search without `project` in JSON body searches only `bench-iso`.
+    let sr: serde_json::Value = http
+        .post(format!("{base}/p/bench-iso/v1/search"))
+        .json(&serde_json::json!({
+            "query": "ALPHA-9911",
+            "top_k": 5
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sr["hits"][0]["path"], "bench.md");
+    let mem_id = sr["hits"][0]["mem_id"].as_str().unwrap();
+
+    // `/p/<slug>/v1/memory/{mem_id}` scalar `Path<String>` route works.
+    let rec = http
+        .get(format!("{base}/p/bench-iso/v1/memory/{mem_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rec.status(), 200);
+    let rec_json: serde_json::Value = rec.json().await.unwrap();
+    assert_eq!(rec_json["mem_id"], mem_id);
+
+    // `/health?project=bench-iso` reports bench-iso counts without mutating global default.
+    let h_bench: serde_json::Value = http
+        .get(format!("{base}/health?project=bench-iso"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(h_bench["project"], "bench-iso");
+    assert_eq!(h_bench["memory"]["blocks"], 1);
+
+    let h_after: serde_json::Value = http
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(h_after["project"], "main-project");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn project_scoped_url_rejects_traversal_encoded_slashes_and_enforces_bearer_auth(
+    pool: PgPool,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn raw_http_status(addr: &str, method: &str, raw_uri: &str, token: Option<&str>) -> u16 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "{method} {raw_uri} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        let status_line = text.lines().next().unwrap_or("");
+        status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    let cfg = Config {
+        project: "auth-proj".to_string(),
+        embed_enabled: false,
+        api_token: Some("secret-tok".to_string()),
+        ..Config::default()
+    };
+    let base = spawn_router(Gateway::for_tests(cfg, pool)).await;
+    let addr = base.trim_start_matches("http://");
+
+    assert_eq!(
+        raw_http_status(addr, "GET", "/p/bench-iso/v1/models", None).await,
+        401
+    );
+
+    for bad_uri in [
+        "/p/../v1/models",
+        "/p/./v1/models",
+        "/p/a..b/v1/models",
+        "/p/%2e%2e/v1/models",
+        "/p/foo%2fbar/v1/models",
+        "/p/*/v1/search",
+        "/p/bench-iso/health",
+    ] {
+        let status = raw_http_status(addr, "GET", bad_uri, Some("secret-tok")).await;
+        assert_eq!(status, 400, "expected 400 for raw URI {bad_uri}");
+    }
+}

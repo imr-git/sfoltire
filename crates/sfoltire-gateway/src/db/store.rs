@@ -133,11 +133,29 @@ pub async fn migrate(pool: &PgPool) -> Result<(), GatewayError> {
 
 // ── sessions ────────────────────────────────────────────────────────────────
 
+async fn ensure_project_row<'e, E>(executor: E, project: &str) -> Result<(), GatewayError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let trimmed = project.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO projects (project, title) VALUES ($1, $1) ON CONFLICT (project) DO NOTHING",
+    )
+    .bind(trimmed)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
 pub async fn create_session(
     pool: &PgPool,
     project: &str,
     model: &str,
 ) -> Result<Session, GatewayError> {
+    ensure_project_row(pool, project).await?;
     let session = sqlx::query_as::<_, Session>(
         r#"
         INSERT INTO sessions (project, model)
@@ -250,6 +268,7 @@ pub async fn ensure_session_with_hash(
         }
     }
 
+    ensure_project_row(&mut *tx, project).await?;
     let session = sqlx::query_as::<_, Session>(
         r#"
         INSERT INTO sessions (project, model, system_prompt_hash)
@@ -275,6 +294,7 @@ pub async fn ensure_session_by_id(
     project: &str,
     model: &str,
 ) -> Result<Session, GatewayError> {
+    ensure_project_row(pool, project).await?;
     let session = sqlx::query_as::<_, Session>(
         r#"
         INSERT INTO sessions (id, project, model)

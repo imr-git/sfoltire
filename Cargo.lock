@@ -2213,6 +2213,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tower-http",
+ "tower-layer",
  "tracing",
  "tracing-subscriber",
  "tree-sitter",

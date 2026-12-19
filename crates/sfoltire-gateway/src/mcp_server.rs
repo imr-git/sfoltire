@@ -267,6 +267,7 @@ pub fn slice_recalled_content(
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RecallInput {
+    #[serde(alias = "id")]
     #[schemars(description = "Block id (or comma-separated ids, e.g. \"mem:a,mem:b\")")]
     pub mem_id: String,
     #[serde(default)]
@@ -425,7 +426,9 @@ pub struct UpsertProjectMcpInput {
     #[schemars(description = "Inline docs to chunk, graph-link, and embed")]
     pub documents: Option<Vec<McpDocInput>>,
     #[serde(default)]
-    #[schemars(description = "Set true to make this the active default KB for proxy + MCP")]
+    #[schemars(
+        description = "Default false (avoids hijacking parallel sessions). Set true only to switch the global default KB for proxy + MCP."
+    )]
     pub activate: Option<bool>,
 }
 
@@ -956,7 +959,7 @@ impl SfoltireMcp {
     }
 
     #[tool(
-        description = "Create/update a Knowledge Base (metadata, optional workspace root_path indexing, or raw documents[] ingestion with doc-graph + 1024d embeddings). Pass activate=true to switch the active default KB.",
+        description = "Create/update a Knowledge Base (metadata, optional workspace root_path indexing, or raw documents[] ingestion with doc-graph + 1024d embeddings). Defaults to activate=false so parallel sessions are not hijacked; pass activate=true only to switch the global default KB.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1035,7 +1038,7 @@ impl ServerHandler for SfoltireMcp {
             "sfoltire memory, 4-leg RAG & Blackboard:\n\
              1. DeLoop: never re-read `[folded:... -> mem:id]` files; call `recall_memory` with `grep`, line range, or comma-separated `mem:a,mem:b`.\n\
              2. Tail priority: `[truth_ledger]` and `[recall_hint]` notes override older turns.\n\
-             3. Isolation & Retrieval: use `upsert_project({ project, root_path, activate: true })` to create/switch isolated KBs; run `truth_query({})`, `search_hybrid`, or `code_inspect({ action: \"symbol|neighbors|outline|similar\", target })` before guessing.\n\
+             3. Isolation & Retrieval: use `upsert_project({ project, root_path })` (`activate: false` by default; pass explicit `project` on calls so parallel sessions stay isolated); run `truth_query({})`, `search_hybrid`, or `code_inspect({ action: \"symbol|neighbors|outline|similar\", target })` before guessing.\n\
              4. Blackboard: report `CLAIMED` hypotheses; upgrade to `VERIFIED_TRUE`/`FALSIFIED` with `evidence_ref` + `author_agent` after deterministic proof.",
         )
     }
@@ -1151,5 +1154,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn recall_input_accepts_id_alias_without_altering_schema() {
+        let a: RecallInput = serde_json::from_value(serde_json::json!({"mem_id": "mem:abc"}))
+            .expect("mem_id should deserialize");
+        assert_eq!(a.mem_id, "mem:abc");
+
+        let b: RecallInput = serde_json::from_value(serde_json::json!({"id": "mem:def"}))
+            .expect("id alias should deserialize");
+        assert_eq!(b.mem_id, "mem:def");
+
+        let mcp_router = SfoltireMcp::tool_router();
+        let route = mcp_router.map.get("recall_memory").expect("recall_memory");
+        let mut schema = route.attr.input_schema.clone();
+        compact_input_schema(&mut schema);
+        let props = schema["properties"].as_object().expect("properties");
+        assert!(props.contains_key("mem_id"));
+        assert!(!props.contains_key("id"));
     }
 }

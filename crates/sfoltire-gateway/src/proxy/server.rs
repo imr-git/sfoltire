@@ -16,16 +16,18 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::uri::PathAndQuery;
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
+use tower_layer::Layer;
 use uuid::Uuid;
 
 use sfoltire_core::{strip_hanzi, LexicalLoop, SemanticLoop};
@@ -40,6 +42,97 @@ use crate::service::{SearchRequest, UsageReport};
 use crate::web;
 use crate::Gateway;
 
+#[derive(Debug, Clone)]
+pub struct ScopedProject(pub String);
+
+/// Validate a project slug carried in `/p/<slug>/v1/...` or `X-Sfoltire-Project`.
+/// Operates on raw bytes before percent-decoding so `%2e%2e`, `%2f`, `*`, etc.
+/// are rejected outright.
+pub fn validate_project_slug(slug: &str) -> Result<&str, &'static str> {
+    if slug.is_empty() || slug.len() > 128 {
+        return Err("project slug must be between 1 and 128 ASCII characters");
+    }
+    if slug == "." || slug == ".." || slug.contains("..") {
+        return Err("project slug must not be '.' or contain '..'");
+    }
+    if !slug
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("project slug may only contain [A-Za-z0-9._-]");
+    }
+    Ok(slug)
+}
+
+fn bad_project_route_response(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": {
+                "type": "sfoltire_gateway_error",
+                "message": message,
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Pre-routing middleware that rewrites `/p/<slug>/v1...` to `/v1...` and stores
+/// the validated `<slug>` in request extensions (`ScopedProject`).
+///
+/// Wrapped *outside* the inner `Router` via `tower_layer::Layer::layer` because
+/// `Router::layer` runs after route matching in Axum 0.8.
+async fn rewrite_project_prefix(mut request: Request, next: Next) -> Response {
+    let raw_path = request.uri().path();
+    if raw_path != "/p" && !raw_path.starts_with("/p/") {
+        return next.run(request).await;
+    }
+    if raw_path == "/p" {
+        return bad_project_route_response("expected /p/<project>/v1/...");
+    }
+    let after_p = &raw_path["/p/".len()..];
+    let Some((raw_slug, tail)) = after_p.split_once('/') else {
+        return bad_project_route_response("expected /p/<project>/v1/...");
+    };
+    if let Err(reason) = validate_project_slug(raw_slug) {
+        return bad_project_route_response(reason);
+    }
+    let rest = format!("/{tail}");
+    if rest != "/v1" && !rest.starts_with("/v1/") {
+        return bad_project_route_response("project-scoped routes must target /p/<project>/v1/...");
+    }
+    let new_path_and_query = match request.uri().query() {
+        Some(q) => format!("{rest}?{q}"),
+        None => rest,
+    };
+    let Ok(paq) = PathAndQuery::from_maybe_shared(new_path_and_query) else {
+        return bad_project_route_response("invalid rewritten request URI");
+    };
+    let mut parts = request.uri().clone().into_parts();
+    parts.path_and_query = Some(paq);
+    let Ok(new_uri) = Uri::from_parts(parts) else {
+        return bad_project_route_response("invalid rewritten request URI");
+    };
+    let slug = raw_slug.to_string();
+    *request.uri_mut() = new_uri;
+    request.extensions_mut().insert(ScopedProject(slug));
+    next.run(request).await
+}
+
+fn explicit_route_project(
+    headers: &HeaderMap,
+    scoped: Option<&Extension<ScopedProject>>,
+) -> Result<Option<String>, GatewayError> {
+    if let Some(h) = header(headers, "x-sfoltire-project") {
+        validate_project_slug(&h).map_err(GatewayError::bad_request)?;
+        return Ok(Some(h));
+    }
+    if let Some(Extension(ScopedProject(slug))) = scoped {
+        return Ok(Some(slug.clone()));
+    }
+    Ok(None)
+}
+
 pub fn router(gateway: Gateway) -> Router {
     let cfg = gateway.config();
     let token = cfg
@@ -51,7 +144,7 @@ pub fn router(gateway: Gateway) -> Router {
         .saturating_mul(1024 * 1024)
         .max(16 * 1024 * 1024);
 
-    let mut app = Router::new()
+    let inner = Router::new()
         .route("/", get(web::index))
         .route("/index.html", get(web::index))
         .route("/styles.css", get(web::styles))
@@ -90,6 +183,11 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/truth/{id}", delete(truth_delete))
         .route("/v1/blackboard", get(blackboard_get))
         .route("/v1/index", post(index_project))
+        .with_state(gateway);
+
+    let rewrite_svc = middleware::from_fn(rewrite_project_prefix).layer(inner);
+    let mut app = Router::new()
+        .fallback_service(rewrite_svc)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(TraceLayer::new_for_http())
         .layer(
@@ -103,7 +201,7 @@ pub fn router(gateway: Gateway) -> Router {
         app = app.layer(middleware::from_fn_with_state(token, require_token));
     }
 
-    app.with_state(gateway)
+    app
 }
 
 /// Routes that stay reachable without the bearer token: liveness and the static
@@ -153,8 +251,20 @@ async fn require_token(State(token): State<String>, request: Request, next: Next
 /// this endpoint continuously with a short read timeout).
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
-async fn health(State(gw): State<Gateway>) -> Response {
+async fn health(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     let cfg = gw.config();
+    let project_override = header(&headers, "x-sfoltire-project")
+        .or_else(|| {
+            params
+                .get("project")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .filter(|s| validate_project_slug(s).is_ok());
     // DB liveness + project counts run concurrently with the network probes
     // instead of serializing ahead of them.
     let db_head = async {
@@ -162,7 +272,10 @@ async fn health(State(gw): State<Gateway>) -> Response {
             .fetch_one(&gw.pool)
             .await
             .is_ok();
-        let project = gw.active_default_project().await;
+        let project = match project_override {
+            Some(p) => p,
+            None => gw.active_default_project().await,
+        };
         let blocks = crate::db::store::count_memory_blocks(&gw.pool, &project)
             .await
             .unwrap_or(-1);
@@ -282,7 +395,7 @@ async fn health(State(gw): State<Gateway>) -> Response {
             },
             "db_size_bytes": db_size,
             "reasoning_adapter": gw.adapter.name(),
-            "project": cfg.project,
+            "project": project,
             "memory": {
                 "blocks": blocks,
                 "embeddings": embeddings,
@@ -694,9 +807,15 @@ struct CreateSessionBody {
 
 async fn create_session(
     State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
     Json(body): Json<CreateSessionBody>,
 ) -> Result<Response, GatewayError> {
-    let project = body.project.unwrap_or_else(|| gw.config().project.clone());
+    let route_proj = explicit_route_project(&headers, scoped.as_ref())?;
+    let project = match route_proj.or(body.project) {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => gw.active_default_project().await,
+    };
     let model = body.model.unwrap_or_else(|| "qwen4".to_string());
     let session = crate::db::store::create_session(&gw.pool, &project, &model).await?;
     Ok((StatusCode::CREATED, Json(session)).into_response())
@@ -746,9 +865,15 @@ struct ClearSessionsBody {
 
 async fn clear_sessions(
     State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
     Json(body): Json<ClearSessionsBody>,
 ) -> Result<Response, GatewayError> {
-    let project = body.project.unwrap_or_else(|| gw.config().project.clone());
+    let route_proj = explicit_route_project(&headers, scoped.as_ref())?;
+    let project = match route_proj.or(body.project) {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => gw.active_default_project().await,
+    };
     let older_than_days = if body.all {
         0
     } else {
@@ -779,15 +904,20 @@ async fn clear_sessions(
 
 async fn list_sessions(
     State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, GatewayError> {
-    let project = params.get("project").map(String::as_str);
+    let route_proj = explicit_route_project(&headers, scoped.as_ref())?;
+    let project = route_proj
+        .or_else(|| params.get("project").cloned())
+        .filter(|s| !s.trim().is_empty());
     let limit = params
         .get("limit")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(30)
         .clamp(1, 200);
-    let sessions = introspect::list_sessions(&gw.pool, project, limit).await?;
+    let sessions = introspect::list_sessions(&gw.pool, project.as_deref(), limit).await?;
     Ok(Json(json!({ "sessions": sessions })).into_response())
 }
 
@@ -915,8 +1045,13 @@ async fn reembed_project(
 
 async fn inspect_code(
     State(gw): State<Gateway>,
-    Json(req): Json<introspect::CodeInspectRequest>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
+    Json(mut req): Json<introspect::CodeInspectRequest>,
 ) -> Result<Response, GatewayError> {
+    if let Some(p) = explicit_route_project(&headers, scoped.as_ref())? {
+        req.project = Some(p);
+    }
     let out = gw.code_inspect(req).await?;
     Ok(Json(out).into_response())
 }
@@ -1186,11 +1321,19 @@ async fn reset_db(
 
 async fn list_blocks(
     State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, GatewayError> {
-    let project = match params.get("project").map(String::as_str).map(str::trim) {
-        Some(p) if !p.is_empty() => p.to_string(),
-        _ => gw.active_default_project().await,
+    let route_proj = explicit_route_project(&headers, scoped.as_ref())?;
+    let project = match route_proj.or_else(|| {
+        params
+            .get("project")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }) {
+        Some(p) => p,
+        None => gw.active_default_project().await,
     };
     let kind = params.get("kind").map(String::as_str);
     let limit = params
@@ -1218,6 +1361,7 @@ async fn delete_block(
 async fn chat_completions(
     State(gw): State<Gateway>,
     headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
     Json(mut body): Json<Value>,
 ) -> Result<Response, GatewayError> {
     if body.get("messages").and_then(|m| m.as_array()).is_none() {
@@ -1230,7 +1374,7 @@ async fn chat_completions(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let system_hash = crate::service::system_prompt_hash(messages_slice);
-    let explicit_project = header(&headers, "x-sfoltire-project");
+    let explicit_project = explicit_route_project(&headers, scoped.as_ref())?;
     let (project, project_explicit_or_matched) = gw
         .resolve_request_project(
             explicit_project.as_deref(),
@@ -2347,8 +2491,13 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
 
 async fn search(
     State(gw): State<Gateway>,
-    Json(req): Json<SearchRequest>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
+    Json(mut req): Json<SearchRequest>,
 ) -> Result<Response, GatewayError> {
+    if let Some(p) = explicit_route_project(&headers, scoped.as_ref())? {
+        req.project = Some(p);
+    }
     let (hits, truth_facts, _timings) = gw.search_full(req).await?;
     Ok(Json(json!({
         "hits": hits,
@@ -2379,16 +2528,21 @@ struct TruthQuery {
 
 async fn truth_get(
     State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
     Query(q): Query<TruthQuery>,
 ) -> Result<Response, GatewayError> {
+    let project_opt = explicit_route_project(&headers, scoped.as_ref())?.or(q.project);
     // Subject-scoped lookups keep the original `TruthAnswer` contract; a bare
     // ledger listing (what the UI needs) returns the rows themselves.
     if let Some(subject) = q.subject.as_deref() {
-        let answer: TruthAnswer = gw.truth(q.project, subject, q.predicate.as_deref()).await?;
+        let answer: TruthAnswer = gw
+            .truth(project_opt, subject, q.predicate.as_deref())
+            .await?;
         return Ok(Json(answer).into_response());
     }
 
-    let project = match q.project {
+    let project = match project_opt {
         Some(p) if !p.trim().is_empty() => p,
         _ => gw.active_default_project().await,
     };
@@ -2426,12 +2580,14 @@ struct ReportFactBody {
 async fn truth_report(
     State(gw): State<Gateway>,
     headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
     Json(body): Json<ReportFactBody>,
 ) -> Result<Response, GatewayError> {
+    let route_proj = explicit_route_project(&headers, scoped.as_ref())?;
     let header_agent = header(&headers, "x-sfoltire-agent");
     let header_model = header(&headers, "x-sfoltire-model");
     let fact = NewFact {
-        project: match body.project {
+        project: match route_proj.or(body.project) {
             Some(p) if !p.trim().is_empty() => p,
             _ => gw.active_default_project().await,
         },
@@ -2464,9 +2620,12 @@ async fn truth_delete(
 
 async fn blackboard_get(
     State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, GatewayError> {
-    let project = params.get("project").cloned();
+    let project = explicit_route_project(&headers, scoped.as_ref())?
+        .or_else(|| params.get("project").cloned());
     let stats = gw.blackboard_stats(project).await?;
     Ok(Json(stats).into_response())
 }
@@ -2495,9 +2654,12 @@ struct IndexResponse {
 
 async fn index_project(
     State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
     Json(body): Json<IndexBody>,
 ) -> Result<Response, GatewayError> {
-    let project = match body.project {
+    let route_proj = explicit_route_project(&headers, scoped.as_ref())?;
+    let project = match route_proj.or(body.project) {
         Some(p) if !p.trim().is_empty() => p,
         _ => gw.active_default_project().await,
     };
@@ -2572,5 +2734,30 @@ mod tests {
         assert!(finish < done, "terminator must precede [DONE]: {text}");
         assert_eq!(text.matches("[DONE]").count(), 1);
         assert_eq!(text.matches("\"finish_reason\"").count(), 1);
+    }
+
+    #[test]
+    fn validate_project_slug_accepts_safe_slugs_and_rejects_traversal() {
+        for ok in ["sfoltire", "bench_test4_v2", "demo2-snowglobe", "v0.2.0"] {
+            assert_eq!(validate_project_slug(ok), Ok(ok), "should accept {ok:?}");
+        }
+        let too_long = "x".repeat(129);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a..b",
+            "../etc",
+            "%2e%2e",
+            "foo%2fbar",
+            "foo%2Fbar",
+            "*",
+            "a/b",
+            "foo bar",
+            "foo\\bar",
+            too_long.as_str(),
+        ] {
+            assert!(validate_project_slug(bad).is_err(), "should reject {bad:?}");
+        }
     }
 }

@@ -8,6 +8,7 @@ description: Use sfoltire MCP for folded-context surgical/batch recall (`mem:id`
 ## 1. DeLoop & Surgical/Batch Recall (`recall_memory`)
 - Never re-read a file via `read`/`cat` when `[folded:<kind> ... -> mem:<id>]` is in context.
 - Trust preserved symbol/anomaly lines in the stub first. Call `recall_memory` **only** for omitted details:
+  - `mem_id` is always a string (`"mem:..."` or comma-separated `"mem:a,mem:b,mem:c"`), never an array.
   - Surgical filter: `recall_memory({ mem_id: "mem:...", grep: "CycleSentinel" })` (±2 lines) or `{ mem_id, line_start: 120, line_end: 160 }`.
   - Batch recall (1 round-trip): `recall_memory({ mem_id: "mem:a,mem:b,mem:c", max_chars: 1200 })`.
   - Full raw block: omit `grep`, line range, and `max_chars` only when exact content is needed.
@@ -15,7 +16,7 @@ description: Use sfoltire MCP for folded-context surgical/batch recall (`mem:id`
 
 ## 2. 4-Leg Hybrid RAG (`list_projects`, `upsert_project`, `search_hybrid`)
 - Call `list_projects()` once if the target Knowledge Base (`project`) is unknown.
-- To create/isolate a new KB (workspace or docs), call `upsert_project({ project: "slug", title: "...", root_path: "/abs/dir", index_root: true, activate: true })` (or pass `documents: [{ title, content }]`). `activate: true` binds the proxy and MCP default to that KB cleanly.
+- To create/isolate a new KB (workspace or docs), call `upsert_project({ project: "slug", title: "...", root_path: "/abs/dir", index_root: true, activate: false })` (or pass `documents: [{ title, content }]`). Keep `activate: false` (default) so parallel sessions are not hijacked: pass `project: "slug"` explicitly in MCP calls and use `/p/<slug>/v1` (or `X-Sfoltire-Project: <slug>`) for HTTP clients. Pass `activate: true` only when the user explicitly asks to switch the global default KB.
 - Run `search_hybrid({ query, project, top_k: 6, source_kinds, path_prefix })` (FTS `english`+`simple` + trigrams + dense vectors + graph PPR). Pass `project: "*"` for global cross-KB search; pass `exclude_session_folds: false` to include folded chat history (`think`/`tool`/`bash`/`read`).
 - Hits marked `STALE`, `SUPERSEDED`, or `FALSIFIED` are outdated; rely on `truth_facts` returned alongside hits or re-verify on disk.
 
@@ -44,14 +45,14 @@ return { ledger, hits };
 ```
 
 **Pi `codemode` note:** Pi exposes the same tools as `mcp__sfoltire__*` and
-wraps every result in MCP content, so parse the first text block:
+wraps every result in MCP content, so parse the first text block and return a JSON string:
 ```js
 const parse = (r) => JSON.parse(r.content[0].text);
 const [ledger, hits] = await Promise.all([
   mcp__sfoltire__truth_query({ project: "sfoltire" }).then(parse),
   mcp__sfoltire__search_hybrid({ query: "CycleSentinel", top_k: 5 }).then(parse),
 ]);
-return { ledger, hits };
+return JSON.stringify({ ledger, hits });
 ```
 
 ## 5. AST Code Inspection (`code_inspect`)
