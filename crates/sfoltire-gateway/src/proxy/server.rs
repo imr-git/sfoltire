@@ -1522,13 +1522,34 @@ async fn chat_completions(
     }
 
     // The query comes first: the guard must know what the user is asking before
-    // it decides which old blocks may be folded.
+    // it decides which old blocks may be folded. Both pruning and turn logging
+    // degrade to best-effort on transient DB errors so `/v1/chat/completions`
+    // never aborts with HTTP 500 when Postgres hiccups.
     let user_text = last_user_text(&body);
-    let prune = gw
+    let prune = match gw
         .prune_chat_request_session(&mut body, &project, Some(&user_text), Some(&session))
-        .await?;
-    gw.record_user_turn_step(session.id, &user_text, &prune, is_tool_continuation)
-        .await?;
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                session = %session.id,
+                "prune_chat_request_session failed; forwarding request best-effort"
+            );
+            crate::service::PruneOutcome::default()
+        }
+    };
+    if let Err(e) = gw
+        .record_user_turn_step(session.id, &user_text, &prune, is_tool_continuation)
+        .await
+    {
+        tracing::warn!(
+            error = %e,
+            session = %session.id,
+            "record_user_turn_step failed (best-effort)"
+        );
+    }
     if !prune.folded.is_empty() {
         tracing::info!(
             session = %session.id,

@@ -225,6 +225,14 @@ pub struct RefoldSessionOptions<'a> {
     /// session is known to be cold/evicted, allowing free compaction above
     /// `target_low_pct` without paying extra cache-invalidation penalty.
     pub cold_cache: bool,
+    /// Estimated tokens in the immutable fixed prefix (`system`/`developer`
+    /// messages + `tools` definitions), read-only. Used to compute both
+    /// `activate_pct` and `target_low_pct` relative to remaining headroom.
+    pub fixed_prefix_tokens: usize,
+    /// True when the active request exposes a `recall_memory` tool. When false
+    /// and below watermark, newly admitted blocks use a `>= 8_000` char floor
+    /// so compact tool outputs stay inline without requiring MCP recall.
+    pub has_recall_tool: bool,
 }
 
 impl<'a> RefoldSessionOptions<'a> {
@@ -242,8 +250,32 @@ impl<'a> RefoldSessionOptions<'a> {
             chars_per_token_x100: 0,
             reserve_output_tokens: 0,
             cold_cache: false,
+            fixed_prefix_tokens: 0,
+            has_recall_tool: true,
         }
     }
+}
+
+/// Compute a token watermark (`activate_pct` or `target_low_pct`) relative to
+/// the immutable fixed prefix (`system`/`developer` + `tools`), capping the
+/// fixed prefix at `75%` of `avail_ctx` so tight context windows (`16K`) stay
+/// well-ordered (`low_target <= watermark <= avail_ctx`) and heavy harnesses
+/// (`33.8K` fixed in `64K`) keep both watermarks reachable above the prefix.
+pub fn compute_watermark_tokens(
+    max_ctx: usize,
+    reserve_output: usize,
+    fixed_prefix_tokens: usize,
+    pct: f32,
+) -> usize {
+    if max_ctx == 0 || !pct.is_finite() || pct <= 0.0 {
+        return 0;
+    }
+    let reserve = reserve_output.min(max_ctx / 3);
+    let avail_ctx = max_ctx.saturating_sub(reserve).max(1);
+    let clamped_fixed = fixed_prefix_tokens.min(avail_ctx.saturating_mul(3) / 4);
+    let remaining = avail_ctx.saturating_sub(clamped_fixed);
+    let offset = ((remaining as f64) * (pct.clamp(0.0, 1.0) as f64)).round() as usize;
+    clamped_fixed.saturating_add(offset).min(avail_ctx)
 }
 
 /// Format a per-occurrence commitment key so folding the 1st occurrence of a
@@ -319,10 +351,40 @@ pub fn plan_refold_session(
                 || (graph_guard && opts.links.protects(input)))
     };
 
+    let cpt_x100 = if opts.chars_per_token_x100 > 0 {
+        opts.chars_per_token_x100.clamp(120, 600)
+    } else {
+        355
+    };
+    let watermark = compute_watermark_tokens(
+        cfg.max_ctx_tokens,
+        opts.reserve_output_tokens,
+        opts.fixed_prefix_tokens,
+        cfg.activate_pct,
+    );
+    let low_target = compute_watermark_tokens(
+        cfg.max_ctx_tokens,
+        opts.reserve_output_tokens,
+        opts.fixed_prefix_tokens,
+        cfg.target_low_pct,
+    );
+    let pre_total_chars: usize =
+        opts.base_prompt_chars + inputs.iter().map(|i| i.content.len()).sum::<usize>();
+    let pre_est_tokens = (pre_total_chars.saturating_mul(100)).div_ceil(cpt_x100);
+    let below_watermark_now =
+        cfg.max_ctx_tokens > 0 && cfg.activate_pct > 0.0 && pre_est_tokens <= watermark;
+    let effective_admission_chars = if cfg.admission_crush_chars == 0 {
+        0
+    } else if !opts.has_recall_tool && below_watermark_now {
+        cfg.admission_crush_chars.max(8_000)
+    } else {
+        cfg.admission_crush_chars
+    };
+
     for (idx, input) in inputs.iter().enumerate() {
-        let admission_eligible = cfg.admission_crush_chars > 0
-            && input.content.len() > cfg.admission_crush_chars
-            && !input.content.starts_with("[folded:")
+        let is_already_folded = input.content.starts_with("[folded:");
+        let budget = input.kind.inline_budget(cfg);
+        let admission_kind_ok = !is_already_folded
             && (input.kind == BlockKind::Bash
                 || (input.kind == BlockKind::Tool
                     && input.content.trim_start().starts_with('[')
@@ -332,10 +394,52 @@ pub fn plan_refold_session(
                     )
                     .is_some()));
 
-        if admission_eligible {
-            let canonical = canonicalize_terminal(&input.content);
-            let mem_id = FoldedBlock::mem_id_for_salted(&canonical, &cfg.salt);
-            *occurrence_counts.entry(mem_id).or_insert(0) += 1;
+        let could_ever_fold = !is_already_folded
+            && (input.content.len() > budget
+                || (cfg.admission_crush_chars > 0
+                    && input.content.len() > cfg.admission_crush_chars
+                    && admission_kind_ok));
+
+        if !could_ever_fold {
+            if !is_already_folded && input.content.len() <= budget {
+                decisions[idx] = Some(FoldingDecision {
+                    original_index: idx,
+                    reason: FoldReason::UnderBudget,
+                    replacement: None,
+                    block: None,
+                    query_matched: false,
+                });
+            } else {
+                by_kind[kind_slot(input.kind)].push(idx);
+            }
+            continue;
+        }
+
+        let canonical = canonicalize_terminal(&input.content);
+        let mem_id = FoldedBlock::mem_id_for_salted(&canonical, &cfg.salt);
+        let occ = *occurrence_counts.get(&mem_id).unwrap_or(&0);
+        occurrence_counts.insert(mem_id.clone(), occ + 1);
+        let occ_key = committed_occurrence_key(&mem_id, occ);
+
+        // 1. Evaluate `committed_mem_ids` (`FoldedMonotonic`) FIRST so already-
+        //    committed prefix blocks never unfold even when `!has_recall_tool`
+        //    raises the new-block admission floor below watermark.
+        if !opts.committed_mem_ids.is_empty() && opts.committed_mem_ids.contains(&occ_key) {
+            let mut decision = fold_decision(idx, inputs, cfg, &mut seen, false);
+            if decision.reason == FoldReason::Folded {
+                decision.reason = FoldReason::FoldedMonotonic;
+            }
+            decision.query_matched = protected(input);
+            decisions[idx] = Some(decision);
+            continue;
+        }
+
+        // 2. Admission crushing for oversized noisy `bash` logs & JSON arrays
+        //    (respecting the `< 8K` floor below watermark when `!has_recall_tool`).
+        if effective_admission_chars > 0
+            && input.content.len() > effective_admission_chars
+            && admission_kind_ok
+        {
             let mut decision = fold_decision(idx, inputs, cfg, &mut seen, true);
             if decision.reason == FoldReason::Folded {
                 decision.reason = FoldReason::FoldedAtAdmission;
@@ -345,7 +449,6 @@ pub fn plan_refold_session(
             continue;
         }
 
-        let budget = input.kind.inline_budget(cfg);
         if input.content.len() <= budget {
             decisions[idx] = Some(FoldingDecision {
                 original_index: idx,
@@ -355,23 +458,6 @@ pub fn plan_refold_session(
                 query_matched: false,
             });
             continue;
-        }
-
-        if !input.content.starts_with("[folded:") {
-            let canonical = canonicalize_terminal(&input.content);
-            let mem_id = FoldedBlock::mem_id_for_salted(&canonical, &cfg.salt);
-            let occ = *occurrence_counts.get(&mem_id).unwrap_or(&0);
-            occurrence_counts.insert(mem_id.clone(), occ + 1);
-            let occ_key = committed_occurrence_key(&mem_id, occ);
-            if !opts.committed_mem_ids.is_empty() && opts.committed_mem_ids.contains(&occ_key) {
-                let mut decision = fold_decision(idx, inputs, cfg, &mut seen, false);
-                if decision.reason == FoldReason::Folded {
-                    decision.reason = FoldReason::FoldedMonotonic;
-                }
-                decision.query_matched = protected(input);
-                decisions[idx] = Some(decision);
-                continue;
-            }
         }
 
         by_kind[kind_slot(input.kind)].push(idx);
@@ -393,18 +479,7 @@ pub fn plan_refold_session(
                         .map_or(inp.content.len(), String::len)
                 })
                 .sum::<usize>();
-        let cpt_x100 = if opts.chars_per_token_x100 > 0 {
-            opts.chars_per_token_x100.clamp(120, 600)
-        } else {
-            355
-        };
         let est_tokens = (live_chars.saturating_mul(100)).div_ceil(cpt_x100);
-        let reserve = opts.reserve_output_tokens.min(cfg.max_ctx_tokens / 3);
-        let avail_ctx = cfg.max_ctx_tokens.saturating_sub(reserve).max(1);
-        let watermark =
-            ((avail_ctx as f64) * (cfg.activate_pct.clamp(0.0, 1.0) as f64)).round() as usize;
-        let low_target =
-            ((avail_ctx as f64) * (cfg.target_low_pct.clamp(0.0, 1.0) as f64)).round() as usize;
         let cold_opportunistic = opts.cold_cache && low_target > 0 && est_tokens > low_target;
 
         if est_tokens <= watermark && !cold_opportunistic {
@@ -2068,6 +2143,8 @@ mod tests {
             chars_per_token_x100: 400,
             reserve_output_tokens: 0,
             cold_cache: false,
+            fixed_prefix_tokens: 0,
+            has_recall_tool: true,
         };
         let epoch_plan = plan_refold_session(&inputs, &cfg, &opts);
         // Ancient sparse prose at index 0 MUST fold in the same epoch (no hole left behind!),
@@ -2139,6 +2216,8 @@ mod tests {
             chars_per_token_x100: 400,
             reserve_output_tokens: 0,
             cold_cache: false,
+            fixed_prefix_tokens: 0,
+            has_recall_tool: true,
         };
         let plan = plan_refold_session(&inputs, &cfg, &opts);
         assert!(plan[0].is_folded(), "older prose before latest should fold");
@@ -2181,11 +2260,126 @@ mod tests {
             chars_per_token_x100: 400,
             reserve_output_tokens: 0,
             cold_cache: false,
+            fixed_prefix_tokens: 0,
+            has_recall_tool: true,
         };
         let plan = plan_refold_session(&inputs, &cfg, &opts);
         assert!(
             plan[0].is_folded(),
             "prose exceeding prose_floor_max_chars must fold under pressure"
+        );
+    }
+
+    #[test]
+    fn compute_watermark_tokens_handles_normal_heavy_prefix_and_tight_windows() {
+        // (a) 131K normal session with small fixed prefix (1.5K).
+        let wm_131k = compute_watermark_tokens(131_072, 4_096, 1_500, 0.45);
+        let lo_131k = compute_watermark_tokens(131_072, 4_096, 1_500, 0.25);
+        assert!(lo_131k > 1_500 && lo_131k < wm_131k && wm_131k < 131_072);
+
+        // (b) Gentle Shell 64K with 33.8K fixed prefix: both watermarks sit > 33.8K.
+        let wm_64k = compute_watermark_tokens(65_536, 4_096, 33_800, 0.45);
+        let lo_64k = compute_watermark_tokens(65_536, 4_096, 33_800, 0.25);
+        assert!(
+            wm_64k > 33_800,
+            "64K high watermark must sit above 33.8K fixed prefix, got {wm_64k}"
+        );
+        assert!(
+            lo_64k > 33_800,
+            "64K low target must sit above 33.8K fixed prefix, got {lo_64k}"
+        );
+        assert!(
+            lo_64k < wm_64k,
+            "low_target ({lo_64k}) must stay strictly below watermark ({wm_64k})"
+        );
+
+        // (c) 16K Ollama with 33.8K fixed prefix: clamped at 75% of avail_ctx, low <= high.
+        let avail_16k = 16_384 - 2_048;
+        let clamped_75 = avail_16k * 3 / 4;
+        let wm_16k = compute_watermark_tokens(16_384, 2_048, 33_800, 0.45);
+        let lo_16k = compute_watermark_tokens(16_384, 2_048, 33_800, 0.25);
+        assert!(lo_16k >= clamped_75);
+        assert!(lo_16k <= wm_16k && wm_16k <= avail_16k);
+
+        // Zero ctx or zero pct returns 0.
+        assert_eq!(compute_watermark_tokens(0, 0, 1_000, 0.45), 0);
+        assert_eq!(compute_watermark_tokens(65_536, 0, 33_800, 0.0), 0);
+    }
+
+    #[test]
+    fn toolless_admission_floor_protects_under_8k_below_watermark_without_unfolding_committed() {
+        let cfg = RefoldConfig {
+            keep_recent: 2,
+            stride: 1,
+            max_ctx_tokens: 131_072,
+            activate_pct: 0.45,
+            target_low_pct: 0.25,
+            admission_crush_chars: 4_000,
+            query_guard: false,
+            ..Default::default()
+        };
+        let committed_bash = format!("old bash log\n{}", "a".repeat(5_500));
+        let fresh_small_bash = format!("fresh 5.5K bash log\n{}", "b".repeat(5_500));
+        let fresh_huge_bash = format!("fresh 9K bash log\n{}", "c".repeat(9_000));
+
+        let committed_id =
+            FoldedBlock::mem_id_for_salted(&canonicalize_terminal(&committed_bash), &cfg.salt);
+        let mut committed = std::collections::HashSet::new();
+        committed.insert(committed_id);
+
+        let inputs = vec![
+            RefoldInput {
+                kind: BlockKind::Bash,
+                content: committed_bash,
+                path: None,
+                symbol: None,
+                line_start: None,
+                line_end: None,
+            },
+            RefoldInput {
+                kind: BlockKind::Bash,
+                content: fresh_small_bash,
+                path: None,
+                symbol: None,
+                line_start: None,
+                line_end: None,
+            },
+            RefoldInput {
+                kind: BlockKind::Bash,
+                content: fresh_huge_bash,
+                path: None,
+                symbol: None,
+                line_start: None,
+                line_end: None,
+            },
+        ];
+        let links = QueryLinks::default();
+        let opts = RefoldSessionOptions {
+            query: None,
+            links: &links,
+            committed_mem_ids: &committed,
+            base_prompt_chars: 0,
+            chars_per_token_x100: 355,
+            reserve_output_tokens: 0,
+            cold_cache: false,
+            fixed_prefix_tokens: 0,
+            has_recall_tool: false,
+        };
+        let plan = plan_refold_session(&inputs, &cfg, &opts);
+        assert_eq!(
+            plan[0].reason,
+            FoldReason::FoldedMonotonic,
+            "already-committed 5.5K block must stay FoldedMonotonic"
+        );
+        assert_eq!(
+            plan[1].reason,
+            FoldReason::KeptRecent,
+            "fresh 5.5K block (<8K) below watermark without recall_memory must stay inline"
+        );
+        assert_eq!(
+            plan[2].reason,
+            FoldReason::FoldedAtAdmission,
+            "fresh 9K block (>8K) must still crush at admission"
         );
     }
 }

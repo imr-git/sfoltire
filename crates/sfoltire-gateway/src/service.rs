@@ -1096,8 +1096,9 @@ impl Gateway {
 
     /// Session-aware ReFold planner: preserves already-committed folded prefix
     /// blocks monotonically (`sessions.folded_mem_ids`), applies dynamic `max_ctx`
-    /// high-watermark gating (`activate_pct`), and pre-prefill admission crushing
-    /// (`admission_crush_chars`) for oversized noisy logs / JSON arrays.
+    /// high/low-watermark gating relative to the immutable fixed prefix
+    /// (`system`/`developer` + `tools`), and uses persist-before-mutate so a DB
+    /// failure never injects orphan `mem:id` stubs into `messages`.
     pub async fn prune_chat_request_session(
         &self,
         body: &mut Value,
@@ -1111,6 +1112,8 @@ impl Gateway {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
         let has_recall_tool = body_has_recall_tool(body);
+        let (fixed_prefix_tokens, tools_chars) = estimate_fixed_prefix_and_tools(body);
+
         let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
             return Ok(PruneOutcome::default());
         };
@@ -1119,590 +1122,193 @@ impl Gateway {
             .last()
             .and_then(|m| m.get("role"))
             .and_then(|r| r.as_str())
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
         let last_is_tool_step = !messages.is_empty()
             && (last_role == "tool"
                 || is_synthetic_tool_user_message(messages, messages.len() - 1));
         let last_is_real_user = !messages.is_empty()
             && last_role == "user"
             && !is_synthetic_tool_user_message(messages, messages.len() - 1);
-        let active_cfg = self.config();
-        let mut cfg = active_cfg.refold_for_project(project);
-        cfg.max_ctx_tokens = self.upstream_max_ctx().await.unwrap_or(0);
-
-        // Two-Phase Anti-Collapse Ephemeral CoT Pruning:
-        //   1. Synthetic tool-result `user` wrappers (e.g. `Attached image(s) from tool result:`)
-        //      never advance `last_real_user_idx`, preserving active CoT and the user prefix.
-        //   2. Always preserve up to the 2 newest non-empty CoT turns across the conversation tail:
-        //      active-loop sub-steps (`mi > last_real_user_idx`) stay up to 12,000 chars (2,400 if
-        //      larger); pre-query historical anchors (`mi < last_real_user_idx`) when fewer than 2
-        //      active CoT steps exist stay collapsed <= 1,600 chars so Qwen4 never sees 100%
-        //      `<think></think>` empty tags (which induces P(</think> | <think>) -> 1.0 collapse).
-        //   3. All older CoT blocks strip completely to 0 tokens without polluting `memory_blocks`.
-        const MAX_ACTIVE_STEP_THINK_CHARS: usize = 12_000;
-        const MAX_ANCHOR_THINK_CHARS: usize = 1_600;
         let last_real_user_idx = (0..messages.len()).rev().find(|&i| {
             messages[i].get("role").and_then(|r| r.as_str()) == Some("user")
                 && !is_synthetic_tool_user_message(messages, i)
         });
-        let all_cot_indices: Vec<usize> = messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| {
-                m.get("role").and_then(|r| r.as_str()) == Some("assistant")
-                    && (["reasoning_content", "reasoning"].iter().any(|f| {
-                        m.get(*f)
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.trim().is_empty())
-                    }) || m
-                        .get("content")
-                        .and_then(|c| c.as_str())
-                        .is_some_and(|s| self.adapter.extract(s).style != ReasoningStyle::None))
-            })
-            .map(|(mi, _)| mi)
-            .collect();
-        let pre_est_tokens = estimate_messages_prompt_chars(messages) / 3;
-        let watermark_tokens = if cfg.max_ctx_tokens > 0 && cfg.activate_pct > 0.0 {
-            ((cfg.max_ctx_tokens as f32) * cfg.activate_pct).round() as usize
-        } else {
-            0
-        };
-        let no_committed_folds = session.is_none_or(|s| s.folded_mem_ids.is_empty());
-        let preserve_prefix = active_cfg.preserve_prefix_below_watermark
-            && !active_cfg.strip_reasoning
-            && cfg.max_ctx_tokens > 0
-            && cfg.activate_pct > 0.0
-            && pre_est_tokens < watermark_tokens
-            && no_committed_folds;
 
-        let tail_cot_keep: HashSet<usize> = if active_cfg.strip_reasoning {
-            HashSet::new()
-        } else if preserve_prefix {
-            all_cot_indices.iter().copied().collect()
-        } else {
-            all_cot_indices.iter().rev().take(2).copied().collect()
-        };
+        let active_cfg = self.config();
+        let mut refold_cfg = active_cfg.refold_for_project(project);
+        refold_cfg.max_ctx_tokens = self.upstream_max_ctx().await.unwrap_or(0);
 
-        let mut pre_pruned_reasoning_chars = 0usize;
-        for (mi, msg) in messages.iter_mut().enumerate() {
-            if msg.get("role").and_then(|r| r.as_str()) != Some("assistant") {
-                continue;
-            }
-            let keep_tail_cot = tail_cot_keep.contains(&mi);
-            let is_active_step = last_real_user_idx.is_none_or(|lu| mi > lu);
-            let Some(map) = msg.as_object_mut() else {
-                continue;
-            };
-
-            if !keep_tail_cot {
-                for field in ["reasoning_content", "reasoning"] {
-                    if let Some(removed) = map.remove(field) {
-                        if let Some(s) = removed.as_str() {
-                            pre_pruned_reasoning_chars += s.len();
-                        }
-                    }
-                }
-                let has_tools = map
-                    .get("tool_calls")
-                    .and_then(|c| c.as_array())
-                    .is_some_and(|a| !a.is_empty());
-                if let Some(raw_content) = map
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                {
-                    let ex = self.adapter.extract(&raw_content);
-                    if ex.style != ReasoningStyle::None {
-                        let new_body = if !ex.body.trim().is_empty() || has_tools {
-                            ex.body
-                        } else {
-                            sfoltire_core::adapters::collapse_reasoning(
-                                ex.reasoning.as_deref().unwrap_or(""),
-                                240,
-                            )
-                        };
-                        pre_pruned_reasoning_chars +=
-                            raw_content.len().saturating_sub(new_body.len());
-                        map.insert("content".to_string(), Value::String(new_body));
-                    }
-                }
-            } else {
-                if preserve_prefix {
-                    continue;
-                }
-                let (threshold, collapse_target) = if is_active_step {
-                    (MAX_ACTIVE_STEP_THINK_CHARS, 2_400)
-                } else {
-                    (MAX_ANCHOR_THINK_CHARS, MAX_ANCHOR_THINK_CHARS)
-                };
-                for field in ["reasoning_content", "reasoning"] {
-                    if let Some(text) = map.get(field).and_then(|v| v.as_str()).map(str::to_string)
-                    {
-                        if text.len() > threshold {
-                            let collapsed =
-                                sfoltire_core::adapters::collapse_reasoning(&text, collapse_target);
-                            pre_pruned_reasoning_chars +=
-                                text.len().saturating_sub(collapsed.len());
-                            map.insert(field.to_string(), Value::String(collapsed));
-                        }
-                    }
-                }
-                if let Some(raw_content) = map
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                {
-                    let ex = self.adapter.extract(&raw_content);
-                    if ex.style == ReasoningStyle::InlineTags {
-                        if let Some(ref r) = ex.reasoning {
-                            if r.len() > threshold {
-                                let collapsed =
-                                    sfoltire_core::adapters::collapse_reasoning(r, collapse_target);
-                                let next_content = if ex.body.trim().is_empty() {
-                                    format!("<think>{collapsed}</think>")
-                                } else {
-                                    format!("<think>{collapsed}</think>\n{}", ex.body)
-                                };
-                                pre_pruned_reasoning_chars +=
-                                    raw_content.len().saturating_sub(next_content.len());
-                                map.insert("content".to_string(), Value::String(next_content));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Monotonic Historical Visual Folding (Phase 6.5):
-        //   Keep the newest `keep_recent_visuals` image/keyframe parts raw (and never fold
-        //   images inside `last_real_user_idx`), while monotonically folding older historical
-        //   `data:image/` attachments into compact `[folded:image mime WxH (~N vision tok) sha256=... -> mem:...]`
-        //   stubs persisted as metadata-only rows (`source_kind="folded"`, path=`media/<mime>`).
-        let (
-            pre_pruned_visual_chars,
-            visual_folded_records,
-            visual_new_blocks,
-            visual_newly_committed,
-        ) = fold_historical_visual_parts(
-            messages,
+        let ctx = PruneContext {
             project,
+            query_text: query.unwrap_or("").trim(),
             session,
-            active_cfg.keep_recent_visuals,
-            &cfg,
+            active_cfg,
+            refold_cfg,
+            reserve_output_tokens,
+            fixed_prefix_tokens,
+            tools_chars,
+            has_recall_tool,
+            last_is_tool_step,
+            last_is_real_user,
             last_real_user_idx,
-        );
+        };
 
-        // Multimodal-aware char estimate so 1.5 MB base64 screenshots/video do not
-        // masquerade as ~400K text tokens and falsely trigger the 45% ReFold watermark.
-        let total_messages_chars = estimate_messages_prompt_chars(messages);
-        let mut inputs: Vec<RefoldInput> = Vec::new();
-        let mut slots: Vec<Slot> = Vec::new();
-        // tool_call_id -> tool name. A `tool` message only carries the id, so
-        // without this every tool result is the same kind and `keep_recent = 3`
-        // keeps three *total* outputs: three `bash` calls would evict every
-        // file read from the live window.
-        let mut tool_names: HashMap<String, String> = HashMap::new();
-        // tool_call_id -> path from the assistant's arguments. Tool results do
-        // not carry the file they read; without this the graph guard has no
-        // structural anchor for an old read block.
-        let mut tool_paths: HashMap<String, String> = HashMap::new();
+        // Phase 1: Two-phase anti-collapse ephemeral CoT pruning (no DB stubs).
+        let pre_pruned_reasoning_chars = prune_ephemeral_cot(messages, &*self.adapter, &ctx);
 
-        for (mi, message) in messages.iter().enumerate() {
-            let role = message.get("role").and_then(|r| r.as_str()).unwrap_or("");
-            if role == "system" {
-                continue;
+        // Phase 2: Plan historical visual folds without mutating `messages` yet.
+        let (visual_mutations, visual_new_blocks) = plan_historical_visual_parts(messages, &ctx);
+        let visual_saved_chars: usize = visual_mutations.iter().map(|m| m.saved_chars).sum();
+
+        // Phase 3: Async graph query-links lookup (read-only) + pure text ReFold plan.
+        let links = match query {
+            Some(text) if ctx.refold_cfg.query_guard && ctx.refold_cfg.query_guard_graph => {
+                self.query_links(project, text).await.unwrap_or_default()
             }
-
-            if role == "assistant" {
-                if let Some(calls) = message.get("tool_calls").and_then(|c| c.as_array()) {
-                    for (ci, call) in calls.iter().enumerate() {
-                        let Some(name) = call.pointer("/function/name").and_then(|v| v.as_str())
-                        else {
-                            continue;
-                        };
-                        let id_opt = call.get("id").and_then(|v| v.as_str());
-                        if let Some(id) = id_opt {
-                            tool_names.insert(id.to_string(), name.to_string());
-                        }
-
-                        let (parsed_args, was_json_string) =
-                            match call.pointer("/function/arguments") {
-                                Some(Value::String(raw)) => (
-                                    serde_json::from_str::<Value>(raw)
-                                        .ok()
-                                        .and_then(|v| v.as_object().cloned()),
-                                    true,
-                                ),
-                                Some(Value::Object(map)) => (Some(map.clone()), false),
-                                _ => (None, false),
-                            };
-
-                        if let Some(arguments) = parsed_args {
-                            let call_path = ["path", "file_path", "file", "filename"]
-                                .iter()
-                                .find_map(|key| {
-                                    arguments
-                                        .get(*key)
-                                        .and_then(|v| v.as_str())
-                                        .map(str::to_string)
-                                });
-                            if let (Some(id), Some(ref path)) = (id_opt, &call_path) {
-                                tool_paths.insert(id.to_string(), path.clone());
-                            }
-
-                            // Large `write` / `edit` / `bash` tool_call payloads in
-                            // assistant history used to sit unfolded until context
-                            // overflowed at 113K+. Fold oversized string fields
-                            // while preserving the JSON dict structure for Jinja!
-                            let arg_kind = tool_arg_kind(name);
-                            let budget = arg_kind.inline_budget(&cfg);
-                            let mut keys: Vec<&String> = arguments.keys().collect();
-                            keys.sort();
-                            for key in keys {
-                                if matches!(
-                                    key.as_str(),
-                                    "id" | "path"
-                                        | "file_path"
-                                        | "file"
-                                        | "filename"
-                                        | "mode"
-                                        | "encoding"
-                                        | "cwd"
-                                        | "workdir"
-                                ) {
-                                    continue;
-                                }
-                                if let Some(text) = arguments.get(key).and_then(|v| v.as_str()) {
-                                    if text.len() > budget || text.starts_with("[folded:") {
-                                        slots.push(Slot::ToolArg {
-                                            msg_idx: mi,
-                                            call_idx: ci,
-                                            key: key.clone(),
-                                            was_json_string,
-                                        });
-                                        inputs.push(RefoldInput {
-                                            kind: arg_kind,
-                                            content: text.to_string(),
-                                            path: call_path.clone(),
-                                            symbol: None,
-                                            line_start: None,
-                                            line_end: None,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let kind = match role {
-                "tool" => {
-                    let name = message
-                        .get("tool_call_id")
-                        .and_then(|v| v.as_str())
-                        .and_then(|id| tool_names.get(id))
-                        .map(String::as_str)
-                        .or_else(|| message.get("name").and_then(|v| v.as_str()))
-                        .unwrap_or("");
-                    // Explicit ReFold bypass on `recall_memory` responses (and
-                    // namespaced MCP variants) to prevent an infinite recall ->
-                    // re-fold loop and duplicate `mem:*` rows in `memory_blocks`.
-                    // Generic wrappers like `codemode` are NOT exempted.
-                    if is_recall_memory_tool_name(name) {
-                        continue;
-                    }
-                    tool_kind(name)
-                }
-                _ => BlockKind::Prose,
-            };
-
-            let tool_path = if role == "tool" {
-                message
-                    .get("tool_call_id")
-                    .and_then(|v| v.as_str())
-                    .and_then(|id| tool_paths.get(id))
-                    .cloned()
-            } else {
-                None
-            };
-
-            match message.get("content") {
-                Some(Value::String(s)) => {
-                    slots.push(Slot::Content(mi, usize::MAX));
-                    inputs.push(RefoldInput {
-                        kind,
-                        content: s.clone(),
-                        path: tool_path.clone(),
-                        symbol: None,
-                        line_start: None,
-                        line_end: None,
-                    });
-                }
-                Some(Value::Array(parts)) => {
-                    for (pi, part) in parts.iter().enumerate() {
-                        if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                            slots.push(Slot::Content(mi, pi));
-                            inputs.push(RefoldInput {
-                                kind,
-                                content: text.to_string(),
-                                path: tool_path.clone(),
-                                symbol: None,
-                                line_start: None,
-                                line_end: None,
-                            });
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let total_input_chars: usize = inputs.iter().map(|i| i.content.len()).sum();
-        let base_prompt_chars = total_messages_chars.saturating_sub(total_input_chars);
+            _ => QueryLinks::default(),
+        };
         let committed_mem_ids: HashSet<String> = session
             .map(|s| s.folded_mem_ids.iter().cloned().collect())
             .unwrap_or_default();
 
-        let links = match query {
-            Some(text) if cfg.query_guard && cfg.query_guard_graph => {
-                self.query_links(project, text).await?
-            }
-            _ => QueryLinks::default(),
-        };
-        let chars_per_token_x100 = session
-            .and_then(|s| {
-                if s.last_prompt_chars > 400 && s.last_prompt_tokens > 100 {
-                    Some(
-                        ((s.last_prompt_chars as usize).saturating_mul(100)
-                            / (s.last_prompt_tokens as usize))
-                            .clamp(140, 550),
-                    )
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-        let cold_cache = session.is_some_and(|s| {
-            s.last_prompt_tokens > 4_096
-                && s.last_cached_tokens == 0
-                && (chrono::Utc::now() - s.updated_at).num_seconds() > 300
-        });
-        let session_opts = RefoldSessionOptions {
-            query: query.filter(|q| !q.trim().is_empty()),
-            links: &links,
-            committed_mem_ids: &committed_mem_ids,
-            base_prompt_chars,
-            chars_per_token_x100,
-            reserve_output_tokens,
-            cold_cache,
-        };
-        let input_occ_keys = compute_occurrence_keys(&inputs, &cfg);
-        let decisions = plan_refold_session(&inputs, &cfg, &session_opts);
-        let mut outcome = PruneOutcome {
-            saved_chars: pre_pruned_reasoning_chars + pre_pruned_visual_chars,
-            folded: visual_folded_records,
-            ..Default::default()
-        };
-        let mut new_blocks: Vec<NewMemoryBlock> = visual_new_blocks;
-        let mut newly_committed: Vec<String> = visual_newly_committed;
-        struct AutoRecallTarget {
-            mem_id: String,
-            inline_raw: Option<String>,
-            chunk_span: Option<(i32, i32)>,
-        }
-        let mut recall_hints: Vec<String> = Vec::new();
-        let mut auto_recall_targets: Vec<AutoRecallTarget> = Vec::new();
+        let mut plan = plan_text_refold(
+            messages,
+            &ctx,
+            &links,
+            &committed_mem_ids,
+            visual_saved_chars,
+        );
+        plan.pre_pruned_reasoning_chars = pre_pruned_reasoning_chars;
+        plan.visual_mutations = visual_mutations;
+        plan.visual_new_blocks = visual_new_blocks;
 
-        for (slot_pos, decision) in decisions.iter().enumerate() {
-            if decision.reason == FoldReason::KeptRecent {
-                outcome.kept_large_blocks += 1;
-            }
-            let Some(replacement) = &decision.replacement else {
-                continue;
-            };
-            let slot = slots[slot_pos].clone();
-            let input_idx = slot_pos;
-            let original_chars = inputs[input_idx].content.len();
-            match slot {
-                Slot::Content(mi, pi) => {
-                    if let Some(message) = messages.get_mut(mi) {
-                        if pi == usize::MAX {
-                            message["content"] = Value::String(replacement.clone());
-                        } else if let Some(parts) =
-                            message.get_mut("content").and_then(|c| c.as_array_mut())
-                        {
-                            if let Some(part) = parts.get_mut(pi) {
-                                part["text"] = Value::String(replacement.clone());
+        // Phase 4: Persist-before-mutate. Persist all new `memory_blocks` FIRST;
+        // if Postgres fails, skip mutating any slot whose stub points to a block
+        // from `all_new_blocks` (zero orphan `mem:id`s), while still applying
+        // already-persisted `FoldedMonotonic` / prior-turn `FoldedDuplicate` stubs.
+        let mut all_new_blocks =
+            Vec::with_capacity(plan.visual_new_blocks.len() + plan.new_blocks.len());
+        all_new_blocks.append(&mut plan.visual_new_blocks);
+        all_new_blocks.append(&mut plan.new_blocks);
+
+        let new_block_ids: HashSet<String> =
+            all_new_blocks.iter().map(|b| b.mem_id.clone()).collect();
+        let new_blocks_persisted = if all_new_blocks.is_empty() {
+            true
+        } else {
+            match store::upsert_memory_blocks(&self.pool, &all_new_blocks).await {
+                Ok(_) => {
+                    if let Some(tx) = &self.embed_tx {
+                        for block in &all_new_blocks {
+                            let job = EmbedJob::from_new_block(block);
+                            if tx.try_send(job).is_err() {
+                                tracing::warn!("embedding queue full; block stored without vector");
                             }
                         }
                     }
+                    true
                 }
-
-                Slot::ToolArg {
-                    msg_idx,
-                    call_idx,
-                    key,
-                    was_json_string,
-                } => {
-                    if let Some(call) = messages
-                        .get_mut(msg_idx)
-                        .and_then(|m| m.get_mut("tool_calls"))
-                        .and_then(|c| c.as_array_mut())
-                        .and_then(|calls| calls.get_mut(call_idx))
-                    {
-                        if let Some(func) = call.get_mut("function") {
-                            let mut map_opt = match func.get("arguments") {
-                                Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
-                                    .ok()
-                                    .and_then(|v| v.as_object().cloned()),
-                                Some(Value::Object(m)) => Some(m.clone()),
-                                _ => None,
-                            };
-                            if let Some(ref mut map) = map_opt {
-                                map.insert(key, Value::String(replacement.clone()));
-                                if was_json_string {
-                                    if let Ok(serialized) = serde_json::to_string(map) {
-                                        func["arguments"] = Value::String(serialized);
-                                    }
-                                } else {
-                                    func["arguments"] = Value::Object(map.clone());
-                                }
-                            }
-                        }
-                    }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        blocks = all_new_blocks.len(),
+                        "failed to persist newly folded blocks; skipping new stub mutations to avoid orphan mem_ids"
+                    );
+                    false
                 }
             }
-            let saved_chars = original_chars.saturating_sub(replacement.len());
-            outcome.saved_chars += saved_chars;
+        };
 
-            if let Some(block) = &decision.block {
-                let commit_key = input_occ_keys
-                    .get(input_idx)
-                    .and_then(|k| k.clone())
-                    .unwrap_or_else(|| block.mem_id.clone());
-                if !committed_mem_ids.contains(&commit_key)
-                    && !newly_committed.contains(&commit_key)
-                {
-                    newly_committed.push(commit_key);
-                }
-                if decision.query_matched && recall_hints.len() < 3 {
-                    let tool_suffix = if has_recall_tool {
-                        " (call recall_memory if full detail is needed)"
-                    } else {
-                        ""
-                    };
-                    let hint = if block.path.is_empty() {
-                        format!(
-                            "[recall_hint: relevant {} block -> {}{tool_suffix}]",
-                            block.kind.as_str(),
-                            block.mem_id
-                        )
-                    } else {
-                        format!(
-                            "[recall_hint: relevant {} ({}) -> {}{tool_suffix}]",
-                            block.kind.as_str(),
-                            block.path,
-                            block.mem_id
-                        )
-                    };
-                    if !recall_hints.contains(&hint) {
-                        recall_hints.push(hint);
-                    }
-                    if !has_recall_tool
-                        && self.config().tail_recall_chars > 0
-                        && auto_recall_targets.len() < 2
-                        && !auto_recall_targets.iter().any(|t| t.mem_id == block.mem_id)
-                    {
-                        auto_recall_targets.push(AutoRecallTarget {
-                            mem_id: block.mem_id.clone(),
-                            inline_raw: Some(block.raw_content.clone()),
-                            chunk_span: None,
-                        });
-                    }
-                }
-                let mut nb = NewMemoryBlock::from_folded(block, project);
-                nb.session_id = session.map(|s| s.id);
-                new_blocks.push(nb);
-                outcome.folded.push(FoldedRecord {
-                    mem_id: block.mem_id.clone(),
-                    kind: block.kind.as_str().to_string(),
-                    path: block.path.clone(),
-                    symbol: block.symbol.clone(),
-                    line_start: block.line_start,
-                    line_end: block.line_end,
-                    reason: format!("{:?}", decision.reason),
-                    original_chars,
-                    saved_chars,
-                });
-            } else if matches!(
-                decision.reason,
-                FoldReason::FoldedDuplicate | FoldReason::FoldedMonotonic
-            ) {
-                if let Some(id) = extract_mem_id(replacement) {
-                    let commit_key = input_occ_keys
-                        .get(input_idx)
-                        .and_then(|k| k.clone())
-                        .unwrap_or_else(|| id.clone());
-                    if !committed_mem_ids.contains(&commit_key)
-                        && !newly_committed.contains(&commit_key)
-                    {
-                        newly_committed.push(commit_key);
-                    }
-                    if decision.query_matched && recall_hints.len() < 3 {
-                        let tool_suffix = if has_recall_tool {
-                            " (call recall_memory if full detail is needed)"
-                        } else {
-                            ""
-                        };
-                        let hint = format!(
-                            "[recall_hint: relevant folded {} block -> {}{tool_suffix}]",
-                            inputs[input_idx].kind.as_str(),
-                            id
-                        );
-                        if !recall_hints.contains(&hint) {
-                            recall_hints.push(hint);
-                        }
-                        if !has_recall_tool
-                            && self.config().tail_recall_chars > 0
-                            && auto_recall_targets.len() < 2
-                            && !auto_recall_targets.iter().any(|t| t.mem_id == id)
-                        {
-                            auto_recall_targets.push(AutoRecallTarget {
-                                mem_id: id.clone(),
-                                inline_raw: None,
-                                chunk_span: None,
-                            });
-                        }
-                    }
-                    outcome.folded.push(FoldedRecord {
-                        mem_id: id,
-                        kind: inputs[input_idx].kind.as_str().to_string(),
-                        path: inputs[input_idx].path.clone().unwrap_or_default(),
-                        symbol: String::new(),
-                        line_start: 0,
-                        line_end: 0,
-                        reason: format!("{:?}", decision.reason),
-                        original_chars,
-                        saved_chars,
-                    });
-                }
-            }
-        }
+        let (outcome, newly_committed) =
+            apply_prune_plan(messages, &plan, &new_block_ids, new_blocks_persisted);
 
-        let query_text = query.unwrap_or("").trim();
+        // Phase 5: Async tail enrichment (truth ledger, Rama B, syntax alerts,
+        // auto-recall snippets, deterministic pre-flight Drift guards).
         let raw_session_mem_ids = raw_mem_ids_from_committed(&committed_mem_ids, &newly_committed);
-        let mut user_tail_notes: Vec<String> = Vec::new();
-        let mut step_tail_notes: Vec<String> = Vec::new();
+        let (safe_recall_hints, safe_auto_recall): (Vec<String>, Vec<AutoRecallTarget>) =
+            if new_blocks_persisted {
+                (plan.recall_hints.clone(), plan.auto_recall_targets.clone())
+            } else {
+                let hints = plan
+                    .recall_hints
+                    .iter()
+                    .filter(|h| !new_block_ids.iter().any(|id| h.contains(id.as_str())))
+                    .cloned()
+                    .collect();
+                let targets = plan
+                    .auto_recall_targets
+                    .iter()
+                    .filter(|t| !new_block_ids.contains(&t.mem_id))
+                    .cloned()
+                    .collect();
+                (hints, targets)
+            };
+        let persisted_blocks_for_drift: &[NewMemoryBlock] = if new_blocks_persisted {
+            &all_new_blocks
+        } else {
+            &[]
+        };
+        let mut tail = self
+            .collect_tail_notes(
+                messages,
+                &ctx,
+                &raw_session_mem_ids,
+                &safe_recall_hints,
+                &safe_auto_recall,
+                persisted_blocks_for_drift,
+            )
+            .await;
+
+        let small_budget = small_window_tail_budget(ctx.refold_cfg.max_ctx_tokens);
+        cap_all_tail_notes(&mut tail.user, &mut tail.step, small_budget);
+
+        if !tail.user.is_empty() {
+            append_recall_tail_hints(messages, &tail.user);
+        }
+        if !tail.step.is_empty() {
+            append_notes_to_last_message(messages, &tail.step);
+        }
+
+        // Phase 6: Best-effort session metadata updates.
+        if let Some(sess) = session {
+            if !newly_committed.is_empty() {
+                if let Err(e) =
+                    store::append_session_folded_ids(&self.pool, sess.id, &newly_committed).await
+                {
+                    tracing::warn!(
+                        error = %e,
+                        session = %sess.id,
+                        "failed to append session folded_mem_ids (best-effort)"
+                    );
+                }
+            }
+            let final_chars =
+                estimate_messages_prompt_chars(messages).saturating_add(ctx.tools_chars);
+            let _ =
+                store::update_session_prompt_chars(&self.pool, sess.id, final_chars as i32).await;
+        }
+
+        Ok(outcome)
+    }
+
+    async fn collect_tail_notes(
+        &self,
+        messages: &[Value],
+        ctx: &PruneContext<'_>,
+        raw_session_mem_ids: &[String],
+        initial_recall_hints: &[String],
+        initial_auto_recall: &[AutoRecallTarget],
+        new_blocks: &[NewMemoryBlock],
+    ) -> TailNotes {
+        let mut tail = TailNotes::default();
+        let mut recall_hints: Vec<String> = initial_recall_hints.to_vec();
+        let mut auto_recall_targets: Vec<AutoRecallTarget> = initial_auto_recall.to_vec();
 
         // 1. Live Blackboard Truth Ledger + Clock/Session Macros (`tail_truth`).
-        //    Static facts attach to the latest `user` turn (preserving 100% prefix
-        //    KV cache across tool-loop sub-steps); facts using `{{...}}` clock
-        //    macros expand dynamically at the tail (`step_tail_notes`) when inside
-        //    a tool loop so ticking timestamps never invalidate prefix KV cache.
-        if active_cfg.tail_truth {
-            match search::matching_tail_truth_facts(&self.pool, project, query_text, 4).await {
+        if ctx.active_cfg.tail_truth {
+            match search::matching_tail_truth_facts(&self.pool, ctx.project, ctx.query_text, 4)
+                .await
+            {
                 Ok(facts) => {
                     let now_utc = chrono::Utc::now();
                     let now_local = chrono::Local::now();
@@ -1710,10 +1316,12 @@ impl Gateway {
                     let now_local_str =
                         now_local.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
                     let unix_ts = now_utc.timestamp();
-                    let session_elapsed_s = session
+                    let session_elapsed_s = ctx
+                        .session
                         .map(|s| (now_utc - s.created_at).num_seconds().max(0))
                         .unwrap_or(0);
-                    let last_turn_gap_s = session
+                    let last_turn_gap_s = ctx
+                        .session
                         .map(|s| (now_utc - s.updated_at).num_seconds().max(0))
                         .unwrap_or(0);
                     let mut static_truth_notes = Vec::new();
@@ -1732,7 +1340,7 @@ impl Gateway {
                                 unix_ts,
                                 session_elapsed_s,
                                 last_turn_gap_s,
-                                project,
+                                ctx.project,
                             )
                         } else {
                             raw_val
@@ -1742,36 +1350,36 @@ impl Gateway {
                             "[truth_ledger ({}): {}.{} = {}]",
                             fact.truth_status, fact.subject, fact.predicate, val
                         );
-                        if has_macro && last_is_tool_step {
-                            step_tail_notes.push(note);
+                        if has_macro && ctx.last_is_tool_step {
+                            tail.step.push(note);
                         } else {
                             static_truth_notes.push(note);
                         }
                     }
 
                     if !static_truth_notes.is_empty() {
-                        user_tail_notes.push("Authoritative truth_ledger:".to_string());
-                        user_tail_notes.extend(static_truth_notes);
+                        tail.user.push("Authoritative truth_ledger:".to_string());
+                        tail.user.extend(static_truth_notes);
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, project, "tail_truth lookup failed");
+                    tracing::warn!(error = %e, project = ctx.project, "tail_truth lookup failed");
                 }
             }
         }
 
         // 2. Harrier Cross-Lingual Semantic Recall over this session's folded blocks
         //    (when lexical query-guard didn't already surface a recall_hint on a user turn).
-        if active_cfg.contract_guard
-            && last_is_real_user
+        if ctx.active_cfg.contract_guard
+            && ctx.last_is_real_user
             && recall_hints.is_empty()
             && !raw_session_mem_ids.is_empty()
-            && !query_text.is_empty()
+            && !ctx.query_text.is_empty()
         {
             if let Some(client) = self.embed_client() {
                 if let Ok(Ok(vec)) = tokio::time::timeout(
                     Duration::from_millis(450),
-                    client.embed_query_general(query_text),
+                    client.embed_query_general(ctx.query_text),
                 )
                 .await
                 {
@@ -1779,21 +1387,18 @@ impl Gateway {
                     let family = crate::embed::EmbedModelFamily::from_model_id(
                         &client.resolved_model_name(),
                     );
-                    if let Ok(raw_matches) = store::semantic_match_session_blocks(
-                        &self.pool,
-                        &raw_session_mem_ids,
-                        &qvec,
-                    )
-                    .await
+                    if let Ok(raw_matches) =
+                        store::semantic_match_session_blocks(&self.pool, raw_session_mem_ids, &qvec)
+                            .await
                     {
                         let matches = filter_session_semantic_matches(
                             raw_matches,
                             family,
-                            active_cfg.semantic_recall_min_sim,
+                            ctx.active_cfg.semantic_recall_min_sim,
                             2,
                         );
                         for m in matches {
-                            let tool_suffix = if has_recall_tool {
+                            let tool_suffix = if ctx.has_recall_tool {
                                 "; call recall_memory if full detail is needed"
                             } else {
                                 ""
@@ -1809,30 +1414,28 @@ impl Gateway {
                                     m.path, m.mem_id, m.sim
                                 )
                             };
-                            if !recall_hints.contains(&hint) {
-                                recall_hints.push(hint);
-                            }
-                            if !has_recall_tool
-                                && active_cfg.tail_recall_chars > 0
-                                && auto_recall_targets.len() < 2
-                                && !auto_recall_targets.iter().any(|t| t.mem_id == m.mem_id)
-                            {
-                                auto_recall_targets.push(AutoRecallTarget {
+                            push_recall_hint(
+                                &mut recall_hints,
+                                &mut auto_recall_targets,
+                                hint,
+                                AutoRecallTarget {
                                     mem_id: m.mem_id,
                                     inline_raw: None,
                                     chunk_span: Some((m.chunk_line_start, m.chunk_line_end)),
-                                });
-                            }
+                                },
+                                ctx,
+                            );
                         }
                     }
                 }
             }
         }
 
-        user_tail_notes.extend(recall_hints);
+        tail.user.extend(recall_hints);
 
-        if active_cfg.syntax_alerts && last_is_real_user {
-            if let Ok(alert_files) = store::project_syntax_alerts(&self.pool, project, 3).await {
+        if ctx.active_cfg.syntax_alerts && ctx.last_is_real_user {
+            if let Ok(alert_files) = store::project_syntax_alerts(&self.pool, ctx.project, 3).await
+            {
                 for (path, errs) in alert_files {
                     if let Some(arr) = errs.as_array() {
                         if let Some(first) = arr.first() {
@@ -1847,7 +1450,7 @@ impl Gateway {
                             } else {
                                 String::new()
                             };
-                            user_tail_notes.push(format!(
+                            tail.user.push(format!(
                                 "[syntax_alert: {path}:{line}:{col} — {msg}{extra}]"
                             ));
                         }
@@ -1857,13 +1460,13 @@ impl Gateway {
         }
 
         if !auto_recall_targets.is_empty()
-            && !query_text.is_empty()
-            && active_cfg.tail_recall_chars > 0
+            && !ctx.query_text.is_empty()
+            && ctx.active_cfg.tail_recall_chars > 0
         {
-            let effective_budget = if !has_recall_tool {
-                active_cfg.tail_recall_chars.max(6_000)
+            let effective_budget = if !ctx.has_recall_tool {
+                ctx.active_cfg.tail_recall_chars.max(6_000)
             } else {
-                active_cfg.tail_recall_chars
+                ctx.active_cfg.tail_recall_chars
             };
             let per_block = (effective_budget / auto_recall_targets.len().max(1)).max(400);
             for AutoRecallTarget {
@@ -1886,89 +1489,45 @@ impl Gateway {
                         let r_end = (le - base_line + 1).max(r_start as i32) as usize;
                         (r_start, r_end)
                     });
-                    let excerpt =
-                        extract_relevant_snippet_with_span(&raw, query_text, per_block, rel_span);
+                    let excerpt = extract_relevant_snippet_with_span(
+                        &raw,
+                        ctx.query_text,
+                        per_block,
+                        rel_span,
+                    );
                     if !excerpt.is_empty() {
-                        user_tail_notes.push(format!("[auto_recall {mem_id}]:\n{excerpt}"));
+                        tail.user
+                            .push(format!("[auto_recall {mem_id}]:\n{excerpt}"));
                     }
                 }
             }
         }
 
-        // 3. Deterministic Pre-Flight Syntax & Identifier-Drift Guards (sub-millisecond,
-        //    zero false positives, appended only to the trailing tool message so prior
-        //    prefix KV cache remains 100% untouched).
-        if active_cfg.contract_guard && last_is_tool_step {
+        // 3. Deterministic Pre-Flight Syntax & Identifier-Drift Guards (appended
+        //    only to the trailing tool message so prefix KV cache stays untouched).
+        if ctx.active_cfg.contract_guard && ctx.last_is_tool_step {
             let edits = latest_edit_payloads(messages);
             if !edits.is_empty() {
-                for (path_opt, payload) in &edits {
-                    if let Some(syntax_warn) =
-                        sfoltire_core::check_code_syntax(path_opt.as_deref(), payload)
-                    {
-                        step_tail_notes.push(syntax_warn);
-                    }
-                }
                 let db_refs = if raw_session_mem_ids.is_empty() {
                     Vec::new()
                 } else {
-                    store::raw_contents_for_mem_ids(&self.pool, &raw_session_mem_ids, 10)
+                    store::raw_contents_for_mem_ids(&self.pool, raw_session_mem_ids, 10)
                         .await
                         .unwrap_or_default()
                 };
                 let mut ref_slices: Vec<&str> =
                     Vec::with_capacity(new_blocks.len() + db_refs.len());
-                for b in &new_blocks {
+                for b in new_blocks {
                     ref_slices.push(&b.raw_content);
                 }
                 for r in &db_refs {
                     ref_slices.push(r);
                 }
-                if !ref_slices.is_empty() {
-                    for (_, payload) in &edits {
-                        let drifts =
-                            sfoltire_core::detect_identifier_drift(&ref_slices, payload, 3);
-                        if !drifts.is_empty() {
-                            step_tail_notes.push(format!(
-                                "[contract_guard: possible identifier drift in latest edit ({}) — verify exact field names]",
-                                drifts.join("; ")
-                            ));
-                        }
-                    }
-                }
+                tail.step.extend(evaluate_drift_guards(&edits, &ref_slices));
             }
         }
 
-        let small_budget = small_window_tail_budget(cfg.max_ctx_tokens);
-        cap_all_tail_notes(&mut user_tail_notes, &mut step_tail_notes, small_budget);
-
-        if !user_tail_notes.is_empty() {
-            append_recall_tail_hints(messages, &user_tail_notes);
-        }
-        if !step_tail_notes.is_empty() {
-            append_notes_to_last_message(messages, &step_tail_notes);
-        }
-
-        if !new_blocks.is_empty() {
-            store::upsert_memory_blocks(&self.pool, &new_blocks).await?;
-            if let Some(tx) = &self.embed_tx {
-                for block in &new_blocks {
-                    let job = EmbedJob::from_new_block(block);
-                    if tx.try_send(job).is_err() {
-                        tracing::warn!("embedding queue full; block stored without vector");
-                    }
-                }
-            }
-        }
-        if let Some(sess) = session {
-            if !newly_committed.is_empty() {
-                store::append_session_folded_ids(&self.pool, sess.id, &newly_committed).await?;
-            }
-            let final_chars = estimate_messages_prompt_chars(messages);
-            let _ =
-                store::update_session_prompt_chars(&self.pool, sess.id, final_chars as i32).await;
-        }
-
-        Ok(outcome)
+        tail
     }
 
     // ── message recording ───────────────────────────────────────────────────
@@ -2514,20 +2073,763 @@ fn neighbor_visual_caption(parts: &[Value], pi: usize) -> String {
     String::new()
 }
 
-fn fold_historical_visual_parts(
-    messages: &mut [Value],
-    project: &str,
-    session: Option<&Session>,
-    keep_recent_visuals: usize,
-    cfg: &RefoldConfig,
+struct PruneContext<'a> {
+    project: &'a str,
+    query_text: &'a str,
+    session: Option<&'a Session>,
+    active_cfg: Arc<Config>,
+    refold_cfg: sfoltire_core::RefoldConfig,
+    reserve_output_tokens: usize,
+    fixed_prefix_tokens: usize,
+    tools_chars: usize,
+    has_recall_tool: bool,
+    last_is_tool_step: bool,
+    last_is_real_user: bool,
     last_real_user_idx: Option<usize>,
-) -> (usize, Vec<FoldedRecord>, Vec<NewMemoryBlock>, Vec<String>) {
+}
+
+#[derive(Default)]
+struct TailNotes {
+    user: Vec<String>,
+    step: Vec<String>,
+}
+
+#[derive(Clone)]
+struct AutoRecallTarget {
+    mem_id: String,
+    inline_raw: Option<String>,
+    chunk_span: Option<(i32, i32)>,
+}
+
+struct PendingMutation {
+    slot: Slot,
+    replacement: String,
+    mem_id: Option<String>,
+    is_new_block: bool,
+    is_monotonic: bool,
+    saved_chars: usize,
+    record: Option<FoldedRecord>,
+    commit_key: Option<String>,
+}
+
+struct VisualMutation {
+    mi: usize,
+    pi: usize,
+    stub: String,
+    mem_id: String,
+    is_new_block: bool,
+    is_monotonic: bool,
+    saved_chars: usize,
+    record: FoldedRecord,
+    commit_key: Option<String>,
+}
+
+#[derive(Default)]
+struct PrunePlan {
+    mutations: Vec<PendingMutation>,
+    new_blocks: Vec<NewMemoryBlock>,
+    visual_mutations: Vec<VisualMutation>,
+    visual_new_blocks: Vec<NewMemoryBlock>,
+    kept_large_blocks: usize,
+    pre_pruned_reasoning_chars: usize,
+    recall_hints: Vec<String>,
+    auto_recall_targets: Vec<AutoRecallTarget>,
+}
+
+/// Read-only estimate of `(fixed_prefix_tokens, tools_chars)` from `system`/`developer`
+/// messages and `body.get("tools")`. Never mutates `tools` or `messages`.
+fn estimate_fixed_prefix_and_tools(body: &Value) -> (usize, usize) {
+    let mut sys_chars = 0usize;
+    if let Some(msgs) = body.get("messages").and_then(|m| m.as_array()) {
+        for m in msgs {
+            if matches!(
+                m.get("role").and_then(|r| r.as_str()),
+                Some("system" | "developer")
+            ) {
+                sys_chars += estimate_json_chars(m);
+            }
+        }
+    }
+    let tools_chars = body.get("tools").map_or(0, estimate_json_chars);
+    ((sys_chars.saturating_add(tools_chars)) / 3, tools_chars)
+}
+
+fn push_recall_hint(
+    recall_hints: &mut Vec<String>,
+    auto_recall_targets: &mut Vec<AutoRecallTarget>,
+    hint: String,
+    target: AutoRecallTarget,
+    ctx: &PruneContext<'_>,
+) {
+    if !recall_hints.contains(&hint) {
+        recall_hints.push(hint);
+    }
+    if !ctx.has_recall_tool
+        && ctx.active_cfg.tail_recall_chars > 0
+        && auto_recall_targets.len() < 2
+        && !auto_recall_targets
+            .iter()
+            .any(|t| t.mem_id == target.mem_id)
+    {
+        auto_recall_targets.push(target);
+    }
+}
+
+fn evaluate_drift_guards(edits: &[(Option<String>, String)], ref_slices: &[&str]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (path_opt, payload) in edits {
+        if let Some(syntax_warn) = sfoltire_core::check_code_syntax(path_opt.as_deref(), payload) {
+            notes.push(syntax_warn);
+        }
+    }
+    if !ref_slices.is_empty() {
+        for (_, payload) in edits {
+            let drifts = sfoltire_core::detect_identifier_drift(ref_slices, payload, 3);
+            if !drifts.is_empty() {
+                notes.push(format!(
+                    "[contract_guard: possible identifier drift in latest edit ({}) — verify exact field names]",
+                    drifts.join("; ")
+                ));
+            }
+        }
+    }
+    notes
+}
+
+fn strip_assistant_cot(
+    map: &mut serde_json::Map<String, Value>,
+    adapter: &dyn ReasoningAdapter,
+) -> usize {
+    let mut saved = 0usize;
+    for field in ["reasoning_content", "reasoning"] {
+        if let Some(removed) = map.remove(field) {
+            if let Some(s) = removed.as_str() {
+                saved += s.len();
+            }
+        }
+    }
+    let has_tools = map
+        .get("tool_calls")
+        .and_then(|c| c.as_array())
+        .is_some_and(|a| !a.is_empty());
+    let Some(raw_content) = map
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        return saved;
+    };
+    let ex = adapter.extract(&raw_content);
+    if ex.style == ReasoningStyle::None {
+        return saved;
+    }
+    let new_body = if !ex.body.trim().is_empty() || has_tools {
+        ex.body
+    } else {
+        sfoltire_core::adapters::collapse_reasoning(ex.reasoning.as_deref().unwrap_or(""), 240)
+    };
+    saved += raw_content.len().saturating_sub(new_body.len());
+    map.insert("content".to_string(), Value::String(new_body));
+    saved
+}
+
+fn collapse_kept_assistant_cot(
+    map: &mut serde_json::Map<String, Value>,
+    adapter: &dyn ReasoningAdapter,
+    threshold: usize,
+    collapse_target: usize,
+) -> usize {
+    let mut saved = 0usize;
+    for field in ["reasoning_content", "reasoning"] {
+        let Some(text) = map.get(field).and_then(|v| v.as_str()).map(str::to_string) else {
+            continue;
+        };
+        if text.len() <= threshold {
+            continue;
+        }
+        let collapsed = sfoltire_core::adapters::collapse_reasoning(&text, collapse_target);
+        saved += text.len().saturating_sub(collapsed.len());
+        map.insert(field.to_string(), Value::String(collapsed));
+    }
+    let Some(raw_content) = map
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        return saved;
+    };
+    let ex = adapter.extract(&raw_content);
+    if ex.style != ReasoningStyle::InlineTags {
+        return saved;
+    }
+    let Some(ref r) = ex.reasoning else {
+        return saved;
+    };
+    if r.len() <= threshold {
+        return saved;
+    }
+    let collapsed = sfoltire_core::adapters::collapse_reasoning(r, collapse_target);
+    let next_content = if ex.body.trim().is_empty() {
+        format!("<think>{collapsed}</think>")
+    } else {
+        format!("<think>{collapsed}</think>\n{}", ex.body)
+    };
+    saved += raw_content.len().saturating_sub(next_content.len());
+    map.insert("content".to_string(), Value::String(next_content));
+    saved
+}
+
+/// Two-phase anti-collapse ephemeral CoT pruning with flattened guard clauses.
+fn prune_ephemeral_cot(
+    messages: &mut [Value],
+    adapter: &dyn ReasoningAdapter,
+    ctx: &PruneContext<'_>,
+) -> usize {
+    const MAX_ACTIVE_STEP_THINK_CHARS: usize = 12_000;
+    const MAX_ANCHOR_THINK_CHARS: usize = 1_600;
+
+    let all_cot_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.get("role").and_then(|r| r.as_str()) == Some("assistant")
+                && (["reasoning_content", "reasoning"].iter().any(|f| {
+                    m.get(*f)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty())
+                }) || m
+                    .get("content")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|s| adapter.extract(s).style != ReasoningStyle::None))
+        })
+        .map(|(mi, _)| mi)
+        .collect();
+
+    let pre_est_tokens = (estimate_messages_prompt_chars(messages) + ctx.tools_chars) / 3;
+    let watermark_tokens = sfoltire_core::compute_watermark_tokens(
+        ctx.refold_cfg.max_ctx_tokens,
+        ctx.reserve_output_tokens,
+        ctx.fixed_prefix_tokens,
+        ctx.refold_cfg.activate_pct,
+    );
+    let no_committed_folds = ctx.session.is_none_or(|s| s.folded_mem_ids.is_empty());
+    let preserve_prefix = ctx.active_cfg.preserve_prefix_below_watermark
+        && !ctx.active_cfg.strip_reasoning
+        && ctx.refold_cfg.max_ctx_tokens > 0
+        && ctx.refold_cfg.activate_pct > 0.0
+        && pre_est_tokens < watermark_tokens
+        && no_committed_folds;
+
+    let tail_cot_keep: HashSet<usize> = if ctx.active_cfg.strip_reasoning {
+        HashSet::new()
+    } else if preserve_prefix {
+        all_cot_indices.iter().copied().collect()
+    } else {
+        all_cot_indices.iter().rev().take(2).copied().collect()
+    };
+
+    let mut saved = 0usize;
+    for (mi, msg) in messages.iter_mut().enumerate() {
+        if msg.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+        }
+        let Some(map) = msg.as_object_mut() else {
+            continue;
+        };
+        if !tail_cot_keep.contains(&mi) {
+            saved += strip_assistant_cot(map, adapter);
+            continue;
+        }
+        if preserve_prefix {
+            continue;
+        }
+        let is_active_step = ctx.last_real_user_idx.is_none_or(|lu| mi > lu);
+        let (threshold, collapse_target) = if is_active_step {
+            (MAX_ACTIVE_STEP_THINK_CHARS, 2_400)
+        } else {
+            (MAX_ANCHOR_THINK_CHARS, MAX_ANCHOR_THINK_CHARS)
+        };
+        saved += collapse_kept_assistant_cot(map, adapter, threshold, collapse_target);
+    }
+    saved
+}
+
+fn plan_text_refold(
+    messages: &[Value],
+    ctx: &PruneContext<'_>,
+    links: &QueryLinks,
+    committed_mem_ids: &HashSet<String>,
+    visual_saved_chars: usize,
+) -> PrunePlan {
+    let total_messages_chars =
+        estimate_messages_prompt_chars(messages).saturating_sub(visual_saved_chars);
+    let mut inputs: Vec<RefoldInput> = Vec::new();
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut tool_names: HashMap<String, String> = HashMap::new();
+    let mut tool_paths: HashMap<String, String> = HashMap::new();
+
+    for (mi, message) in messages.iter().enumerate() {
+        let role = message.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        if role == "system" {
+            continue;
+        }
+
+        if role == "assistant" {
+            if let Some(calls) = message.get("tool_calls").and_then(|c| c.as_array()) {
+                for (ci, call) in calls.iter().enumerate() {
+                    let Some(name) = call.pointer("/function/name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let id_opt = call.get("id").and_then(|v| v.as_str());
+                    if let Some(id) = id_opt {
+                        tool_names.insert(id.to_string(), name.to_string());
+                    }
+
+                    let (parsed_args, was_json_string) = match call.pointer("/function/arguments") {
+                        Some(Value::String(raw)) => (
+                            serde_json::from_str::<Value>(raw)
+                                .ok()
+                                .and_then(|v| v.as_object().cloned()),
+                            true,
+                        ),
+                        Some(Value::Object(map)) => (Some(map.clone()), false),
+                        _ => (None, false),
+                    };
+
+                    if let Some(arguments) = parsed_args {
+                        let call_path =
+                            ["path", "file_path", "file", "filename"]
+                                .iter()
+                                .find_map(|key| {
+                                    arguments
+                                        .get(*key)
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                });
+                        if let (Some(id), Some(ref path)) = (id_opt, &call_path) {
+                            tool_paths.insert(id.to_string(), path.clone());
+                        }
+
+                        let arg_kind = tool_arg_kind(name);
+                        let budget = arg_kind.inline_budget(&ctx.refold_cfg);
+                        let mut keys: Vec<&String> = arguments.keys().collect();
+                        keys.sort();
+                        for key in keys {
+                            if matches!(
+                                key.as_str(),
+                                "id" | "path"
+                                    | "file_path"
+                                    | "file"
+                                    | "filename"
+                                    | "mode"
+                                    | "encoding"
+                                    | "cwd"
+                                    | "workdir"
+                            ) {
+                                continue;
+                            }
+                            if let Some(text) = arguments.get(key).and_then(|v| v.as_str()) {
+                                if text.len() > budget || text.starts_with("[folded:") {
+                                    slots.push(Slot::ToolArg {
+                                        msg_idx: mi,
+                                        call_idx: ci,
+                                        key: key.clone(),
+                                        was_json_string,
+                                    });
+                                    inputs.push(RefoldInput {
+                                        kind: arg_kind,
+                                        content: text.to_string(),
+                                        path: call_path.clone(),
+                                        symbol: None,
+                                        line_start: None,
+                                        line_end: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let kind = match role {
+            "tool" => {
+                let name = message
+                    .get("tool_call_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|id| tool_names.get(id))
+                    .map(String::as_str)
+                    .or_else(|| message.get("name").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                if is_recall_memory_tool_name(name) {
+                    continue;
+                }
+                tool_kind(name)
+            }
+            _ => BlockKind::Prose,
+        };
+
+        let tool_path = if role == "tool" {
+            message
+                .get("tool_call_id")
+                .and_then(|v| v.as_str())
+                .and_then(|id| tool_paths.get(id))
+                .cloned()
+        } else {
+            None
+        };
+
+        match message.get("content") {
+            Some(Value::String(s)) => {
+                slots.push(Slot::Content(mi, usize::MAX));
+                inputs.push(RefoldInput {
+                    kind,
+                    content: s.clone(),
+                    path: tool_path.clone(),
+                    symbol: None,
+                    line_start: None,
+                    line_end: None,
+                });
+            }
+            Some(Value::Array(parts)) => {
+                for (pi, part) in parts.iter().enumerate() {
+                    if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                        slots.push(Slot::Content(mi, pi));
+                        inputs.push(RefoldInput {
+                            kind,
+                            content: text.to_string(),
+                            path: tool_path.clone(),
+                            symbol: None,
+                            line_start: None,
+                            line_end: None,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let total_input_chars: usize = inputs.iter().map(|i| i.content.len()).sum();
+    let base_prompt_chars =
+        total_messages_chars.saturating_sub(total_input_chars) + ctx.tools_chars;
+
+    let chars_per_token_x100 = ctx
+        .session
+        .and_then(|s| {
+            if s.last_prompt_chars > 400 && s.last_prompt_tokens > 100 {
+                Some(
+                    ((s.last_prompt_chars as usize).saturating_mul(100)
+                        / (s.last_prompt_tokens as usize))
+                        .clamp(140, 550),
+                )
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let cold_cache = ctx.session.is_some_and(|s| {
+        s.last_prompt_tokens > 4_096
+            && s.last_cached_tokens == 0
+            && (chrono::Utc::now() - s.updated_at).num_seconds() > 300
+    });
+    let session_opts = RefoldSessionOptions {
+        query: (!ctx.query_text.is_empty()).then_some(ctx.query_text),
+        links,
+        committed_mem_ids,
+        base_prompt_chars,
+        chars_per_token_x100,
+        reserve_output_tokens: ctx.reserve_output_tokens,
+        cold_cache,
+        fixed_prefix_tokens: ctx.fixed_prefix_tokens,
+        has_recall_tool: ctx.has_recall_tool,
+    };
+
+    let input_occ_keys = compute_occurrence_keys(&inputs, &ctx.refold_cfg);
+    let decisions = plan_refold_session(&inputs, &ctx.refold_cfg, &session_opts);
+    let mut plan = PrunePlan::default();
+
+    for (slot_pos, decision) in decisions.iter().enumerate() {
+        if decision.reason == FoldReason::KeptRecent {
+            plan.kept_large_blocks += 1;
+        }
+        let Some(replacement) = &decision.replacement else {
+            continue;
+        };
+        let original_chars = inputs[slot_pos].content.len();
+        let saved_chars = original_chars.saturating_sub(replacement.len());
+
+        if let Some(block) = &decision.block {
+            let is_monotonic = decision.reason == FoldReason::FoldedMonotonic;
+            let commit_key = input_occ_keys
+                .get(slot_pos)
+                .and_then(|k| k.clone())
+                .unwrap_or_else(|| block.mem_id.clone());
+            let new_commit = (!committed_mem_ids.contains(&commit_key)).then_some(commit_key);
+
+            if decision.query_matched && plan.recall_hints.len() < 3 {
+                let tool_suffix = if ctx.has_recall_tool {
+                    " (call recall_memory if full detail is needed)"
+                } else {
+                    ""
+                };
+                let hint = if block.path.is_empty() {
+                    format!(
+                        "[recall_hint: relevant {} block -> {}{tool_suffix}]",
+                        block.kind.as_str(),
+                        block.mem_id
+                    )
+                } else {
+                    format!(
+                        "[recall_hint: relevant {} ({}) -> {}{tool_suffix}]",
+                        block.kind.as_str(),
+                        block.path,
+                        block.mem_id
+                    )
+                };
+                push_recall_hint(
+                    &mut plan.recall_hints,
+                    &mut plan.auto_recall_targets,
+                    hint,
+                    AutoRecallTarget {
+                        mem_id: block.mem_id.clone(),
+                        inline_raw: Some(block.raw_content.clone()),
+                        chunk_span: None,
+                    },
+                    ctx,
+                );
+            }
+
+            if !is_monotonic {
+                let mut nb = NewMemoryBlock::from_folded(block, ctx.project);
+                nb.session_id = ctx.session.map(|s| s.id);
+                plan.new_blocks.push(nb);
+            }
+
+            plan.mutations.push(PendingMutation {
+                slot: slots[slot_pos].clone(),
+                replacement: replacement.clone(),
+                mem_id: Some(block.mem_id.clone()),
+                is_new_block: !is_monotonic,
+                is_monotonic,
+                saved_chars,
+                record: Some(FoldedRecord {
+                    mem_id: block.mem_id.clone(),
+                    kind: block.kind.as_str().to_string(),
+                    path: block.path.clone(),
+                    symbol: block.symbol.clone(),
+                    line_start: block.line_start,
+                    line_end: block.line_end,
+                    reason: format!("{:?}", decision.reason),
+                    original_chars,
+                    saved_chars,
+                }),
+                commit_key: new_commit,
+            });
+        } else if matches!(
+            decision.reason,
+            FoldReason::FoldedDuplicate | FoldReason::FoldedMonotonic
+        ) {
+            let is_monotonic = decision.reason == FoldReason::FoldedMonotonic;
+            let id_opt = extract_mem_id(replacement);
+            let mut commit_key_opt = None;
+            let mut record_opt = None;
+            if let Some(ref id) = id_opt {
+                let commit_key = input_occ_keys
+                    .get(slot_pos)
+                    .and_then(|k| k.clone())
+                    .unwrap_or_else(|| id.clone());
+                if !committed_mem_ids.contains(&commit_key) {
+                    commit_key_opt = Some(commit_key);
+                }
+                if decision.query_matched && plan.recall_hints.len() < 3 {
+                    let tool_suffix = if ctx.has_recall_tool {
+                        " (call recall_memory if full detail is needed)"
+                    } else {
+                        ""
+                    };
+                    let hint = format!(
+                        "[recall_hint: relevant folded {} block -> {}{tool_suffix}]",
+                        inputs[slot_pos].kind.as_str(),
+                        id
+                    );
+                    push_recall_hint(
+                        &mut plan.recall_hints,
+                        &mut plan.auto_recall_targets,
+                        hint,
+                        AutoRecallTarget {
+                            mem_id: id.clone(),
+                            inline_raw: None,
+                            chunk_span: None,
+                        },
+                        ctx,
+                    );
+                }
+                record_opt = Some(FoldedRecord {
+                    mem_id: id.clone(),
+                    kind: inputs[slot_pos].kind.as_str().to_string(),
+                    path: inputs[slot_pos].path.clone().unwrap_or_default(),
+                    symbol: String::new(),
+                    line_start: 0,
+                    line_end: 0,
+                    reason: format!("{:?}", decision.reason),
+                    original_chars,
+                    saved_chars,
+                });
+            }
+            plan.mutations.push(PendingMutation {
+                slot: slots[slot_pos].clone(),
+                replacement: replacement.clone(),
+                mem_id: id_opt,
+                is_new_block: false,
+                is_monotonic,
+                saved_chars,
+                record: record_opt,
+                commit_key: commit_key_opt,
+            });
+        } else {
+            plan.mutations.push(PendingMutation {
+                slot: slots[slot_pos].clone(),
+                replacement: replacement.clone(),
+                mem_id: None,
+                is_new_block: false,
+                is_monotonic: false,
+                saved_chars,
+                record: None,
+                commit_key: None,
+            });
+        }
+    }
+
+    plan
+}
+
+fn apply_prune_plan(
+    messages: &mut [Value],
+    plan: &PrunePlan,
+    new_block_ids: &HashSet<String>,
+    new_blocks_persisted: bool,
+) -> (PruneOutcome, Vec<String>) {
+    let mut outcome = PruneOutcome {
+        saved_chars: plan.pre_pruned_reasoning_chars,
+        kept_large_blocks: plan.kept_large_blocks,
+        folded: Vec::new(),
+    };
+    let mut newly_committed: Vec<String> = Vec::new();
+
+    for vm in &plan.visual_mutations {
+        let depends_on_new =
+            !vm.is_monotonic && (vm.is_new_block || new_block_ids.contains(&vm.mem_id));
+        if depends_on_new && !new_blocks_persisted {
+            continue;
+        }
+        if let Some(parts) = messages
+            .get_mut(vm.mi)
+            .and_then(|m| m.get_mut("content"))
+            .and_then(|c| c.as_array_mut())
+        {
+            if let Some(part) = parts.get_mut(vm.pi) {
+                *part = serde_json::json!({
+                    "type": "text",
+                    "text": vm.stub,
+                });
+            }
+        }
+        outcome.saved_chars += vm.saved_chars;
+        outcome.folded.push(vm.record.clone());
+        if let Some(ref ck) = vm.commit_key {
+            if !newly_committed.contains(ck) {
+                newly_committed.push(ck.clone());
+            }
+        }
+    }
+
+    for m in &plan.mutations {
+        let depends_on_new = !m.is_monotonic
+            && (m.is_new_block
+                || m.mem_id
+                    .as_deref()
+                    .is_some_and(|id| new_block_ids.contains(id)));
+        if depends_on_new && !new_blocks_persisted {
+            continue;
+        }
+        apply_slot_mutation(messages, &m.slot, &m.replacement);
+        outcome.saved_chars += m.saved_chars;
+        if let Some(ref rec) = m.record {
+            outcome.folded.push(rec.clone());
+        }
+        if let Some(ref ck) = m.commit_key {
+            if !newly_committed.contains(ck) {
+                newly_committed.push(ck.clone());
+            }
+        }
+    }
+
+    (outcome, newly_committed)
+}
+
+fn apply_slot_mutation(messages: &mut [Value], slot: &Slot, replacement: &str) {
+    match slot {
+        Slot::Content(mi, pi) => {
+            let Some(message) = messages.get_mut(*mi) else {
+                return;
+            };
+            if *pi == usize::MAX {
+                message["content"] = Value::String(replacement.to_string());
+            } else if let Some(parts) = message.get_mut("content").and_then(|c| c.as_array_mut()) {
+                if let Some(part) = parts.get_mut(*pi) {
+                    part["text"] = Value::String(replacement.to_string());
+                }
+            }
+        }
+        Slot::ToolArg {
+            msg_idx,
+            call_idx,
+            key,
+            was_json_string,
+        } => {
+            let Some(func) = messages
+                .get_mut(*msg_idx)
+                .and_then(|m| m.get_mut("tool_calls"))
+                .and_then(|c| c.as_array_mut())
+                .and_then(|calls| calls.get_mut(*call_idx))
+                .and_then(|call| call.get_mut("function"))
+            else {
+                return;
+            };
+            let mut map_opt = match func.get("arguments") {
+                Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned()),
+                Some(Value::Object(m)) => Some(m.clone()),
+                _ => None,
+            };
+            if let Some(ref mut map) = map_opt {
+                map.insert(key.clone(), Value::String(replacement.to_string()));
+                if *was_json_string {
+                    if let Ok(serialized) = serde_json::to_string(map) {
+                        func["arguments"] = Value::String(serialized);
+                    }
+                } else {
+                    func["arguments"] = Value::Object(map.clone());
+                }
+            }
+        }
+    }
+}
+
+fn plan_historical_visual_parts(
+    messages: &[Value],
+    ctx: &PruneContext<'_>,
+) -> (Vec<VisualMutation>, Vec<NewMemoryBlock>) {
+    let keep_recent_visuals = ctx.active_cfg.keep_recent_visuals;
     if keep_recent_visuals == 0 {
-        return (0, Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new());
     }
     use sha2::{Digest, Sha256};
 
-    let committed_mem_ids: HashSet<String> = session
+    let committed_mem_ids: HashSet<String> = ctx
+        .session
         .map(|s| s.folded_mem_ids.iter().cloned().collect())
         .unwrap_or_default();
 
@@ -2565,7 +2867,7 @@ fn fold_historical_visual_parts(
             let sha256_hex = hex::encode(&sha256_bytes);
             let mem_id = sfoltire_core::FoldedBlock::mem_id_for_salted(
                 &format!("media:{sha256_hex}"),
-                project,
+                ctx.project,
             );
             let occ = *occ_counts.get(&mem_id).unwrap_or(&0);
             occ_counts.insert(mem_id.clone(), occ + 1);
@@ -2587,13 +2889,13 @@ fn fold_historical_visual_parts(
     }
 
     if slots.is_empty() {
-        return (0, Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new());
     }
 
     let eligible_indices: Vec<usize> = slots
         .iter()
         .enumerate()
-        .filter(|(_, s)| last_real_user_idx.is_none_or(|lu| s.mi != lu))
+        .filter(|(_, s)| ctx.last_real_user_idx.is_none_or(|lu| s.mi != lu))
         .map(|(i, _)| i)
         .collect();
     let protected_tail: HashSet<usize> = eligible_indices
@@ -2604,27 +2906,32 @@ fn fold_historical_visual_parts(
         .collect();
 
     let total_visual_tokens: usize = slots.iter().map(|s| s.vision_tokens).sum();
-    let visual_ceiling = if cfg.max_ctx_tokens > 0 {
-        (cfg.max_ctx_tokens / 6).max(3_600)
+    let visual_ceiling = if ctx.refold_cfg.max_ctx_tokens > 0 {
+        (ctx.refold_cfg.max_ctx_tokens / 6).max(3_600)
     } else {
         6_000
     };
-    let est_prompt_tokens = estimate_messages_prompt_chars(messages) / 3;
-    let watermark_hit = cfg.max_ctx_tokens > 0
-        && cfg.activate_pct > 0.0
-        && (est_prompt_tokens as f32) >= (cfg.max_ctx_tokens as f32) * cfg.activate_pct;
+    let est_prompt_tokens = (estimate_messages_prompt_chars(messages) + ctx.tools_chars) / 3;
+    let watermark_tokens = sfoltire_core::compute_watermark_tokens(
+        ctx.refold_cfg.max_ctx_tokens,
+        ctx.reserve_output_tokens,
+        ctx.fixed_prefix_tokens,
+        ctx.refold_cfg.activate_pct,
+    );
+    let watermark_hit = ctx.refold_cfg.max_ctx_tokens > 0
+        && ctx.refold_cfg.activate_pct > 0.0
+        && est_prompt_tokens >= watermark_tokens;
     let fold_epoch_open = eligible_indices.len() > keep_recent_visuals
         && (total_visual_tokens > visual_ceiling
-            || eligible_indices.len() >= keep_recent_visuals + cfg.stride.max(2)
+            || eligible_indices.len() >= keep_recent_visuals + ctx.refold_cfg.stride.max(2)
             || watermark_hit);
 
-    let mut saved_total = 0usize;
-    let mut records = Vec::new();
+    let mut mutations = Vec::new();
     let mut new_blocks = Vec::new();
-    let mut newly_committed = Vec::new();
+    let mut seen_new_commits: HashSet<String> = HashSet::new();
 
     for (idx, slot) in slots.iter().enumerate() {
-        if last_real_user_idx == Some(slot.mi) {
+        if ctx.last_real_user_idx == Some(slot.mi) {
             continue;
         }
         let already_committed = committed_mem_ids.contains(&slot.commit_key);
@@ -2644,28 +2951,14 @@ fn fold_historical_visual_parts(
             &slot.sha256_hex[..12],
             slot.mem_id
         );
-        if let Some(parts) = messages
-            .get_mut(slot.mi)
-            .and_then(|m| m.get_mut("content"))
-            .and_then(|c| c.as_array_mut())
-        {
-            if let Some(part) = parts.get_mut(slot.pi) {
-                *part = serde_json::json!({
-                    "type": "text",
-                    "text": stub,
-                });
-            }
-        }
         let orig_equiv_chars = slot.vision_tokens.saturating_mul(3);
         let saved = orig_equiv_chars.saturating_sub(stub.len());
-        saved_total += saved;
-
         let reason = if already_committed {
             "FoldedMonotonic"
         } else {
             "FoldedHistory"
         };
-        records.push(FoldedRecord {
+        let record = FoldedRecord {
             mem_id: slot.mem_id.clone(),
             kind: "media".to_string(),
             path: format!("media/{}", slot.mime),
@@ -2675,10 +2968,12 @@ fn fold_historical_visual_parts(
             reason: reason.to_string(),
             original_chars: orig_equiv_chars,
             saved_chars: saved,
-        });
+        };
 
-        if !already_committed && !newly_committed.contains(&slot.commit_key) {
-            newly_committed.push(slot.commit_key.clone());
+        let mut commit_key = None;
+        let is_new_block = !already_committed && seen_new_commits.insert(slot.commit_key.clone());
+        if is_new_block {
+            commit_key = Some(slot.commit_key.clone());
             let meta_raw = if slot.caption.is_empty() {
                 format!(
                     "media attachment {} ({}, ~{} vision tokens, sha256={})",
@@ -2692,7 +2987,7 @@ fn fold_historical_visual_parts(
             };
             new_blocks.push(NewMemoryBlock {
                 mem_id: slot.mem_id.clone(),
-                project: project.to_string(),
+                project: ctx.project.to_string(),
                 source_kind: "folded".to_string(),
                 path: format!("media/{}", slot.mime),
                 symbol: dims_label,
@@ -2712,12 +3007,24 @@ fn fold_historical_visual_parts(
                 content_sha256: slot.sha256_bytes.clone(),
                 embedding: None,
                 priority: 0.25,
-                session_id: session.map(|s| s.id),
+                session_id: ctx.session.map(|s| s.id),
             });
         }
+
+        mutations.push(VisualMutation {
+            mi: slot.mi,
+            pi: slot.pi,
+            stub,
+            mem_id: slot.mem_id.clone(),
+            is_new_block,
+            is_monotonic: already_committed,
+            saved_chars: saved,
+            record,
+            commit_key,
+        });
     }
 
-    (saved_total, records, new_blocks, newly_committed)
+    (mutations, new_blocks)
 }
 
 fn raw_mem_ids_from_committed(committed: &HashSet<String>, extra: &[String]) -> Vec<String> {
@@ -2944,7 +3251,13 @@ fn compute_occurrence_keys(
         let admission_eligible = cfg.admission_crush_chars > 0
             && inp.content.len() > cfg.admission_crush_chars
             && (inp.kind == BlockKind::Bash
-                || (inp.kind == BlockKind::Tool && inp.content.trim_start().starts_with('[')));
+                || (inp.kind == BlockKind::Tool
+                    && inp.content.trim_start().starts_with('[')
+                    && sfoltire_core::summarize_json_array(
+                        &sfoltire_core::canonicalize_terminal(&inp.content),
+                        cfg.summary_chars,
+                    )
+                    .is_some()));
         if !admission_eligible && inp.content.len() <= budget {
             out.push(None);
             continue;
@@ -4095,6 +4408,130 @@ mod tests {
             .len(),
             2
         );
+    }
+
+    #[test]
+    fn drift_guards_detect_syntax_errors_and_identifier_drift_without_db() {
+        let messages = vec![
+            serde_json::json!({"role": "user", "content": "patch parser"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_edit_1",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": serde_json::json!({
+                            "path": "pkg/loader.py",
+                            "content": "def parse_row(rec):\n    val = rec['date_1']\n    return (val\n"
+                        }).to_string()
+                    }
+                }]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "call_edit_1", "content": "ok"}),
+        ];
+
+        let edits = super::latest_edit_payloads(&messages);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].0.as_deref(), Some("pkg/loader.py"));
+
+        let refs = ["schema: date_01, date_02, active_port = 5433"];
+        let notes = super::evaluate_drift_guards(&edits, &refs);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("syntax") || n.contains("bracket") || n.contains("unclosed")),
+            "expected Python syntax warning in {notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("identifier drift") && n.contains("date_1")),
+            "expected identifier drift warning for date_1 vs date_01 in {notes:?}"
+        );
+    }
+
+    #[test]
+    fn estimate_fixed_prefix_tokens_reads_system_and_tools_without_mutating() {
+        let body = serde_json::json!({
+            "model": "qwen4",
+            "tools": [{"type": "function", "function": {"name": "bash", "description": "x".repeat(900)}}],
+            "messages": [
+                {"role": "system", "content": "y".repeat(600)},
+                {"role": "developer", "content": "z".repeat(300)},
+                {"role": "user", "content": "w".repeat(1200)}
+            ]
+        });
+        let (fixed_tokens, tools_chars) = super::estimate_fixed_prefix_and_tools(&body);
+        assert!(tools_chars >= 900);
+        assert!(fixed_tokens >= 600);
+        assert!(
+            fixed_tokens < 900,
+            "user turn must not be counted as fixed prefix"
+        );
+    }
+
+    #[test]
+    fn apply_prune_plan_skips_new_and_same_turn_duplicate_stubs_on_db_error_while_keeping_monotonic(
+    ) {
+        let mut messages = vec![
+            serde_json::json!({"role": "tool", "content": "OLD_MONOTONIC_RAW"}),
+            serde_json::json!({"role": "tool", "content": "NEW_BLOCK_RAW_0"}),
+            serde_json::json!({"role": "tool", "content": "NEW_BLOCK_RAW_DUP"}),
+        ];
+        let mut new_block_ids = std::collections::HashSet::new();
+        new_block_ids.insert("mem:new0001".to_string());
+
+        let plan = super::PrunePlan {
+            mutations: vec![
+                super::PendingMutation {
+                    slot: super::Slot::Content(0, usize::MAX),
+                    replacement: "[folded:tool -> mem:old0001]".to_string(),
+                    mem_id: Some("mem:old0001".to_string()),
+                    is_new_block: false,
+                    is_monotonic: true,
+                    saved_chars: 10,
+                    record: None,
+                    commit_key: None,
+                },
+                super::PendingMutation {
+                    slot: super::Slot::Content(1, usize::MAX),
+                    replacement: "[folded:tool -> mem:new0001]".to_string(),
+                    mem_id: Some("mem:new0001".to_string()),
+                    is_new_block: true,
+                    is_monotonic: false,
+                    saved_chars: 10,
+                    record: None,
+                    commit_key: Some("mem:new0001".to_string()),
+                },
+                super::PendingMutation {
+                    slot: super::Slot::Content(2, usize::MAX),
+                    replacement: "[folded:tool -> mem:new0001]".to_string(),
+                    mem_id: Some("mem:new0001".to_string()),
+                    is_new_block: false,
+                    is_monotonic: false,
+                    saved_chars: 10,
+                    record: None,
+                    commit_key: Some("mem:new0001#1".to_string()),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (_outcome, newly_committed) =
+            super::apply_prune_plan(&mut messages, &plan, &new_block_ids, false);
+
+        assert_eq!(messages[0]["content"], "[folded:tool -> mem:old0001]");
+        assert_eq!(
+            messages[1]["content"], "NEW_BLOCK_RAW_0",
+            "new block must stay raw on DB error (zero orphan mem_id)"
+        );
+        assert_eq!(
+            messages[2]["content"], "NEW_BLOCK_RAW_DUP",
+            "same-turn duplicate of failed new block must also stay raw"
+        );
+        assert!(newly_committed.is_empty());
     }
 
     #[test]
