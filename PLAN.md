@@ -40,10 +40,13 @@
    - `compute_watermark_tokens(max_ctx, reserve_output, fixed_prefix, pct)` aplicado tanto a `activate_pct` como a `target_low_pct` (contabilizando `system` + `tools` en solo lectura).
    - Extracción modular (`PruneContext`, `TailNotes`, `PrunePlan`), CoT aplanado, *persist-before-mutate* sin clonar `body["messages"]`, y piso `< 8K` bajo watermark cuando `has_recall_tool == false` respetando `committed_mem_ids`.
 
-6. - [ ] **Commit 6** — **Build release, backfill vivo, `EXPLAIN (ANALYZE, BUFFERS)` HNSW y Gate Falsable**
-   - Compilación `cargo build --release --workspace`, backfill completo sobre la KB viva (`~2.6K bloques`), verificación `EXPLAIN (ANALYZE, BUFFERS)` confirmando `Index Scan using idx_memory_block_chunks_embedding`, y corrida del Gate Falsable vía `/p/bench_test4_v2/v1` (`activate: false`):
-     - *Criterio A:* agujas NoLiMa no literales en `TAIL` ascienden a **Top-3 (`#1–#3`)** con párrafo íntegro en snippet (`needle_truncated == False`).
-     - *Criterio B:* consultas parafraseadas por aguja ascienden a **Top-10** (objetivo Top-3).
+6. - [x] **Commit 6** — **Build release, backfill vivo, `EXPLAIN (ANALYZE, BUFFERS)` HNSW y Gate Falsable**
+   - Compilación `cargo build --release --workspace` + migración `003_memory_block_chunks.sql` aplicada en vivo + backfill completo (`legacy_pending = 0`, `null_pending = 0`, `14,145` sub-chunks, `2773s`, `0` errores).
+   - `EXPLAIN (ANALYZE, BUFFERS)` sobre la KB viva confirmando `Index Scan using idx_memory_block_chunks_embedding` en ambas ramas `OR`-free (`ef_search = 200`, `iterative_scan = relaxed_order`): **project-scoped `8.083 ms`** (`shared hit=6786`) y **global `3.420 ms`** (`shared hit=6748`).
+   - Gate Falsable `test4-needle v2` en `TAIL` intacto vía `/p/bench_test4_v2/v1` (`activate: false`, `exclude_session_folds: false`, `admission_crush_chars = 4000`, `folded = 91/91`, `1,261` chunks, `legacy=0/null=0`, `/health` global intacto en `sfoltire` y cleanup verificado en `0` filas):
+     - *End-to-end (`cp A` ~76K raw + `cp B` ~218K raw a 35.8K prompt):* **`literal 2/2`, `nolima 6/6`, `overflow400 = False`**.
+     - *Criterio B (paráfrasis en `TAIL`):* **PASS** — **`#1 / #1 / #1`** (`T15` `#50 → #1` `vec=0.5976`, `T16` `#35 → #1` `vec=0.5622`, `T17` `#1` `vec=0.6675` con `needle_truncated = False`).
+     - *Criterio A (NoLiMa 1-hop puro sin solape léxico en `TAIL`):* **NO alcanzó Top-3** (`T15` `#31` `vec=0.5131`, `T16` `#62` `vec=0.5064`, `T17` `#87` `vec=0.4686`, `fts = None`) — falsación útil: con Harrier 0.6B sobre 1,261 sub-chunks narrativos, el efecto *max-of-chunks* en distractores con múltiples nombres (`vec=0.544–0.576`) supera el salto geográfico implícito 1-hop; además en `chapter_003` (`L32-L35`) una única línea-párrafo `L32` (>600 chars) consumió el presupuesto del snippet antes de `L35` (`needle_truncated = True` en `T15`/`T16`, mientras `T17` `L37-L40` dio `needle_truncated = False`). Quedan ambos puntos registrados para ajuste dirigido.
 
 ---
 
