@@ -2564,17 +2564,41 @@ async fn truth_get(
     Query(q): Query<TruthQuery>,
 ) -> Result<Response, GatewayError> {
     let project_opt = explicit_route_project(&headers, scoped.as_ref())?.or(q.project);
+    let statuses = q.status.as_ref().map(|status| {
+        status
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    });
+    let wants_superseded = statuses.as_ref().is_some_and(|st| {
+        st.iter()
+            .any(|s| s.trim().eq_ignore_ascii_case("SUPERSEDED"))
+    });
+    let effective_include_revoked = q.include_revoked || wants_superseded;
+
     // Subject-scoped lookups keep the original `TruthAnswer` contract; a bare
     // ledger listing (what the UI needs) returns the rows themselves.
     if let Some(subject) = q.subject.as_deref() {
-        let answer: TruthAnswer = gw
+        let mut answer: TruthAnswer = gw
             .truth_with_options(
                 project_opt,
                 subject,
                 q.predicate.as_deref(),
-                q.include_revoked,
+                effective_include_revoked,
             )
             .await?;
+        if let Some(ref st_list) = statuses {
+            let matches_st = |f: &crate::db::models::TruthFact| {
+                st_list
+                    .iter()
+                    .any(|s| f.truth_status.eq_ignore_ascii_case(s))
+            };
+            answer.current = answer.current.filter(matches_st);
+            answer.stale_fact = answer.stale_fact.filter(matches_st);
+            answer.history.retain(matches_st);
+        }
         return Ok(Json(answer).into_response());
     }
 
@@ -2583,21 +2607,13 @@ async fn truth_get(
         _ => gw.active_default_project().await,
     };
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    let statuses = q.status.map(|status| {
-        status
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-    });
     let facts = introspect::list_truth_with_options(
         &gw.pool,
         &project,
         None,
         statuses.as_deref(),
         limit,
-        q.include_revoked,
+        effective_include_revoked,
     )
     .await?;
     Ok(Json(json!({ "project": project, "facts": facts })).into_response())

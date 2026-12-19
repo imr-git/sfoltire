@@ -559,6 +559,8 @@ pub struct Fact {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supersedes_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub depends_on_paths: Option<Vec<String>>,
     #[serde(skip_serializing_if = "is_default_evidence_type")]
     pub evidence_type: String,
@@ -643,6 +645,7 @@ impl From<TruthFact> for Fact {
             value: f.value_json,
             truth_status: f.truth_status,
             supersedes_id: f.supersedes_id,
+            superseded_by: f.superseded_by,
             depends_on_paths: deps,
             evidence_type: f.evidence_type,
             evidence_ref: f.evidence_ref,
@@ -862,7 +865,8 @@ impl SfoltireMcp {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_uppercase);
 
-        let include_revoked = input.include_revoked.unwrap_or(false);
+        let wants_superseded = status_norm.as_deref() == Some("SUPERSEDED");
+        let include_revoked = input.include_revoked.unwrap_or(false) || wants_superseded;
 
         if subject.is_empty() || subject == "*" {
             let limit = input.limit.unwrap_or(10).clamp(1, 100) as i64;

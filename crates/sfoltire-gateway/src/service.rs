@@ -1863,19 +1863,64 @@ fn append_notes_to_last_message(messages: &mut [Value], notes: &[String]) {
     }
 }
 
+fn is_injected_tail_marker_line(block: &str) -> bool {
+    let first_line = block.lines().next().unwrap_or("");
+    if first_line == "Authoritative truth_ledger:" {
+        return true;
+    }
+    if first_line.starts_with("<tried_and_failed>[REGRESSION WARNING:")
+        && first_line.ends_with("</tried_and_failed>")
+    {
+        return true;
+    }
+    if first_line.starts_with("[auto_recall ") && first_line.ends_with("]:") {
+        return true;
+    }
+    const BRACKETED_PREFIXES: &[&str] = &[
+        "[recall_hint:",
+        "[semantic_recall_hint:",
+        "[truth_ledger (",
+        "[syntax_guard (",
+        "[contract_guard:",
+        "[syntax_alert:",
+        "[epoch_tombstone:",
+    ];
+    BRACKETED_PREFIXES
+        .iter()
+        .any(|p| first_line.starts_with(p) && first_line.ends_with(']'))
+}
+
+/// Detect whether `s` already ends with a proxy-injected tail suffix block.
+///
+/// Anchored to column-0 `\n\n<marker>` blocks near the end of `s` (requiring
+/// the exact closing delimiter on that marker line) so reading or grepping
+/// `sfoltire` source files containing literal `"[truth_ledger ("` strings
+/// never falsely suppresses `[REGRESSION WARNING]` or `[syntax_guard]`.
+fn has_injected_tail_marker(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut start = s.len().saturating_sub(4_096);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &s[start..];
+    if start == 0 && is_injected_tail_marker_line(tail) {
+        return true;
+    }
+    for (idx, _) in tail.match_indices("\n\n") {
+        let after = &tail[idx + 2..];
+        if is_injected_tail_marker_line(after) {
+            return true;
+        }
+    }
+    false
+}
+
 fn append_suffix_to_message(msg: &mut Value, suffix: &str) -> bool {
-    let has_marker = |s: &str| {
-        s.contains("[recall_hint:")
-            || s.contains("[semantic_recall_hint:")
-            || s.contains("[truth_ledger (")
-            || s.contains("[auto_recall ")
-            || s.contains("[syntax_guard (")
-            || s.contains("[contract_guard:")
-            || s.contains("[syntax_alert:")
-    };
     match msg.get_mut("content") {
         Some(Value::String(s)) => {
-            if !has_marker(s) {
+            if !has_injected_tail_marker(s) {
                 s.push_str(suffix);
             }
             true
@@ -1887,7 +1932,7 @@ fn append_suffix_to_message(msg: &mut Value, suffix: &str) -> bool {
                     .and_then(|t| t.as_str())
                     .map(str::to_string)
                 {
-                    if !has_marker(&text) {
+                    if !has_injected_tail_marker(&text) {
                         part["text"] = Value::String(format!("{text}{suffix}"));
                     }
                     return true;

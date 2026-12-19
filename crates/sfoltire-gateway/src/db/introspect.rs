@@ -324,9 +324,10 @@ pub async fn list_truth(
 }
 
 /// Truth ledger with optional revoked rows (`include_revoked`).
-/// By default (`include_revoked == false`), enforces `invalidated_at IS NULL`.
-/// When `include_revoked == true`, live rows always sort first and revoked rows
-/// carry an explicit `[REVOKED <ts> | supersedes_id=<id>]` tag.
+/// By default (`include_revoked == false`), enforces `invalidated_at IS NULL`
+/// unless `statuses` explicitly asks for `SUPERSEDED` (which always carries
+/// `invalidated_at IS NOT NULL`). When revoked rows are included, live rows
+/// always sort first and revoked rows carry `[REVOKED <ts> | superseded_by=<id>]`.
 pub async fn list_truth_with_options(
     pool: &PgPool,
     project: &str,
@@ -335,6 +336,11 @@ pub async fn list_truth_with_options(
     limit: i64,
     include_revoked: bool,
 ) -> Result<Vec<TruthFact>, GatewayError> {
+    let explicitly_wants_superseded = statuses.is_some_and(|st| {
+        st.iter()
+            .any(|s| s.trim().eq_ignore_ascii_case("SUPERSEDED"))
+    });
+    let effective_include_revoked = include_revoked || explicitly_wants_superseded;
     let mut rows = sqlx::query_as::<_, TruthFact>(
         r#"
         SELECT id, project, subject, predicate, value_json, truth_status,
@@ -354,13 +360,11 @@ pub async fn list_truth_with_options(
     .bind(subject)
     .bind(statuses)
     .bind(limit)
-    .bind(include_revoked)
+    .bind(effective_include_revoked)
     .fetch_all(pool)
     .await?;
-    if include_revoked {
-        for fact in &mut rows {
-            fact.revoked_tag = crate::db::truth::format_revoked_tag(fact);
-        }
+    if effective_include_revoked {
+        crate::db::truth::annotate_revoked_facts(pool, &mut rows).await?;
     }
     Ok(rows)
 }

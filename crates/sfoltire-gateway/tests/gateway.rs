@@ -271,9 +271,10 @@ async fn truth_ledger_supersedes_falsifies_and_stales(pool: PgPool) {
         f.id == first.id
             && f.truth_status == "SUPERSEDED"
             && f.invalidated_at.is_some()
-            && f.revoked_tag
-                .as_deref()
-                .is_some_and(|t| t.starts_with("[REVOKED ") && t.contains("supersedes_id="))
+            && f.superseded_by == Some(second.id)
+            && f.revoked_tag.as_deref().is_some_and(|t| {
+                t.starts_with("[REVOKED ") && t.contains(&format!("superseded_by={}", second.id))
+            })
     }));
 
     // Live partial index: only one VERIFIED_TRUE may be valid at a time.
@@ -8165,10 +8166,17 @@ async fn bitemporal_revocation_hides_revoked_by_default_and_labels_when_included
     for revoked in &all_list[1..] {
         assert!(revoked.invalidated_at.is_some());
         let tag = revoked.revoked_tag.as_deref().expect("revoked_tag");
-        assert!(tag.starts_with("[REVOKED ") && tag.contains("supersedes_id="));
+        assert!(
+            tag.starts_with("[REVOKED ") && tag.contains(&format!("superseded_by={}", second.id)),
+            "revoked row #{} must carry forward superseded_by={}, got: {tag}",
+            revoked.id,
+            second.id
+        );
+        assert_eq!(revoked.superseded_by, Some(second.id));
     }
 
-    // 3. `GET /v1/truth` respects `include_revoked` (default false vs true).
+    // 3. `GET /v1/truth` respects `include_revoked` (default false vs true) AND
+    //    auto-includes labeled `SUPERSEDED` rows when Web UI / REST filters `status=SUPERSEDED`.
     let app = sfoltire_gateway::proxy::router(gw.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -8185,6 +8193,44 @@ async fn bitemporal_revocation_hides_revoked_by_default_and_labels_when_included
         .await
         .unwrap();
     assert_eq!(body_def["facts"].as_array().unwrap().len(), 1);
+
+    let body_claimed: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/v1/truth?project={proj}&status=CLAIMED"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        body_claimed["facts"].as_array().unwrap().len(),
+        0,
+        "subordinate invalidated CLAIMED must stay hidden under status=CLAIMED"
+    );
+
+    let body_sup: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/v1/truth?project={proj}&status=SUPERSEDED"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sup_facts = body_sup["facts"].as_array().unwrap();
+    assert_eq!(
+        sup_facts.len(),
+        1,
+        "Web UI status=SUPERSEDED filter must return superseded rows without extra flags"
+    );
+    assert_eq!(sup_facts[0]["id"].as_i64(), Some(first.id));
+    assert!(sup_facts[0]["revoked_tag"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("superseded_by={}", second.id)));
 
     let body_all: serde_json::Value = client
         .get(format!(
@@ -8317,8 +8363,10 @@ async fn failed_attempts_records_warns_on_retry_and_resolves_on_exit_zero(pool: 
         "failing test after Edit must record failed_attempt"
     );
 
-    // 2. Agent retries the exact same structural edit (even with different whitespace/comments):
-    //    proxy injects `[REGRESSION WARNING]` into `tail.step`.
+    // 2. Agent retries the exact same structural edit via an ABSOLUTE path
+    //    (`/repo/src/calc.rs` vs `src/calc.rs`), AND the tool message quotes
+    //    source code mentioning `[truth_ledger (` / `[syntax_guard (`:
+    //    proxy must still inject `[REGRESSION WARNING]` into `tail.step`.
     let mut body_retry = serde_json::json!({
         "model": "qwen4",
         "messages": [
@@ -8328,10 +8376,10 @@ async fn failed_attempts_records_warns_on_retry_and_resolves_on_exit_zero(pool: 
                 "type": "function",
                 "function": {
                     "name": "edit_file",
-                    "arguments": "{\"path\":\"./src/calc.rs\",\"old_string\":\"a / b // old\",\"new_string\":\"a / (b + 1) // retry\"}"
+                    "arguments": "{\"path\":\"/repo/src/calc.rs\",\"old_string\":\"a / b // old\",\"new_string\":\"a / (b + 1) // retry\"}"
                 }
             }]},
-            {"role": "tool", "tool_call_id": "e2", "content": "Applied edit to src/calc.rs"}
+            {"role": "tool", "tool_call_id": "e2", "content": "Applied edit to /repo/src/calc.rs (context: s.contains(\"[truth_ledger (\") || s.contains(\"[syntax_guard (\"))"}
         ]
     });
     gw.prune_chat_request_session(&mut body_retry, proj, Some("Try again"), Some(&sess))
@@ -8342,29 +8390,75 @@ async fn failed_attempts_records_warns_on_retry_and_resolves_on_exit_zero(pool: 
         .unwrap();
     assert!(
         last_msg.contains("[REGRESSION WARNING:") && last_msg.contains("<tried_and_failed>"),
-        "retry of failed edit must inject [REGRESSION WARNING] into tail.step, got: {last_msg}"
+        "retry of failed edit must inject [REGRESSION WARNING] even with absolute path and quoted marker text, got: {last_msg}"
     );
 
-    // 3. Subsequent passing test (`exit code: 0`) resolves the failed attempt.
-    let mut body_pass = serde_json::json!({
+    // 2b. Record a second failure on `src/helper.rs`, then run a multi-step fix
+    //     within ONE user turn (`edit /repo/src/calc.rs` -> `edit src/helper.rs`
+    //     -> `cargo test` with mini-swe-agent `<returncode>0</returncode>`).
+    let mut body_fail2 = serde_json::json!({
         "model": "qwen4",
         "messages": [
-            {"role": "user", "content": "Verify fix"},
+            {"role": "user", "content": "Edit helper"},
             {"role": "assistant", "content": "", "tool_calls": [{
-                "id": "e3",
+                "id": "eh1",
                 "type": "function",
                 "function": {
                     "name": "edit_file",
-                    "arguments": "{\"path\":\"src/calc.rs\",\"old_string\":\"a / b\",\"new_string\":\"a.checked_div(b).unwrap_or(0)\"}"
+                    "arguments": "{\"path\":\"src/helper.rs\",\"old_string\":\"x + 1\",\"new_string\":\"x - 1\"}"
                 }
             }]},
-            {"role": "tool", "tool_call_id": "e3", "content": "Applied edit to src/calc.rs"},
+            {"role": "tool", "tool_call_id": "eh1", "content": "Applied edit to src/helper.rs"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "th1",
+                "type": "function",
+                "function": {"name": "bash", "arguments": "{\"cmd\":\"cargo test\"}"}
+            }]},
+            {"role": "tool", "tool_call_id": "th1", "content": "<output>assertion failed</output>\n<returncode>1</returncode>"}
+        ]
+    });
+    gw.prune_chat_request_session(&mut body_fail2, proj, Some("Edit helper"), Some(&sess))
+        .await
+        .unwrap();
+    let unresolved_two: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM failed_attempts WHERE project = $1 AND resolved_at IS NULL",
+    )
+    .bind(proj)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(unresolved_two, 2);
+
+    // 3. Multi-step fix across two assistant steps + `<returncode>0</returncode>`
+    //    resolves BOTH `src/calc.rs` and `src/helper.rs`.
+    let mut body_pass = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            {"role": "user", "content": "Verify multi-file fix"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "e3a",
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "arguments": "{\"path\":\"/repo/src/calc.rs\",\"old_string\":\"a / b\",\"new_string\":\"a.checked_div(b).unwrap_or(0)\"}"
+                }
+            }]},
+            {"role": "tool", "tool_call_id": "e3a", "content": "Applied edit to /repo/src/calc.rs"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "e3b",
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "arguments": "{\"path\":\"./src/helper.rs\",\"old_string\":\"x - 1\",\"new_string\":\"x.saturating_add(1)\"}"
+                }
+            }]},
+            {"role": "tool", "tool_call_id": "e3b", "content": "Applied edit to ./src/helper.rs"},
             {"role": "assistant", "content": "", "tool_calls": [{
                 "id": "t2",
                 "type": "function",
                 "function": {"name": "bash", "arguments": "{\"cmd\":\"cargo test\"}"}
             }]},
-            {"role": "tool", "tool_call_id": "t2", "content": "test result: ok. 12 passed; 0 failed; 0 ignored\nexit code: 0"}
+            {"role": "tool", "tool_call_id": "t2", "content": "<output>all green</output>\n<returncode>0</returncode>"}
         ]
     });
     gw.prune_chat_request_session(&mut body_pass, proj, Some("Verify fix"), Some(&sess))

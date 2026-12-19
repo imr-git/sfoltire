@@ -101,15 +101,152 @@ fn is_code_like_token(tok: &str) -> bool {
     false
 }
 
-fn has_ast_or_path_markers(raw: &str, low: &str) -> bool {
+fn has_file_extension_token(low: &str) -> bool {
     const EXTS: &[&str] = &[
         ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".sql", ".toml", ".yaml", ".yml",
         ".json", ".md", ".sh", ".ps1", ".html", ".css",
     ];
-    if EXTS.iter().any(|ext| low.contains(ext)) {
+    for raw_tok in low.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '?' | '!'
+            )
+        });
+        // Strip trailing line/anchor suffix like `server.rs:120` or `SKILL.md#L10`
+        let base = tok
+            .split([':', '#'])
+            .next()
+            .unwrap_or(tok)
+            .trim_end_matches('.');
+        for ext in EXTS {
+            if let Some(stem) = base.strip_suffix(ext) {
+                if !stem.is_empty()
+                    && stem
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_real_path_slash(raw: &str) -> bool {
+    const PROSE_SLASH_PAIRS: &[&str] = &[
+        "i/o",
+        "and/or",
+        "yes/no",
+        "true/false",
+        "tcp/ip",
+        "ci/cd",
+        "ui/ux",
+        "a/b",
+        "read/write",
+        "client/server",
+        "input/output",
+        "pass/fail",
+        "on/off",
+        "w/o",
+        "n/a",
+        "http/1.1",
+        "http/2",
+        "os/db",
+    ];
+    const COMMON_DIRS: &[&str] = &[
+        "src",
+        "crates",
+        "lib",
+        "app",
+        "pkg",
+        "cmd",
+        "tests",
+        "test",
+        "scripts",
+        "migrations",
+        "docs",
+        "config",
+        "services",
+        "internal",
+        "proxy",
+        "db",
+        "core",
+        "api",
+        "web",
+        "static",
+        "bin",
+        "include",
+    ];
+
+    for raw_tok in raw.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '?' | '!' | '.'
+            )
+        });
+        if !tok.contains('/') {
+            continue;
+        }
+        let low_tok = tok.to_ascii_lowercase();
+        if low_tok.starts_with("http://") || low_tok.starts_with("https://") {
+            continue;
+        }
+        if PROSE_SLASH_PAIRS.contains(&low_tok.as_str()) {
+            continue;
+        }
+        if tok.starts_with("./") || tok.starts_with("../") {
+            return true;
+        }
+        // Leading slash route or Unix path like `/v1/search` or `/etc/hosts`
+        if let Some(rest) = tok.strip_prefix('/') {
+            if rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                return true;
+            }
+        }
+        let segs: Vec<&str> = tok.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() < 2 {
+            continue;
+        }
+        // Ignore pure numeric dates or ratios like `2026/12/19` or `3/5`.
+        if segs.iter().all(|s| s.chars().all(|c| c.is_ascii_digit())) {
+            continue;
+        }
+        let all_valid_path_chars = segs.iter().all(|s| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+        });
+        if !all_valid_path_chars {
+            continue;
+        }
+        if segs.len() >= 3 {
+            return true;
+        }
+        // Exactly 2 segments `a/b`: require directory prefix, underscore/hyphen/dot,
+        // so prose pairs like `model/judge` or `cost/latency` stay conceptual.
+        let a_low = segs[0].to_ascii_lowercase();
+        let b_low = segs[1].to_ascii_lowercase();
+        if COMMON_DIRS.contains(&a_low.as_str())
+            || b_low.contains('.')
+            || a_low.contains('_')
+            || b_low.contains('_')
+            || a_low.contains('-')
+            || b_low.contains('-')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_ast_or_path_markers(raw: &str, low: &str) -> bool {
+    if has_file_extension_token(low) {
         return true;
     }
-    if raw.contains("::") || raw.contains("->") || raw.contains('/') {
+    if raw.contains("::") || raw.contains("->") || has_real_path_slash(raw) {
         return true;
     }
     const KW: &[&str] = &[
@@ -275,6 +412,23 @@ mod tests {
             let gc = route_query(q, BASE);
             assert_eq!(gc.route, QueryRoute::GlobalCount, "query={q}");
             assert!(gc.routing_hint.is_some());
+        }
+    }
+
+    #[test]
+    fn prose_slashes_and_dotted_names_stay_conceptual() {
+        for q in [
+            "How does I/O and TCP/IP throughput behave on 2026/12/19?",
+            "What did Dr.Sharma decide about read/write and/or yes/no policies?",
+            "Explain CI/CD pass/fail rules for client/server setups",
+        ] {
+            let d = route_query(q, BASE);
+            assert_eq!(
+                d.route,
+                QueryRoute::Conceptual,
+                "prose slash/dot query falsely routed to AST: {q} -> {d:?}"
+            );
+            assert!(d.weights[2] > BASE[2]);
         }
     }
 }

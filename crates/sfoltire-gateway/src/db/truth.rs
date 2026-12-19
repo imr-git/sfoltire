@@ -229,16 +229,66 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
     Ok(inserted)
 }
 
-/// Explicit revocation label for rows returned when `include_revoked == true`.
-pub fn format_revoked_tag(fact: &TruthFact) -> Option<String> {
+/// Explicit revocation label for rows returned when revoked rows are included.
+/// `superseded_by` points forward to the newer fact that retired this row
+/// (unlike `fact.supersedes_id`, which points backward to an older row).
+pub fn format_revoked_tag(fact: &TruthFact, superseded_by: Option<i64>) -> Option<String> {
     let ts = fact.invalidated_at?;
-    let sup = fact
-        .supersedes_id
-        .map_or_else(|| "none".to_string(), |id| id.to_string());
+    let sup = superseded_by.map_or_else(|| "none".to_string(), |id| id.to_string());
     Some(format!(
-        "[REVOKED {} | supersedes_id={sup}]",
+        "[REVOKED {} | superseded_by={sup}]",
         ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     ))
+}
+
+/// Resolve forward `superseded_by` pointers and populate `revoked_tag` in one
+/// batched query for any revoked rows (`invalidated_at.is_some()`) in `rows`.
+pub async fn annotate_revoked_facts(
+    pool: &PgPool,
+    rows: &mut [TruthFact],
+) -> Result<(), GatewayError> {
+    let revoked_ids: Vec<i64> = rows
+        .iter()
+        .filter(|r| r.invalidated_at.is_some())
+        .map(|r| r.id)
+        .collect();
+    if revoked_ids.is_empty() {
+        return Ok(());
+    }
+
+    let pairs: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        r#"
+        SELECT f.id,
+               COALESCE(
+                   (SELECT c.id FROM truth_facts c
+                    WHERE c.supersedes_id = f.id
+                    ORDER BY c.id DESC LIMIT 1),
+                   (SELECT a.id FROM truth_facts a
+                    WHERE a.project = f.project
+                      AND a.subject = f.subject
+                      AND a.predicate = f.predicate
+                      AND a.invalidated_at IS NULL
+                      AND a.truth_status IN ('VERIFIED_TRUE', 'FALSIFIED')
+                      AND a.id <> f.id
+                    ORDER BY a.id DESC LIMIT 1)
+               ) AS superseded_by_id
+        FROM truth_facts f
+        WHERE f.id = ANY($1::bigint[])
+        "#,
+    )
+    .bind(&revoked_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let map: std::collections::HashMap<i64, Option<i64>> = pairs.into_iter().collect();
+    for fact in rows.iter_mut() {
+        if fact.invalidated_at.is_some() {
+            let sup_by = map.get(&fact.id).copied().flatten();
+            fact.superseded_by = sup_by;
+            fact.revoked_tag = format_revoked_tag(fact, sup_by);
+        }
+    }
+    Ok(())
 }
 
 /// Current belief plus live history (`invalidated_at IS NULL` by default).
@@ -254,7 +304,7 @@ pub async fn truth_query(
 /// Current belief plus history, filtering `invalidated_at IS NULL` by default.
 /// When `include_revoked == true`, revoked rows are included in `history`
 /// (never promoted to `current`) and explicitly tagged with
-/// `[REVOKED <ts> | supersedes_id=<id>]`.
+/// `[REVOKED <ts> | superseded_by=<id>]`.
 pub async fn truth_query_with_options(
     pool: &PgPool,
     project: &str,
@@ -283,9 +333,7 @@ pub async fn truth_query_with_options(
     .await?;
 
     if include_revoked {
-        for f in &mut rows {
-            f.revoked_tag = format_revoked_tag(f);
-        }
+        annotate_revoked_facts(pool, &mut rows).await?;
     }
 
     let current = rows

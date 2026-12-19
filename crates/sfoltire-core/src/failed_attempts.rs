@@ -23,10 +23,87 @@ pub fn normalize_edit_path(path: Option<&str>) -> String {
         .to_string()
 }
 
-/// Strip `// ...`, `# ...` (not `#!` or `#[`), and `/* ... */` comments and
+fn supports_hash_line_comments(path: Option<&str>) -> bool {
+    let Some(raw) = path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let file_name = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let low_file = file_name.to_ascii_lowercase();
+    if low_file == "makefile" || low_file == "dockerfile" || low_file.starts_with("dockerfile.") {
+        return true;
+    }
+    let Some((_, ext)) = low_file.rsplit_once('.') else {
+        return true;
+    };
+    !matches!(
+        ext,
+        "rs" | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cc"
+            | "cxx"
+            | "cs"
+            | "java"
+            | "go"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "css"
+            | "scss"
+            | "less"
+            | "html"
+            | "htm"
+            | "sql"
+            | "json"
+    )
+}
+
+/// Detect a Rust raw string opening at `bytes[i]` (`r"..."`, `r#"..."#`,
+/// `br"..."`, `br#"..."#`), returning `(prefix_len, num_hashes)` when matched.
+fn detect_rust_raw_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    let len = bytes.len();
+    let r_pos = if bytes[i] == b'r' {
+        if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            return None;
+        }
+        i
+    } else if bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'r' {
+        if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            return None;
+        }
+        i + 1
+    } else {
+        return None;
+    };
+
+    let mut k = r_pos + 1;
+    let mut hashes = 0usize;
+    while k < len && bytes[k] == b'#' {
+        hashes += 1;
+        k += 1;
+    }
+    if k < len && bytes[k] == b'"' {
+        Some((k + 1 - i, hashes))
+    } else {
+        None
+    }
+}
+
+/// Strip `// ...`, `# ...` (for `#`-comment languages, preserving `#!`, `#[`,
+/// Rust `r#"..."#` raw strings, and `r#ident`), and `/* ... */` comments, then
 /// collapse whitespace runs into single spaces so formatting/comment-only edits
 /// produce identical structural fingerprints.
 pub fn strip_comments_and_normalize_tokens(code: &str) -> String {
+    strip_comments_and_normalize_tokens_for_path(None, code)
+}
+
+/// Path-aware variant of [`strip_comments_and_normalize_tokens`].
+pub fn strip_comments_and_normalize_tokens_for_path(path: Option<&str>, code: &str) -> String {
+    let allow_hash_comments = supports_hash_line_comments(path);
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut cleaned = String::with_capacity(len);
@@ -37,29 +114,56 @@ pub fn strip_comments_and_normalize_tokens(code: &str) -> String {
     while i < len {
         let b = bytes[i];
         if in_single {
-            cleaned.push(b as char);
+            let ch = code[i..].chars().next().unwrap();
+            cleaned.push(ch);
             if b == b'\\' && i + 1 < len {
-                cleaned.push(bytes[i + 1] as char);
-                i += 2;
+                let next_ch = code[i + 1..].chars().next().unwrap();
+                cleaned.push(next_ch);
+                i += 1 + next_ch.len_utf8();
                 continue;
             }
             if b == b'\'' {
                 in_single = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         if in_double {
-            cleaned.push(b as char);
+            let ch = code[i..].chars().next().unwrap();
+            cleaned.push(ch);
             if b == b'\\' && i + 1 < len {
-                cleaned.push(bytes[i + 1] as char);
-                i += 2;
+                let next_ch = code[i + 1..].chars().next().unwrap();
+                cleaned.push(next_ch);
+                i += 1 + next_ch.len_utf8();
                 continue;
             }
             if b == b'"' {
                 in_double = false;
             }
-            i += 1;
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // Rust raw string literal `r#"..."#` / `br#"..."#`: copy verbatim until
+        // matching `"###` delimiter so `#"` never corrupts quote tracking.
+        if let Some((open_len, hashes)) = detect_rust_raw_string(bytes, i) {
+            let end_open = i + open_len;
+            cleaned.push_str(&code[i..end_open]);
+            i = end_open;
+            while i < len {
+                if bytes[i] == b'"'
+                    && i + 1 + hashes <= len
+                    && bytes[i + 1..i + 1 + hashes].iter().all(|&h| h == b'#')
+                {
+                    let close_end = i + 1 + hashes;
+                    cleaned.push_str(&code[i..close_end]);
+                    i = close_end;
+                    break;
+                }
+                let ch = code[i..].chars().next().unwrap();
+                cleaned.push(ch);
+                i += ch.len_utf8();
+            }
             continue;
         }
 
@@ -81,8 +185,15 @@ pub fn strip_comments_and_normalize_tokens(code: &str) -> String {
             cleaned.push(' ');
             continue;
         }
-        // Python/Shell `#` line comment (preserve Rust attributes `#[` and shebang `#!`).
-        if b == b'#' && (i + 1 >= len || !matches!(bytes[i + 1], b'[' | b'!')) {
+        // Python/Shell/TOML/YAML `#` line comment (preserve Rust attributes `#[`,
+        // shebang `#!`, Rust raw identifiers `r#type`, and `#` in non-hash languages).
+        let preceded_by_ident =
+            i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if allow_hash_comments
+            && b == b'#'
+            && !preceded_by_ident
+            && (i + 1 >= len || !matches!(bytes[i + 1], b'[' | b'!' | b'"'))
+        {
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -145,13 +256,21 @@ fn looks_like_partial_diff(payload: &str) -> bool {
 }
 
 /// Two-level `Sha256` structural fingerprint (hex):
-/// - Partial diff / patch payloads: hashes `(normalized_path, normalized -lines, normalized +lines)`.
-/// - Full file / code payloads: hashes `(normalized_path, comment- and whitespace-stripped tokens)`.
+/// - Hashes the lowercase file basename (so relative `src/calc.rs` and absolute
+///   `/repo/src/calc.rs` produce the same structural hash, while DB lookup
+///   verifies full segment-suffix path compatibility).
+/// - Partial diff / patch payloads: hashes `(basename, normalized -lines, normalized +lines)`.
+/// - Full file / code payloads: hashes `(basename, comment- and whitespace-stripped tokens)`.
 pub fn structural_fingerprint(path: Option<&str>, payload: &str) -> String {
     let norm_path = normalize_edit_path(path);
+    let basename = norm_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&norm_path)
+        .to_ascii_lowercase();
     let mut hasher = Sha256::new();
-    hasher.update(b"sfoltire:struct:v1\n");
-    hasher.update(norm_path.as_bytes());
+    hasher.update(b"sfoltire:struct:v2\n");
+    hasher.update(basename.as_bytes());
     hasher.update(b"\n");
 
     if looks_like_partial_diff(payload) {
@@ -163,12 +282,12 @@ pub fn structural_fingerprint(path: Option<&str>, payload: &str) -> String {
                 continue;
             }
             if let Some(rest) = line.strip_prefix('-') {
-                let norm = strip_comments_and_normalize_tokens(rest);
+                let norm = strip_comments_and_normalize_tokens_for_path(path, rest);
                 if !norm.is_empty() {
                     minus_lines.push(norm);
                 }
             } else if let Some(rest) = line.strip_prefix('+') {
-                let norm = strip_comments_and_normalize_tokens(rest);
+                let norm = strip_comments_and_normalize_tokens_for_path(path, rest);
                 if !norm.is_empty() {
                     plus_lines.push(norm);
                 }
@@ -186,7 +305,7 @@ pub fn structural_fingerprint(path: Option<&str>, payload: &str) -> String {
         }
     } else {
         hasher.update(b"full\n");
-        let norm = strip_comments_and_normalize_tokens(payload);
+        let norm = strip_comments_and_normalize_tokens_for_path(path, payload);
         hasher.update(norm.as_bytes());
     }
 
@@ -310,12 +429,27 @@ pub fn is_test_or_build_command(cmd: &str) -> bool {
 }
 
 fn parse_exit_code_line(line: &str) -> Option<i32> {
-    let trimmed = line.trim().to_ascii_lowercase();
+    let trimmed = line
+        .trim()
+        .trim_matches(|c: char| matches!(c, '[' | ']'))
+        .to_ascii_lowercase();
+    // `mini-swe-agent` / XML harness exit tag: `<returncode>1</returncode>`
+    if let Some(start) = trimmed.find("<returncode>") {
+        let after = &trimmed[start + "<returncode>".len()..];
+        if let Some(end) = after.find("</returncode>") {
+            if let Ok(code) = after[..end].trim().parse::<i32>() {
+                return Some(code);
+            }
+        }
+    }
     for prefix in [
         "exit code:",
         "exited with code ",
         "exit status:",
         "command exited with code ",
+        "returncode:",
+        "return code:",
+        "process exited with status ",
     ] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             let num = rest
@@ -435,5 +569,28 @@ mod tests {
         assert!(!is_failing_test_output(
             "test result: ok. 42 passed; 0 failed; 0 ignored"
         ));
+        // mini-swe-agent `<returncode>` tags
+        assert!(is_failing_test_output(
+            "<output>some failure</output>\n<returncode>1</returncode>"
+        ));
+        assert!(is_passing_test_output(
+            "<output>done</output>\n<returncode>0</returncode>"
+        ));
+    }
+
+    #[test]
+    fn rust_raw_strings_do_not_corrupt_comment_stripping() {
+        let rs_a = "pub fn q() -> &'static str {\n    // leading comment\n    let sql = r#\"SELECT id FROM truth_facts WHERE tag = '#1'\"#;\n    // trailing comment A\n    sql\n}\n";
+        let rs_b = "pub fn q() -> &'static str {\n    /* different comment */\n    let sql = r#\"SELECT id FROM truth_facts WHERE tag = '#1'\"#;\n    // trailing comment B\n    sql\n}\n";
+        let rs_c = "pub fn q() -> &'static str {\n    let sql = r#\"SELECT id FROM truth_facts WHERE tag = '#2'\"#;\n    sql\n}\n";
+        assert_eq!(
+            structural_fingerprint(Some("src/db/truth.rs"), rs_a),
+            structural_fingerprint(Some("src/db/truth.rs"), rs_b),
+            "Rust raw string r#\"...\"# must not invert quote state and block trailing // stripping"
+        );
+        assert_ne!(
+            structural_fingerprint(Some("src/db/truth.rs"), rs_a),
+            structural_fingerprint(Some("src/db/truth.rs"), rs_c)
+        );
     }
 }

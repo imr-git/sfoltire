@@ -38,16 +38,18 @@ pub async fn record_failed_attempt(
     pool: &PgPool,
     entry: &NewFailedAttempt<'_>,
 ) -> Result<i64, GatewayError> {
-    // Deduplicate identical unresolved `(project, session_id, struct_sha256, error_sig_sha256)`
-    // entries so HTTP retries never insert duplicate rows.
+    // Deduplicate identical unresolved `(project, session_id, path, struct_sha256, error_sig_sha256)`
+    // entries so HTTP retries never insert duplicate rows while distinct paths with
+    // identical basenames stay isolated.
     if let Some(existing_id) = sqlx::query_scalar::<_, i64>(
         r#"
         SELECT id
         FROM failed_attempts
         WHERE project = $1
           AND session_id IS NOT DISTINCT FROM $2
-          AND struct_sha256 = $3
-          AND error_sig_sha256 = $4
+          AND path = $3
+          AND struct_sha256 = $4
+          AND error_sig_sha256 = $5
           AND resolved_at IS NULL
         ORDER BY id DESC
         LIMIT 1
@@ -55,6 +57,7 @@ pub async fn record_failed_attempt(
     )
     .bind(entry.project)
     .bind(entry.session_id)
+    .bind(entry.path)
     .bind(entry.struct_sha256)
     .bind(entry.error_sig_sha256)
     .fetch_optional(pool)
@@ -88,20 +91,38 @@ pub async fn resolve_failed_attempts_for_paths(
     project: &str,
     paths: &[String],
 ) -> Result<u64, GatewayError> {
-    if paths.is_empty() {
+    let clean_paths: Vec<String> = paths
+        .iter()
+        .map(|p| normalize_edit_path(Some(p.as_str())))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if clean_paths.is_empty() {
         return Ok(0);
     }
     let res = sqlx::query(
         r#"
-        UPDATE failed_attempts
+        UPDATE failed_attempts fa
         SET resolved_at = now()
-        WHERE project = $1
-          AND resolved_at IS NULL
-          AND path = ANY($2::text[])
+        WHERE fa.project = $1
+          AND fa.resolved_at IS NULL
+          AND fa.path <> ''
+          AND (
+                fa.path = ANY($2::text[])
+             OR EXISTS (
+                    SELECT 1
+                    FROM unnest($2::text[]) AS cp(p)
+                    WHERE cp.p <> ''
+                      AND (
+                            fa.path = cp.p
+                         OR right(fa.path, length(cp.p) + 1) = '/' || cp.p
+                         OR right(cp.p, length(fa.path) + 1) = '/' || fa.path
+                      )
+                )
+          )
         "#,
     )
     .bind(project)
-    .bind(paths)
+    .bind(&clean_paths)
     .execute(pool)
     .await?;
     Ok(res.rows_affected())
@@ -110,23 +131,33 @@ pub async fn resolve_failed_attempts_for_paths(
 pub async fn find_unresolved_attempt(
     pool: &PgPool,
     project: &str,
+    path: &str,
     struct_sha256: &str,
 ) -> Result<Option<UnresolvedAttemptMatch>, GatewayError> {
+    let clean_path = normalize_edit_path(Some(path));
     let row: Option<(String, String, i64)> = sqlx::query_as(
         r#"
-        SELECT path,
-               error_snippet,
+        SELECT fa.path,
+               fa.error_snippet,
                COUNT(*) OVER ()::bigint AS cnt
-        FROM failed_attempts
-        WHERE project = $1
-          AND struct_sha256 = $2
-          AND resolved_at IS NULL
-        ORDER BY created_at DESC, id DESC
+        FROM failed_attempts fa
+        WHERE fa.project = $1
+          AND fa.struct_sha256 = $2
+          AND fa.resolved_at IS NULL
+          AND (
+                $3::text = ''
+             OR fa.path = ''
+             OR fa.path = $3
+             OR right(fa.path, length($3) + 1) = '/' || $3
+             OR right($3, length(fa.path) + 1) = '/' || fa.path
+          )
+        ORDER BY fa.created_at DESC, fa.id DESC
         LIMIT 1
         "#,
     )
     .bind(project)
     .bind(struct_sha256)
+    .bind(&clean_path)
     .fetch_optional(pool)
     .await?;
     Ok(
@@ -285,19 +316,19 @@ pub async fn observe_proxy_edit_and_test_outcomes(
         return warnings;
     }
 
-    // Only observe active tool-response steps: once a `user` turn follows,
-    // the previous tool wave was already observed and must not be re-recorded.
-    if messages
-        .last()
-        .and_then(|m| m.get("role"))
-        .and_then(Value::as_str)
-        != Some("tool")
-    {
+    // Only observe active tool-response steps (including synthetic `user`
+    // tool-response wrappers used by harnesses like `mini-swe-agent`): once a
+    // real `user` turn follows, the previous tool wave was already observed.
+    let last_idx = messages.len() - 1;
+    let last_role = messages[last_idx].get("role").and_then(Value::as_str);
+    let last_is_tool_wave = last_role == Some("tool")
+        || crate::service::is_synthetic_tool_user_message(messages, last_idx);
+    if !last_is_tool_wave {
         return warnings;
     }
 
     // Locate the trailing tool-call wave (last assistant message with tool_calls
-    // plus any immediately following `role == "tool"` messages).
+    // plus any immediately following tool / synthetic-tool messages).
     let Some(last_asst_idx) = messages
         .iter()
         .rposition(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
@@ -305,14 +336,25 @@ pub async fn observe_proxy_edit_and_test_outcomes(
         return warnings;
     };
 
-    let trailing_tools: HashMap<String, String> = messages[last_asst_idx + 1..]
-        .iter()
-        .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
-        .filter_map(|m| {
-            let id = m.get("tool_call_id").and_then(Value::as_str)?;
-            Some((id.to_string(), tool_msg_text(m)))
-        })
-        .collect();
+    let mut trailing_tools: HashMap<String, String> = HashMap::new();
+    let mut unnamed_tool_outputs: Vec<String> = Vec::new();
+    for (offset, m) in messages[last_asst_idx + 1..].iter().enumerate() {
+        let idx = last_asst_idx + 1 + offset;
+        let role = m.get("role").and_then(Value::as_str);
+        if role == Some("tool") {
+            let text = tool_msg_text(m);
+            if let Some(id) = m.get("tool_call_id").and_then(Value::as_str) {
+                trailing_tools.insert(id.to_string(), text);
+            } else if !text.is_empty() {
+                unnamed_tool_outputs.push(text);
+            }
+        } else if crate::service::is_synthetic_tool_user_message(messages, idx) {
+            let text = tool_msg_text(m);
+            if !text.is_empty() {
+                unnamed_tool_outputs.push(text);
+            }
+        }
+    }
 
     let latest_edits = extract_edit_calls_from_assistant(&messages[last_asst_idx]);
 
@@ -334,8 +376,9 @@ pub async fn observe_proxy_edit_and_test_outcomes(
             }
         }
         // Check if this proposed/applied edit matches an unresolved failed attempt.
-        if seen_warn_fp.insert(edit.fingerprint.clone()) {
-            match find_unresolved_attempt(pool, project, &edit.fingerprint).await {
+        let warn_key = format!("{}|{}", edit.path, edit.fingerprint);
+        if seen_warn_fp.insert(warn_key) {
+            match find_unresolved_attempt(pool, project, &edit.path, &edit.fingerprint).await {
                 Ok(Some(hit)) => {
                     warnings.push(format_regression_warning(
                         if edit.path.is_empty() {
@@ -395,14 +438,23 @@ pub async fn observe_proxy_edit_and_test_outcomes(
                     .unwrap_or_default(),
                 _ => String::new(),
             };
-            // Skip read-only / exploratory shell commands (`ls`, `rg`, `git status`, `cat`).
-            if !cmd_str.is_empty() && !is_test_or_build_command(&cmd_str) {
+            let explicit_test_tool = name.to_ascii_lowercase().contains("test");
+            // Require a recognized test/build runner command on generic shell/exec tools;
+            // skip read-only / exploratory commands (`ls`, `rg`, `git status`, `cat`)
+            // and unparsed empty command strings on generic exec tools.
+            if cmd_str.is_empty() {
+                if !explicit_test_tool {
+                    continue;
+                }
+            } else if !is_test_or_build_command(&cmd_str) {
                 continue;
             }
-            let Some(cid) = call.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(out) = trailing_tools.get(cid) else {
+            let out_opt = call
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|cid| trailing_tools.get(cid))
+                .or_else(|| unnamed_tool_outputs.first());
+            let Some(out) = out_opt else {
                 continue;
             };
             if is_failing_test_output(out) {
@@ -417,29 +469,42 @@ pub async fn observe_proxy_edit_and_test_outcomes(
         return warnings;
     }
 
-    // Find the most recent preceding edit(s) within the same user turn (do not
-    // cross an earlier `user` turn boundary to blame unrelated historical edits).
-    let mut recent_edits = latest_edits;
-    if recent_edits.is_empty() {
-        for m in messages[..last_asst_idx].iter().rev() {
-            match m.get("role").and_then(Value::as_str) {
-                Some("user") => break,
-                Some("assistant") => {
-                    let found = extract_edit_calls_from_assistant(m);
-                    if !found.is_empty() {
-                        recent_edits = found;
-                        break;
+    // Walk backward within the current real `user` turn (ignoring synthetic
+    // tool-user wrappers):
+    // - `latest_edit_wave` captures only the nearest preceding edit wave (blamed on failure).
+    // - `all_turn_edit_paths` collects every edited path in this user turn so a
+    //   multi-step fix (`edit a.rs -> edit b.rs -> cargo test exit 0`) resolves both!
+    let mut all_turn_edit_paths: Vec<String> = latest_edits
+        .iter()
+        .map(|e| e.path.clone())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut latest_edit_wave = latest_edits;
+
+    for (idx, m) in messages[..last_asst_idx].iter().enumerate().rev() {
+        match m.get("role").and_then(Value::as_str) {
+            Some("user") if !crate::service::is_synthetic_tool_user_message(messages, idx) => break,
+            Some("assistant") => {
+                let found = extract_edit_calls_from_assistant(m);
+                if !found.is_empty() {
+                    for e in &found {
+                        if !e.path.is_empty() && !all_turn_edit_paths.contains(&e.path) {
+                            all_turn_edit_paths.push(e.path.clone());
+                        }
+                    }
+                    if latest_edit_wave.is_empty() {
+                        latest_edit_wave = found;
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
 
     if let Some(fail_out) = test_failed_output {
         let err_sig = error_signature_sha256(&fail_out);
         let err_snip = compact_error_snippet(&fail_out, 220);
-        for edit in &recent_edits {
+        for edit in &latest_edit_wave {
             let diff_sum = compact_diff_summary(
                 (!edit.path.is_empty()).then_some(edit.path.as_str()),
                 &edit.payload,
@@ -458,16 +523,10 @@ pub async fn observe_proxy_edit_and_test_outcomes(
                 tracing::warn!(error = %e, "failed to record failed_attempt (non-fatal)");
             }
         }
-    } else if test_passed && !recent_edits.is_empty() {
-        let paths: Vec<String> = recent_edits
-            .iter()
-            .map(|e| e.path.clone())
-            .filter(|p| !p.is_empty())
-            .collect();
-        if !paths.is_empty() {
-            if let Err(e) = resolve_failed_attempts_for_paths(pool, project, &paths).await {
-                tracing::warn!(error = %e, "failed to resolve failed_attempts (non-fatal)");
-            }
+    } else if test_passed && !all_turn_edit_paths.is_empty() {
+        if let Err(e) = resolve_failed_attempts_for_paths(pool, project, &all_turn_edit_paths).await
+        {
+            tracing::warn!(error = %e, "failed to resolve failed_attempts (non-fatal)");
         }
     }
 
