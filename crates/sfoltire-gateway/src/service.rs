@@ -40,12 +40,16 @@ pub struct SearchRequest {
     #[serde(default = "default_true")]
     pub include_ppr: bool,
     /// Strictly omit ephemeral session scratchpad folds (`think`, pathless tool output).
-    #[serde(default)]
+    #[serde(default = "default_exclude_session_folds")]
     pub exclude_session_folds: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_exclude_session_folds() -> bool {
+    crate::db::search::DEFAULT_EXCLUDE_SESSION_FOLDS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1400,7 +1404,15 @@ impl Gateway {
                         .and_then(|v| v.as_str())
                         .and_then(|id| tool_names.get(id))
                         .map(String::as_str)
+                        .or_else(|| message.get("name").and_then(|v| v.as_str()))
                         .unwrap_or("");
+                    // Explicit ReFold bypass on `recall_memory` responses (and
+                    // namespaced MCP variants) to prevent an infinite recall ->
+                    // re-fold loop and duplicate `mem:*` rows in `memory_blocks`.
+                    // Generic wrappers like `codemode` are NOT exempted.
+                    if is_recall_memory_tool_name(name) {
+                        continue;
+                    }
                     tool_kind(name)
                 }
                 _ => BlockKind::Prose,
@@ -1495,8 +1507,13 @@ impl Gateway {
         };
         let mut new_blocks: Vec<NewMemoryBlock> = visual_new_blocks;
         let mut newly_committed: Vec<String> = visual_newly_committed;
+        struct AutoRecallTarget {
+            mem_id: String,
+            inline_raw: Option<String>,
+            chunk_span: Option<(i32, i32)>,
+        }
         let mut recall_hints: Vec<String> = Vec::new();
-        let mut auto_recall_targets: Vec<(String, Option<String>)> = Vec::new();
+        let mut auto_recall_targets: Vec<AutoRecallTarget> = Vec::new();
 
         for (slot_pos, decision) in decisions.iter().enumerate() {
             if decision.reason == FoldReason::KeptRecent {
@@ -1596,12 +1613,13 @@ impl Gateway {
                     if !has_recall_tool
                         && self.config().tail_recall_chars > 0
                         && auto_recall_targets.len() < 2
-                        && !auto_recall_targets
-                            .iter()
-                            .any(|(id, _)| id == &block.mem_id)
+                        && !auto_recall_targets.iter().any(|t| t.mem_id == block.mem_id)
                     {
-                        auto_recall_targets
-                            .push((block.mem_id.clone(), Some(block.raw_content.clone())));
+                        auto_recall_targets.push(AutoRecallTarget {
+                            mem_id: block.mem_id.clone(),
+                            inline_raw: Some(block.raw_content.clone()),
+                            chunk_span: None,
+                        });
                     }
                 }
                 let mut nb = NewMemoryBlock::from_folded(block, project);
@@ -1649,11 +1667,13 @@ impl Gateway {
                         if !has_recall_tool
                             && self.config().tail_recall_chars > 0
                             && auto_recall_targets.len() < 2
-                            && !auto_recall_targets
-                                .iter()
-                                .any(|(seen_id, _)| seen_id == &id)
+                            && !auto_recall_targets.iter().any(|t| t.mem_id == id)
                         {
-                            auto_recall_targets.push((id.clone(), None));
+                            auto_recall_targets.push(AutoRecallTarget {
+                                mem_id: id.clone(),
+                                inline_raw: None,
+                                chunk_span: None,
+                            });
                         }
                     }
                     outcome.folded.push(FoldedRecord {
@@ -1756,28 +1776,37 @@ impl Gateway {
                 .await
                 {
                     let (qvec, _) = crate::embed::to_storage_halfvec(&vec);
-                    if let Ok(matches) = store::semantic_match_session_blocks(
+                    let family = crate::embed::EmbedModelFamily::from_model_id(
+                        &client.resolved_model_name(),
+                    );
+                    if let Ok(raw_matches) = store::semantic_match_session_blocks(
                         &self.pool,
                         &raw_session_mem_ids,
                         &qvec,
-                        0.58,
-                        2,
                     )
                     .await
                     {
-                        for (mem_id, path, sim) in matches {
+                        let matches = filter_session_semantic_matches(
+                            raw_matches,
+                            family,
+                            active_cfg.semantic_recall_min_sim,
+                            2,
+                        );
+                        for m in matches {
                             let tool_suffix = if has_recall_tool {
                                 "; call recall_memory if full detail is needed"
                             } else {
                                 ""
                             };
-                            let hint = if path.is_empty() {
+                            let hint = if m.path.is_empty() {
                                 format!(
-                                    "[semantic_recall_hint: relevant folded block -> {mem_id} (sim={sim:.2}{tool_suffix})]"
+                                    "[semantic_recall_hint: relevant folded block -> {} (sim={:.2}{tool_suffix})]",
+                                    m.mem_id, m.sim
                                 )
                             } else {
                                 format!(
-                                    "[semantic_recall_hint: relevant folded ({path}) -> {mem_id} (sim={sim:.2}{tool_suffix})]"
+                                    "[semantic_recall_hint: relevant folded ({}) -> {} (sim={:.2}{tool_suffix})]",
+                                    m.path, m.mem_id, m.sim
                                 )
                             };
                             if !recall_hints.contains(&hint) {
@@ -1786,9 +1815,13 @@ impl Gateway {
                             if !has_recall_tool
                                 && active_cfg.tail_recall_chars > 0
                                 && auto_recall_targets.len() < 2
-                                && !auto_recall_targets.iter().any(|(id, _)| id == &mem_id)
+                                && !auto_recall_targets.iter().any(|t| t.mem_id == m.mem_id)
                             {
-                                auto_recall_targets.push((mem_id, None));
+                                auto_recall_targets.push(AutoRecallTarget {
+                                    mem_id: m.mem_id,
+                                    inline_raw: None,
+                                    chunk_span: Some((m.chunk_line_start, m.chunk_line_end)),
+                                });
                             }
                         }
                     }
@@ -1833,17 +1866,28 @@ impl Gateway {
                 active_cfg.tail_recall_chars
             };
             let per_block = (effective_budget / auto_recall_targets.len().max(1)).max(400);
-            for (mem_id, inline_raw) in auto_recall_targets {
-                let raw_opt = match inline_raw {
-                    Some(raw) => Some(raw),
+            for AutoRecallTarget {
+                mem_id,
+                inline_raw,
+                chunk_span,
+            } in auto_recall_targets
+            {
+                let raw_and_base = match inline_raw {
+                    Some(raw) => Some((raw, 1i32)),
                     None => store::get_memory_block(&self.pool, &mem_id)
                         .await
                         .ok()
                         .flatten()
-                        .map(|b| b.raw_content),
+                        .map(|b| (b.raw_content, b.line_start.max(1))),
                 };
-                if let Some(raw) = raw_opt {
-                    let excerpt = extract_relevant_snippet(&raw, query_text, per_block);
+                if let Some((raw, base_line)) = raw_and_base {
+                    let rel_span = chunk_span.map(|(ls, le)| {
+                        let r_start = (ls - base_line + 1).max(1) as usize;
+                        let r_end = (le - base_line + 1).max(r_start as i32) as usize;
+                        (r_start, r_end)
+                    });
+                    let excerpt =
+                        extract_relevant_snippet_with_span(&raw, query_text, per_block, rel_span);
                     if !excerpt.is_empty() {
                         user_tail_notes.push(format!("[auto_recall {mem_id}]:\n{excerpt}"));
                     }
@@ -2769,6 +2813,108 @@ pub fn merge_folded_records(existing: Option<&Value>, incoming: &[FoldedRecord])
     serde_json::to_value(merged).ok()
 }
 
+/// Returns true when `name` refers to `recall_memory` or one of its namespaced
+/// MCP variants (`mcp__sfoltire__recall_memory`, `sfoltire_recall_memory`,
+/// `sfoltire-recall-memory`, `sfoltire.recall_memory`, etc.). Generic wrappers
+/// like `codemode` intentionally return `false`.
+pub(crate) fn is_recall_memory_tool_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "recall_memory" || lower == "recall-memory" {
+        return true;
+    }
+    for sep in ["__", "_", "-", ".", "/", ":"] {
+        if lower.ends_with(&format!("{sep}recall_memory"))
+            || lower.ends_with(&format!("{sep}recall-memory"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Calibrate Rama B session semantic recall over distinct collapsed `block_id`
+/// matches (`max-chunk` already collapsed per block by SQL).
+///
+/// Thresholds by `EmbedModelFamily`:
+/// * `InstructQueryOnly`: `0.46` with `n >= 4` + `sim >= median + 0.06`, else `0.48` (`n < 4`).
+/// * `NomicAsymmetric` / `E5Asymmetric`: `0.52` with `n >= 4` + `sim >= median + 0.06`, else `0.54` (`n < 4`).
+/// * `Symmetric`: `0.58`.
+/// * Explicit `override_min_sim` (`SFOLTIRE_SEMANTIC_RECALL_MIN_SIM`): overrides the family gate directly.
+pub(crate) fn filter_session_semantic_matches(
+    candidates: Vec<store::SessionSemanticMatch>,
+    family: crate::embed::EmbedModelFamily,
+    override_min_sim: Option<f64>,
+    limit: usize,
+) -> Vec<store::SessionSemanticMatch> {
+    let session_blocks = candidates.len();
+    if session_blocks == 0 || limit == 0 {
+        tracing::debug!(
+            session_blocks,
+            top1 = 0.0f64,
+            median = 0.0f64,
+            min_floor = override_min_sim.unwrap_or(0.0),
+            accepted = 0usize,
+            family = family.as_str(),
+            "session semantic recall gate evaluated"
+        );
+        return Vec::new();
+    }
+
+    let mut sims: Vec<f64> = candidates.iter().map(|c| c.sim).collect();
+    sims.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = if session_blocks % 2 == 1 {
+        sims[session_blocks / 2]
+    } else {
+        (sims[session_blocks / 2 - 1] + sims[session_blocks / 2]) / 2.0
+    };
+    let top1 = candidates[0].sim;
+
+    let (min_floor, require_margin) = if let Some(ov) = override_min_sim.filter(|v| v.is_finite()) {
+        (ov.clamp(0.0, 1.0), false)
+    } else {
+        match family {
+            crate::embed::EmbedModelFamily::InstructQueryOnly => {
+                if session_blocks >= 4 {
+                    (0.46, true)
+                } else {
+                    (0.48, false)
+                }
+            }
+            crate::embed::EmbedModelFamily::NomicAsymmetric
+            | crate::embed::EmbedModelFamily::E5Asymmetric => {
+                if session_blocks >= 4 {
+                    (0.52, true)
+                } else {
+                    (0.54, false)
+                }
+            }
+            crate::embed::EmbedModelFamily::Symmetric => (0.58, false),
+        }
+    };
+
+    const RELATIVE_MARGIN: f64 = 0.06;
+    let accepted: Vec<store::SessionSemanticMatch> = candidates
+        .into_iter()
+        .filter(|c| c.sim >= min_floor && (!require_margin || c.sim >= median + RELATIVE_MARGIN))
+        .take(limit)
+        .collect();
+
+    tracing::debug!(
+        session_blocks,
+        top1,
+        median,
+        min_floor,
+        accepted = accepted.len(),
+        family = family.as_str(),
+        "session semantic recall gate evaluated"
+    );
+    accepted
+}
+
 fn body_has_recall_tool(body: &Value) -> bool {
     let Some(tools) = body.get("tools").and_then(|t| t.as_array()) else {
         return false;
@@ -2899,6 +3045,7 @@ fn extract_query_terms_utf8(query: &str) -> Vec<String> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn extract_relevant_snippet(raw: &str, query: &str, max_chars: usize) -> String {
     extract_relevant_snippet_with_span(raw, query, max_chars, None)
 }
@@ -3814,6 +3961,139 @@ mod tests {
         assert!(
             snip.contains("Yuki lives next to the European Central Bank"),
             "tail span must survive stopwords and fts==0: {snip}"
+        );
+    }
+
+    #[test]
+    fn recall_memory_tool_name_matches_variants_and_excludes_codemode() {
+        for matched in [
+            "recall_memory",
+            "recall-memory",
+            "mcp__sfoltire__recall_memory",
+            "sfoltire_recall_memory",
+            "sfoltire-recall-memory",
+            "sfoltire.recall_memory",
+            "SFOLTIRE:RECALL_MEMORY",
+        ] {
+            assert!(
+                super::is_recall_memory_tool_name(matched),
+                "expected recall_memory match for {matched}"
+            );
+        }
+        for excluded in [
+            "",
+            "codemode",
+            "bash",
+            "read_file",
+            "search_hybrid",
+            "recall",
+        ] {
+            assert!(
+                !super::is_recall_memory_tool_name(excluded),
+                "must NOT exempt {excluded}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_semantic_gate_calibrates_by_family_median_and_override() {
+        use crate::db::store::SessionSemanticMatch;
+        use crate::embed::EmbedModelFamily;
+
+        let mk = |id: &str, sim: f64| SessionSemanticMatch {
+            mem_id: id.to_string(),
+            path: format!("{id}.txt"),
+            sim,
+            chunk_line_start: 10,
+            chunk_line_end: 20,
+        };
+
+        // InstructQueryOnly with n >= 4: 0.46 floor + median + 0.06 margin.
+        let spike = vec![
+            mk("m1", 0.50),
+            mk("m2", 0.35),
+            mk("m3", 0.34),
+            mk("m4", 0.33),
+            mk("m5", 0.32),
+        ];
+        let kept = super::filter_session_semantic_matches(
+            spike,
+            EmbedModelFamily::InstructQueryOnly,
+            None,
+            2,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].mem_id, "m1");
+
+        // Flat noise above 0.46 fails median + 0.06 margin when n >= 4.
+        let flat = vec![
+            mk("m1", 0.49),
+            mk("m2", 0.48),
+            mk("m3", 0.47),
+            mk("m4", 0.46),
+            mk("m5", 0.45),
+        ];
+        assert!(super::filter_session_semantic_matches(
+            flat,
+            EmbedModelFamily::InstructQueryOnly,
+            None,
+            2,
+        )
+        .is_empty());
+
+        // InstructQueryOnly with n < 4 uses 0.48 floor without margin.
+        assert!(super::filter_session_semantic_matches(
+            vec![mk("m1", 0.47), mk("m2", 0.30), mk("m3", 0.25)],
+            EmbedModelFamily::InstructQueryOnly,
+            None,
+            2,
+        )
+        .is_empty());
+        assert_eq!(
+            super::filter_session_semantic_matches(
+                vec![mk("m1", 0.49), mk("m2", 0.30), mk("m3", 0.25)],
+                EmbedModelFamily::InstructQueryOnly,
+                None,
+                2,
+            )
+            .len(),
+            1
+        );
+
+        // Asymmetric (0.52 / 0.54) and Symmetric (0.58).
+        assert_eq!(
+            super::filter_session_semantic_matches(
+                vec![
+                    mk("m1", 0.53),
+                    mk("m2", 0.38),
+                    mk("m3", 0.37),
+                    mk("m4", 0.36),
+                ],
+                EmbedModelFamily::NomicAsymmetric,
+                None,
+                2,
+            )
+            .len(),
+            1
+        );
+        assert!(super::filter_session_semantic_matches(
+            vec![mk("m1", 0.56), mk("m2", 0.30)],
+            EmbedModelFamily::Symmetric,
+            None,
+            2,
+        )
+        .is_empty());
+
+        // Explicit SFOLTIRE_SEMANTIC_RECALL_MIN_SIM override wins directly.
+        assert_eq!(
+            super::filter_session_semantic_matches(
+                vec![mk("m1", 0.42), mk("m2", 0.41)],
+                EmbedModelFamily::Symmetric,
+                Some(0.41),
+                2,
+            )
+            .len(),
+            2
         );
     }
 

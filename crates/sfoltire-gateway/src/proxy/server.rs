@@ -754,7 +754,7 @@ async fn search_diagnostics(gw: &Gateway) -> (bool, Value) {
         source_kinds: None,
         path_prefix: None,
         include_ppr: true,
-        exclude_session_folds: false,
+        exclude_session_folds: crate::db::search::DEFAULT_EXCLUDE_SESSION_FOLDS,
     };
     match gw.search_timed(request).await {
         Ok((hits, timings)) => (

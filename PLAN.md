@@ -26,13 +26,13 @@
    - `memory_blocks.embedding` mantenido como shim de centroide L2-normalizado de compatibilidad; `upsert_memory_blocks` idempotente (`IS DISTINCT FROM` sobre `content_sha256`); reemplazo transaccional `DELETE` + `INSERT UNNEST`; invalidación atómica en `sync_embed_space_signature`; limpieza explícita en `clear_project`, `delete_project_cascade` y `reset_all_tables`; backfill reanudable en batches HTTP (`16–32` bloques por lote vía `embed_documents`) respetando `embed_defer_secs`.
 
 3. - [x] **Commit 3** — **Retrieval HNSW max-chunk en CTE de 2 etapas y snippets guiados por span**
-   - CTE de 2 etapas sobre `memory_block_chunks` sin `DISTINCT ON` dentro del scan HNSW interno (`ORDER BY c.embedding <=> $2::halfvec ASC LIMIT $chunk_limit` → `DISTINCT ON (block_id)` → `ORDER BY score DESC LIMIT $cand`), con `chunk_limit = (cand * 4).clamp((top_k * 16).max(64), 1000)`, `SET LOCAL hnsw.ef_search = LEAST(1000, GREATEST(64, cfg.hnsw_ef_search, chunk_limit))` y `SET LOCAL hnsw.iterative_scan = relaxed_order`.
+   - CTE de 2 etapas sobre `memory_block_chunks` sin `DISTINCT ON` dentro del scan HNSW interno (`ORDER BY c.embedding <=> $2::halfvec ASC LIMIT $chunk_limit` → `DISTINCT ON (block_id)` → `ORDER BY score DESC LIMIT $cand`), con `chunk_limit = (cand * 4).max(top_k * 16).clamp(64, 1000)`, `SET LOCAL hnsw.ef_search = LEAST(1000, GREATEST(64, cfg.hnsw_ef_search, chunk_limit))` y `SET LOCAL hnsw.iterative_scan = relaxed_order`.
    - **Dos ramas SQL explícitas sin `OR`** para preservar el `Index Scan` HNSW:
      - *Rama global (`project == "*"`):* consulta sin predicado `WHERE c.project`, escaneando el índice HNSW directamente.
      - *Rama acotada a proyecto (`project != "*"`):* consulta con `WHERE c.project = $1` directo (jamás `WHERE ($1 = '*' OR c.project = $1)`).
    - Fallback FTS disyuntivo para consultas naturales multi-término parafraseadas + `extract_relevant_snippet_with_span` guiado por `(line_start, line_end)` del sub-chunk ganador y filtro de stopwords.
 
-4. - [ ] **Commit 4** — **Calibración de Rama B por familia, default MCP `exclude_session_folds: false` y bypass `recall_memory`**
+4. - [x] **Commit 4** — **Calibración de Rama B por familia, default MCP `exclude_session_folds: false` y bypass `recall_memory`**
    - Umbrales de sesión por `EmbedModelFamily` (`InstructQueryOnly`: `0.46` con `n >= 4` + `sim >= median + 0.06`, `0.48` con `n < 4`; `Asymmetric`: `0.52`/`0.54`; `Symmetric`: `0.58`), override `SFOLTIRE_SEMANTIC_RECALL_MIN_SIM` y `tracing::debug!`.
    - Constante compartida `DEFAULT_EXCLUDE_SESSION_FOLDS = false` para unificar MCP y REST en `search_hybrid` (excluyendo solo `think` salvo pedido explícito), exposición del span ganador (`chunk_line_start`/`chunk_line_end` o `line_start`/`line_end`) en la respuesta MCP `search_hybrid`, test de regresión garantizando paridad de defaults entre MCP y REST, y bypass explícito de ReFold sobre salidas de `recall_memory`.
 

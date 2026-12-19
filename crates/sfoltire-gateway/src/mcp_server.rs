@@ -306,7 +306,9 @@ pub struct SearchInput {
     #[schemars(description = "Include graph PPR (default true)")]
     pub include_ppr: Option<bool>,
     #[serde(default)]
-    #[schemars(description = "Omit ephemeral session scratchpad folds (think/tool)")]
+    #[schemars(
+        description = "Default false (keeps read/tool/bash/prose/folded session blocks visible; `think` is omitted unless explicitly requested in `source_kinds`). Set true to hide all ephemeral session folds."
+    )]
     pub exclude_session_folds: Option<bool>,
 }
 
@@ -474,6 +476,10 @@ pub struct Hit {
     pub line_start: i32,
     #[serde(skip_serializing_if = "is_zero_i32")]
     pub line_end: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_line_start: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_line_end: Option<i32>,
     pub score: f64,
     pub signals: SignalsOut,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -599,6 +605,8 @@ impl From<SearchHit> for Hit {
             symbol: hit.symbol,
             line_start: hit.line_start,
             line_end: hit.line_end,
+            chunk_line_start: hit.chunk_line_start,
+            chunk_line_end: hit.chunk_line_end,
             score: round4(hit.score),
             signals: SignalsOut {
                 fts: round4_opt(hit.signals.fts),
@@ -730,19 +738,10 @@ impl SfoltireMcp {
         })
     }
 
-    #[tool(
-        description = "4-leg hybrid RAG search (FTS english+simple + trigram + dense vector + graph PPR). Penalizes STALE/SUPERSEDED blocks and surfaces VERIFIED_TRUE facts.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn search_hybrid(
+    pub async fn execute_search_hybrid(
         &self,
-        Parameters(input): Parameters<SearchInput>,
-    ) -> Result<CallToolResult, ErrorData> {
+        input: SearchInput,
+    ) -> Result<SearchOutput, crate::error::GatewayError> {
         let project = match input.project.clone() {
             Some(p) if !p.trim().is_empty() => p,
             _ => self.gateway.active_default_project().await,
@@ -757,16 +756,34 @@ impl SfoltireMcp {
                 source_kinds: input.source_kinds,
                 path_prefix: input.path_prefix,
                 include_ppr: input.include_ppr.unwrap_or(true),
-                exclude_session_folds: input.exclude_session_folds.unwrap_or(true),
+                exclude_session_folds: input
+                    .exclude_session_folds
+                    .unwrap_or(crate::db::search::DEFAULT_EXCLUDE_SESSION_FOLDS),
             })
-            .await
-            .map_err(internal)?;
-        json_result(&SearchOutput {
+            .await?;
+        Ok(SearchOutput {
             project,
             count: hits.len(),
             hits: hits.into_iter().map(Hit::from).collect(),
             truth_facts: facts.into_iter().map(Fact::from).collect(),
         })
+    }
+
+    #[tool(
+        description = "4-leg hybrid RAG search (FTS english+simple + trigram + dense vector + graph PPR). Penalizes STALE/SUPERSEDED blocks and surfaces VERIFIED_TRUE facts.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn search_hybrid(
+        &self,
+        Parameters(input): Parameters<SearchInput>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let output = self.execute_search_hybrid(input).await.map_err(internal)?;
+        json_result(&output)
     }
 
     #[tool(

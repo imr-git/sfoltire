@@ -28,6 +28,14 @@ use sfoltire_core::graph::{personalized_pagerank, CodeGraph, PprConfig};
 use crate::db::models::{Candidate, MemoryBlock, SearchHit, Signals, TruthFact};
 use crate::error::GatewayError;
 
+/// Shared default for `exclude_session_folds` across MCP `search_hybrid`,
+/// REST `/v1/search`, and `SearchParams::default()`.
+///
+/// With `false`, `read`/`tool`/`bash`/`prose`/`folded` session blocks stay
+/// searchable while `think` scratchpads remain omitted unless `source_kinds`
+/// explicitly requests `"think"`.
+pub const DEFAULT_EXCLUDE_SESSION_FOLDS: bool = false;
+
 #[derive(Debug, Clone)]
 pub struct SearchParams {
     pub project: String,
@@ -62,7 +70,7 @@ impl Default for SearchParams {
             hnsw_ef_search: 100,
             trgm_threshold: 0.15,
             include_ppr: true,
-            exclude_session_folds: false,
+            exclude_session_folds: DEFAULT_EXCLUDE_SESSION_FOLDS,
         }
     }
 }
@@ -693,6 +701,13 @@ pub async fn hybrid_search_with_truth(
             if !prefix.is_empty() && !block.path.starts_with(prefix) {
                 continue;
             }
+        }
+        let explicitly_wants_think = params
+            .source_kinds
+            .as_ref()
+            .is_some_and(|kinds| kinds.iter().any(|k| k == "think"));
+        if block.source_kind == "think" && !explicitly_wants_think {
+            continue;
         }
         let is_ephemeral_session_fold = block.session_id.is_some()
             || block.source_kind == "think"

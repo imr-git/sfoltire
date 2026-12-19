@@ -149,6 +149,9 @@ pub struct Config {
     /// Maximum pixel edge (`width` or `height`) for incoming `data:image/...` parts
     /// (`0` disables downscaling; non-zero downscales 4K/oversized captures deterministically).
     pub max_image_edge: u32,
+    /// Optional explicit cosine similarity floor overriding the embedder-family
+    /// calibrated gate for Rama B session semantic recall (`SFOLTIRE_SEMANTIC_RECALL_MIN_SIM`).
+    pub semantic_recall_min_sim: Option<f64>,
 }
 
 impl Default for Config {
@@ -205,6 +208,7 @@ impl Default for Config {
             keep_recent_visuals: 6,
             max_video_tokens: 3_600,
             max_image_edge: 1_536,
+            semantic_recall_min_sim: None,
         }
     }
 }
@@ -392,6 +396,15 @@ impl Config {
         if let Ok(v) = std::env::var("SFOLTIRE_MAX_IMAGE_EDGE") {
             let edge = parse_env::<u32>("SFOLTIRE_MAX_IMAGE_EDGE", &v)?;
             cfg.max_image_edge = if edge == 0 { 0 } else { edge.clamp(256, 4096) };
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_SEMANTIC_RECALL_MIN_SIM") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                let parsed = parse_env::<f64>("SFOLTIRE_SEMANTIC_RECALL_MIN_SIM", trimmed)?;
+                if parsed.is_finite() {
+                    cfg.semantic_recall_min_sim = Some(parsed.clamp(0.0, 1.0));
+                }
+            }
         }
         if let Ok(v) = std::env::var("SFOLTIRE_LOG") {
             // handled by main via tracing-subscriber; kept for completeness

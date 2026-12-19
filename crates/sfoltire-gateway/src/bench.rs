@@ -192,7 +192,7 @@ pub async fn run(gateway: &Gateway, opts: &BenchOptions) -> Result<BenchReport, 
                 hnsw_ef_search: gateway.config().hnsw_ef_search,
                 trgm_threshold: gateway.config().trgm_threshold,
                 include_ppr: true,
-                exclude_session_folds: false,
+                exclude_session_folds: crate::db::search::DEFAULT_EXCLUDE_SESSION_FOLDS,
             };
             hybrid_search(pool, &params, Some(&query_vec))
                 .await

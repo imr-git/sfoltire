@@ -3317,21 +3317,34 @@ async fn session_isolation_and_global_cross_kb_search(pool: PgPool) {
     );
     let mut session_fold = block(
         "kb-alpha",
-        "think",
+        "tool",
         "",
         "turn3",
-        "voxel_pagoda_lantern temporary reasoning scratchpad from turn 3",
-        Some(vector_for("voxel_pagoda_lantern think")),
+        "voxel_pagoda_lantern temporary tool output from turn 3",
+        Some(vector_for("voxel_pagoda_lantern tool")),
     );
     session_fold.session_id = Some(sess.id);
+    let mut think_fold = block(
+        "kb-alpha",
+        "think",
+        "",
+        "turn3_think",
+        "voxel_pagoda_lantern internal reasoning monologue",
+        Some(vector_for("voxel_pagoda_lantern think")),
+    );
+    think_fold.session_id = Some(sess.id);
 
     let alpha_id = corpus_alpha.mem_id.clone();
     let beta_id = corpus_beta.mem_id.clone();
     let fold_id = session_fold.mem_id.clone();
+    let think_id = think_fold.mem_id.clone();
 
-    store::upsert_memory_blocks(&pool, &[corpus_alpha, corpus_beta, session_fold])
-        .await
-        .unwrap();
+    store::upsert_memory_blocks(
+        &pool,
+        &[corpus_alpha, corpus_beta, session_fold, think_fold],
+    )
+    .await
+    .unwrap();
 
     let clean_hits = gw
         .search(SearchRequest {
@@ -3367,7 +3380,11 @@ async fn session_isolation_and_global_cross_kb_search(pool: PgPool) {
     let all_alpha_ids: HashSet<String> = all_alpha_hits.iter().map(|h| h.mem_id.clone()).collect();
     assert!(
         all_alpha_ids.contains(&fold_id),
-        "session-stamped fold should appear when exclude_session_folds=false"
+        "session-stamped tool fold should appear when exclude_session_folds=false"
+    );
+    assert!(
+        !all_alpha_ids.contains(&think_id),
+        "think fold must remain excluded by default unless source_kinds explicitly asks for think"
     );
 
     let global_hits = gw
@@ -6842,5 +6859,494 @@ async fn hnsw_two_stage_cte_uses_index_scan_at_scale(pool: PgPool) {
     assert!(
         global_text.contains("Index Scan using idx_memory_block_chunks_embedding"),
         "global 2-stage CTE did not use HNSW Index Scan:\n{global_text}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn mcp_and_rest_search_defaults_parity_and_chunk_span_exposure(pool: PgPool) {
+    let project = "parity-proj";
+    let sess = store::create_session(&pool, project, "qwen4")
+        .await
+        .unwrap();
+
+    let canonical = block(
+        project,
+        "read",
+        "src/router.rs",
+        "dispatch_req",
+        "pub fn dispatch_req() { /* aurora_beacon_9000 canonical handler */ }",
+        Some(vector_for("aurora_beacon_9000 canonical")),
+    );
+    let mut session_tool = block(
+        project,
+        "tool",
+        "logs/session_dump.txt",
+        "",
+        &format!(
+            "{}Line target: aurora_beacon_9000 observed in tail segment.\n",
+            "Routine neutral log entry line for padding.\n".repeat(40)
+        ),
+        None,
+    );
+    session_tool.session_id = Some(sess.id);
+    let mut think_blk = block(
+        project,
+        "think",
+        "",
+        "",
+        "Thinking privately about aurora_beacon_9000 before answering.",
+        Some(vector_for("aurora_beacon_9000 think")),
+    );
+    think_blk.session_id = Some(sess.id);
+
+    store::upsert_memory_blocks(
+        &pool,
+        &[canonical.clone(), session_tool.clone(), think_blk.clone()],
+    )
+    .await
+    .unwrap();
+
+    // Index multi-chunk embeddings for `session_tool` with a known query vector on its tail chunk.
+    let q_vec = vector_for("aurora_beacon_9000 query");
+    let prep = sfoltire_gateway::chunking::chunk_new_block(&session_tool);
+    assert!(prep.len() >= 3);
+    let mut tail_span = (0i32, 0i32);
+    let chunks: Vec<EncodedChunk> = prep
+        .into_iter()
+        .map(|c| {
+            let emb = if c.embed_text.contains("aurora_beacon_9000") {
+                tail_span = (c.line_start, c.line_end);
+                q_vec.clone()
+            } else {
+                vector_for(&format!("pad-{}", c.chunk_idx))
+            };
+            EncodedChunk {
+                chunk_idx: c.chunk_idx,
+                line_start: c.line_start,
+                line_end: c.line_end,
+                chunk_chars: c.chunk_chars,
+                embedding: emb,
+            }
+        })
+        .collect();
+    assert!(tail_span.0 > 10);
+    store::replace_block_chunks_and_centroids(
+        &pool,
+        &[EncodedBlockChunks {
+            mem_id: session_tool.mem_id.clone(),
+            project: project.to_string(),
+            centroid: q_vec.clone(),
+            raw_dim: 1024,
+            chunks,
+        }],
+    )
+    .await
+    .unwrap();
+
+    // Wiremock embedder returning `q_vec` so both REST and MCP exercise the vector leg too.
+    let mock_embed = MockServer::start().await;
+    let q_floats: Vec<f32> = q_vec.as_slice().iter().map(|x| x.to_f32()).collect();
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "index": 0, "embedding": q_floats }]
+        })))
+        .mount(&mock_embed)
+        .await;
+
+    let cfg = Config {
+        project: project.to_string(),
+        embed_enabled: true,
+        embed_url: format!("{}/v1", mock_embed.uri()),
+        embed_model: "microsoft/harrier-oss-v1-0.6b".to_string(),
+        embed_dim: 1024,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let base = spawn_router(gw.clone()).await;
+
+    // 1. REST `/v1/search` omitting `exclude_session_folds`.
+    let rest_resp: serde_json::Value = reqwest::Client::new()
+        .post(format!("{base}/v1/search"))
+        .json(&serde_json::json!({
+            "query": "aurora_beacon_9000",
+            "project": project,
+            "top_k": 10,
+            "include_ppr": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rest_hits = rest_resp["hits"].as_array().unwrap();
+    let rest_ids: Vec<&str> = rest_hits
+        .iter()
+        .map(|h| h["mem_id"].as_str().unwrap())
+        .collect();
+
+    // 2. MCP `search_hybrid` omitting `exclude_session_folds`.
+    let mcp = sfoltire_gateway::mcp_server::SfoltireMcp::new(gw.clone());
+    let mcp_out = mcp
+        .execute_search_hybrid(sfoltire_gateway::mcp_server::SearchInput {
+            query: "aurora_beacon_9000".to_string(),
+            project: Some(project.to_string()),
+            top_k: Some(10),
+            source_kinds: None,
+            path_prefix: None,
+            include_ppr: Some(false),
+            exclude_session_folds: None,
+        })
+        .await
+        .unwrap();
+    let mcp_ids: Vec<&str> = mcp_out.hits.iter().map(|h| h.mem_id.as_str()).collect();
+
+    // Parity check: identical default result set on MCP and REST (canonical + tool visible, think hidden).
+    assert_eq!(mcp_ids, rest_ids, "MCP and REST default hits must match");
+    assert!(mcp_ids.contains(&canonical.mem_id.as_str()));
+    assert!(mcp_ids.contains(&session_tool.mem_id.as_str()));
+    assert!(!mcp_ids.contains(&think_blk.mem_id.as_str()));
+
+    // Winning chunk span exposed on both MCP and REST hits.
+    let mcp_tool_hit = mcp_out
+        .hits
+        .iter()
+        .find(|h| h.mem_id == session_tool.mem_id)
+        .unwrap();
+    assert_eq!(mcp_tool_hit.chunk_line_start, Some(tail_span.0));
+    assert_eq!(mcp_tool_hit.chunk_line_end, Some(tail_span.1));
+
+    let rest_tool_hit = rest_hits
+        .iter()
+        .find(|h| h["mem_id"].as_str() == Some(session_tool.mem_id.as_str()))
+        .unwrap();
+    assert_eq!(
+        rest_tool_hit["chunk_line_start"].as_i64(),
+        Some(tail_span.0 as i64)
+    );
+    assert_eq!(
+        rest_tool_hit["chunk_line_end"].as_i64(),
+        Some(tail_span.1 as i64)
+    );
+
+    // Explicitly requesting `source_kinds: ["think"]` surfaces `think` on MCP.
+    let think_out = mcp
+        .execute_search_hybrid(sfoltire_gateway::mcp_server::SearchInput {
+            query: "aurora_beacon_9000".to_string(),
+            project: Some(project.to_string()),
+            top_k: Some(10),
+            source_kinds: Some(vec!["think".to_string()]),
+            path_prefix: None,
+            include_ppr: Some(false),
+            exclude_session_folds: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(think_out.hits.len(), 1);
+    assert_eq!(think_out.hits[0].mem_id, think_blk.mem_id);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rama_b_collapses_max_chunk_before_median_and_propagates_tail_span(pool: PgPool) {
+    // Helper: construct a unit vector with exact cosine `cos_sim` to basis e0 = [1, 0, ...].
+    fn vec_with_cos(cos_sim: f32, ortho_idx: usize) -> HalfVector {
+        let mut v = vec![0.0f32; sfoltire_gateway::embed::PG_EMBED_DIM];
+        v[0] = cos_sim;
+        v[ortho_idx.clamp(1, 1023)] = (1.0 - cos_sim * cos_sim).max(0.0).sqrt();
+        sfoltire_gateway::embed::to_storage_halfvec(&v).0
+    }
+
+    let project = "rama-b-proj";
+    let sess = store::create_session(&pool, project, "qwen4")
+        .await
+        .unwrap();
+    let q_vec = vec_with_cos(1.0, 1);
+
+    // 1 huge 30-chunk distractor + 3 ordinary distractors + 1 target with TAIL needle (>5500 chars).
+    let huge_log = "2026-12-19 INFO neutral heartbeat record for telemetry stream.\n".repeat(260);
+    let huge_blk = block(project, "tool", "logs/huge.log", "", &huge_log, None);
+
+    let mut chapter_003 = String::new();
+    for i in 1..=95 {
+        chapter_003.push_str(&format!(
+            "Entry {i:03}: which was the mundane travel diary log describing weather and meals.\n"
+        ));
+    }
+    assert!(chapter_003.chars().count() > 5_500);
+    chapter_003.push_str(
+        "Actually, Yuki lives next to the European Central Bank overlooking the river.\n",
+    );
+    chapter_003.push_str("Closing epilogue line of chapter three.\n");
+    let target_blk = block(
+        project,
+        "tool",
+        "chapters/chapter_003.txt",
+        "",
+        &chapter_003,
+        None,
+    );
+
+    let mut distractors = Vec::new();
+    for i in 1..=3 {
+        let body =
+            format!("Distractor chapter {i}: routine chronicle without target city.\n").repeat(30);
+        distractors.push(block(
+            project,
+            "tool",
+            &format!("chapters/distractor_{i}.txt"),
+            "",
+            &body,
+            None,
+        ));
+    }
+
+    let mut all_blocks = vec![huge_blk.clone(), target_blk.clone()];
+    all_blocks.extend(distractors.clone());
+    store::upsert_memory_blocks(&pool, &all_blocks)
+        .await
+        .unwrap();
+
+    let mut encoded = Vec::new();
+    for (bi, b) in all_blocks.iter().enumerate() {
+        let prep = sfoltire_gateway::chunking::chunk_new_block(b);
+        if b.mem_id == huge_blk.mem_id {
+            assert!(prep.len() >= 25, "huge log should produce >=25 chunks");
+        }
+        let chunks: Vec<EncodedChunk> = prep
+            .into_iter()
+            .map(|c| {
+                let emb = if b.mem_id == target_blk.mem_id
+                    && c.embed_text.contains("European Central Bank")
+                {
+                    // Harrier NoLiMa realistic score ~0.50 (below old 0.58, passes new 0.46 + margin).
+                    vec_with_cos(0.50, 10 + c.chunk_idx as usize)
+                } else {
+                    // Distractor sub-chunks sit around 0.34.
+                    vec_with_cos(0.34, 50 + bi * 40 + c.chunk_idx as usize)
+                };
+                EncodedChunk {
+                    chunk_idx: c.chunk_idx,
+                    line_start: c.line_start,
+                    line_end: c.line_end,
+                    chunk_chars: c.chunk_chars,
+                    embedding: emb,
+                }
+            })
+            .collect();
+        encoded.push(EncodedBlockChunks {
+            mem_id: b.mem_id.clone(),
+            project: project.to_string(),
+            centroid: vec_with_cos(0.35, 2 + bi),
+            raw_dim: 1024,
+            chunks,
+        });
+    }
+    store::replace_block_chunks_and_centroids(&pool, &encoded)
+        .await
+        .unwrap();
+
+    let session_ids: Vec<String> = all_blocks.iter().map(|b| b.mem_id.clone()).collect();
+    store::append_session_folded_ids(&pool, sess.id, &session_ids)
+        .await
+        .unwrap();
+    let sess = store::get_session(&pool, sess.id).await.unwrap().unwrap();
+
+    // 1. Direct SQL check: returns 5 distinct blocks (NOT 30+ raw sub-chunks) with target #1 at ~0.50.
+    let collapsed = store::semantic_match_session_blocks(&pool, &session_ids, &q_vec)
+        .await
+        .unwrap();
+    assert_eq!(
+        collapsed.len(),
+        5,
+        "must collapse max-chunk per distinct block_id before median"
+    );
+    assert_eq!(collapsed[0].mem_id, target_blk.mem_id);
+    assert!((collapsed[0].sim - 0.50).abs() < 0.02);
+    assert!(collapsed[0].chunk_line_start > 50);
+
+    // 2. Full Rama B flow in `prune_chat_request_session` with Harrier (`InstructQueryOnly`):
+    //    accepts ~0.50 (median ~0.34, 0.50 >= 0.46 && 0.50 >= 0.40) and injects exact TAIL needle.
+    let mock_embed = MockServer::start().await;
+    let q_floats: Vec<f32> = q_vec.as_slice().iter().map(|x| x.to_f32()).collect();
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "index": 0, "embedding": q_floats }]
+        })))
+        .mount(&mock_embed)
+        .await;
+
+    let cfg = Config {
+        project: project.to_string(),
+        embed_enabled: true,
+        embed_url: format!("{}/v1", mock_embed.uri()),
+        embed_model: "microsoft/harrier-oss-v1-0.6b".to_string(),
+        embed_dim: 1024,
+        contract_guard: true,
+        tail_recall_chars: 2_000,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let mut body = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "Which character was in the Frankfurt?"}
+        ]
+    });
+    gw.prune_chat_request_session(
+        &mut body,
+        project,
+        Some("Which character was in the Frankfurt?"),
+        Some(&sess),
+    )
+    .await
+    .unwrap();
+
+    let final_user = body["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        final_user.contains("[semantic_recall_hint:"),
+        "Rama B must fire at sim=0.50 for Harrier: {final_user}"
+    );
+    assert!(
+        final_user.contains("Yuki lives next to the European Central Bank"),
+        "Rama B auto_recall must propagate winning TAIL chunk span: {final_user}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn refold_bypasses_recall_memory_variants_and_folds_codemode(pool: PgPool) {
+    let project = "bypass-proj";
+    let sess = store::create_session(&pool, project, "qwen4")
+        .await
+        .unwrap();
+    let cfg = Config {
+        project: project.to_string(),
+        embed_enabled: false,
+        upstream_max_ctx: Some(0),
+        refold: sfoltire_core::RefoldConfig {
+            keep_recent: 1,
+            stride: 1,
+            activate_pct: 0.0,
+            admission_crush_chars: 0,
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    let variants = [
+        ("c1", "recall_memory"),
+        ("c2", "mcp__sfoltire__recall_memory"),
+        ("c3", "sfoltire_recall_memory"),
+        ("c4", "sfoltire-recall-memory"),
+        ("c5", "sfoltire.recall_memory"),
+    ];
+
+    let mut msgs = vec![
+        serde_json::json!({"role": "system", "content": "sys"}),
+        serde_json::json!({"role": "user", "content": "inspect history"}),
+    ];
+
+    for (cid, tname) in variants {
+        let payload = format!(
+            "RECALLED_PAYLOAD_{cid}: {}\n",
+            "alpha beta gamma ".repeat(260)
+        );
+        assert!(payload.len() > 4_000);
+        msgs.push(serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": cid,
+                "type": "function",
+                "function": {"name": tname, "arguments": "{\"mem_id\":\"mem:deadbeef00000001\"}"}
+            }]
+        }));
+        msgs.push(serde_json::json!({
+            "role": "tool",
+            "tool_call_id": cid,
+            "content": payload
+        }));
+    }
+
+    // Generic `codemode` tool output + a newer `bash` output so `keep_recent = 1` folds `codemode`.
+    let codemode_payload = format!("CODEMODE_OUT: {}\n", "delta epsilon zeta ".repeat(260));
+    msgs.push(serde_json::json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "id": "c_code",
+            "type": "function",
+            "function": {"name": "codemode", "arguments": "{\"code\":\"return 1\"}"}
+        }]
+    }));
+    msgs.push(serde_json::json!({
+        "role": "tool",
+        "tool_call_id": "c_code",
+        "content": codemode_payload
+    }));
+    msgs.push(serde_json::json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "id": "c_recent",
+            "type": "function",
+            "function": {"name": "codemode", "arguments": "{\"code\":\"return 2\"}"}
+        }]
+    }));
+    msgs.push(serde_json::json!({
+        "role": "tool",
+        "tool_call_id": "c_recent",
+        "content": format!("RECENT_CODEMODE: {}\n", "omega ".repeat(700))
+    }));
+    msgs.push(serde_json::json!({"role": "user", "content": "continue"}));
+
+    let mut body = serde_json::json!({
+        "model": "qwen4",
+        "messages": msgs
+    });
+
+    gw.prune_chat_request_session(&mut body, project, Some("continue"), Some(&sess))
+        .await
+        .unwrap();
+
+    let out_msgs = body["messages"].as_array().unwrap();
+    for (cid, tname) in variants {
+        let tool_msg = out_msgs
+            .iter()
+            .find(|m| m.get("tool_call_id").and_then(|v| v.as_str()) == Some(cid))
+            .unwrap();
+        let content = tool_msg["content"].as_str().unwrap();
+        assert!(
+            content.starts_with(&format!("RECALLED_PAYLOAD_{cid}:")),
+            "{tname} output must NOT be folded by ReFold: {content:.120}"
+        );
+    }
+
+    let codemode_msg = out_msgs
+        .iter()
+        .find(|m| m.get("tool_call_id").and_then(|v| v.as_str()) == Some("c_code"))
+        .unwrap();
+    assert!(
+        codemode_msg["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("[folded:"),
+        "generic codemode output must NOT be exempted from ReFold"
+    );
+
+    // Zero `recall_memory` payloads persisted into `memory_blocks`.
+    let persisted_recalls: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_blocks WHERE project = $1 AND raw_content LIKE 'RECALLED_PAYLOAD_%'",
+    )
+    .bind(project)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        persisted_recalls, 0,
+        "recall_memory outputs must never be persisted as new memory_blocks"
     );
 }

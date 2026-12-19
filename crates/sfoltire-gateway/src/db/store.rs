@@ -1572,35 +1572,52 @@ pub async fn raw_contents_for_mem_ids(
     Ok(rows)
 }
 
+/// Winning sub-chunk match for one distinct folded session block in Rama B.
+#[derive(Debug, Clone, FromRow)]
+pub struct SessionSemanticMatch {
+    pub mem_id: String,
+    pub path: String,
+    pub sim: f64,
+    pub chunk_line_start: i32,
+    pub chunk_line_end: i32,
+}
+
 /// Cross-lingual / paraphrased semantic lookup restricted strictly to a
-/// session's already-folded `mem_id`s (`(mem_id, path, cosine_sim)`).
+/// session's already-folded `mem_id`s over `memory_block_chunks`.
+///
+/// Collapses `max-chunk` per distinct `block_id` FIRST (`DISTINCT ON`) and
+/// returns all distinct embedded session blocks sorted by `sim DESC` so the
+/// caller computes `n` and `median` over distinct blocks (never skewed by a
+/// single 32-chunk log).
 pub async fn semantic_match_session_blocks(
     pool: &PgPool,
     mem_ids: &[String],
     query_vec: &HalfVector,
-    min_sim: f64,
-    limit: i64,
-) -> Result<Vec<(String, String, f64)>, GatewayError> {
-    if mem_ids.is_empty() || limit <= 0 {
+) -> Result<Vec<SessionSemanticMatch>, GatewayError> {
+    if mem_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_, (String, String, f64)>(
+    let rows = sqlx::query_as::<_, SessionSemanticMatch>(
         r#"
-        SELECT mem_id,
-               path,
-               (1.0 - (embedding <=> $2))::float8 AS sim
-        FROM memory_blocks
-        WHERE mem_id = ANY($1)
-          AND embedding IS NOT NULL
-          AND (1.0 - (embedding <=> $2)) >= $3
-        ORDER BY embedding <=> $2 ASC
-        LIMIT $4
+        WITH per_block AS (
+            SELECT DISTINCT ON (c.block_id)
+                   c.block_id AS mem_id,
+                   mb.path,
+                   (1.0 - (c.embedding <=> $2::halfvec))::float8 AS sim,
+                   c.line_start AS chunk_line_start,
+                   c.line_end AS chunk_line_end
+            FROM memory_block_chunks c
+            JOIN memory_blocks mb ON mb.mem_id = c.block_id
+            WHERE c.block_id = ANY($1)
+            ORDER BY c.block_id, (c.embedding <=> $2::halfvec) ASC, c.chunk_idx ASC
+        )
+        SELECT mem_id, path, sim, chunk_line_start, chunk_line_end
+        FROM per_block
+        ORDER BY sim DESC, mem_id ASC
         "#,
     )
     .bind(mem_ids)
     .bind(query_vec)
-    .bind(min_sim)
-    .bind(limit)
     .fetch_all(pool)
     .await?;
     Ok(rows)

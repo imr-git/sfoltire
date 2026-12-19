@@ -477,7 +477,8 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
                     }),
                     path_prefix,
                     include_ppr: !no_ppr,
-                    exclude_session_folds: false,
+                    exclude_session_folds:
+                        sfoltire_gateway::db::search::DEFAULT_EXCLUDE_SESSION_FOLDS,
                 })
                 .await?;
 
