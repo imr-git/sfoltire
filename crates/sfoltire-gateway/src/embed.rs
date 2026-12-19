@@ -398,6 +398,16 @@ impl EmbedClient {
         self.embed_with_instruction(texts, "document", None).await
     }
 
+    /// Embed a batch of queries through the *query* register (applying
+    /// model-family query instructions such as `Instruct: ...\nQuery: ` for
+    /// `InstructQueryOnly`, `search_query:` for Nomic, `query:` for E5).
+    /// Used by the CSLS query-bank initializer so query-bank vectors live in
+    /// the exact same vector register as live search queries.
+    pub async fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>, GatewayError> {
+        self.embed_with_instruction(queries, "query", Some(CODE_QUERY_INSTRUCTION))
+            .await
+    }
+
     pub fn build_request_body(
         &self,
         inputs: &[String],
@@ -974,6 +984,7 @@ async fn embed_worker_loop(
     runtime: Arc<std::sync::RwLock<Arc<Config>>>,
 ) {
     let batch_size = 16;
+    let mut cached_bank: Option<Arc<crate::csls::QueryBank>> = None;
     while let Some(first) = rx.recv().await {
         let mut jobs = vec![first];
         while jobs.len() < batch_size {
@@ -987,10 +998,23 @@ async fn embed_worker_loop(
             continue;
         };
         defer_while_llm_active(&activity, &runtime).await;
-        if let Err(e) = embed_batch(&pool, &client, &jobs).await {
+        let current_sig = client.space_signature();
+        let need_refresh = cached_bank
+            .as_ref()
+            .is_none_or(|b| b.space_signature() != current_sig);
+        if need_refresh {
+            match crate::csls::ensure_query_bank(&pool, &client).await {
+                Ok(bank) => cached_bank = bank,
+                Err(e) => {
+                    tracing::debug!(error = %e, "CSLS query bank unavailable during worker batch; leaving hub_baseline NULL");
+                }
+            }
+        }
+        let bank_ref = cached_bank.as_deref();
+        if let Err(e) = embed_batch_with_bank(&pool, &client, &jobs, bank_ref).await {
             tracing::warn!(error = %e, count = jobs.len(), "embedding batch failed; retrying once");
             tokio::time::sleep(Duration::from_millis(400)).await;
-            if let Err(e) = embed_batch(&pool, &client, &jobs).await {
+            if let Err(e) = embed_batch_with_bank(&pool, &client, &jobs, bank_ref).await {
                 tracing::warn!(error = %e, count = jobs.len(), "embedding batch dropped");
             }
         }
@@ -1003,6 +1027,16 @@ async fn embed_worker_loop(
 pub async fn encode_jobs_with_client(
     client: &EmbedClient,
     jobs: &[EmbedJob],
+) -> Result<Vec<crate::db::models::EncodedBlockChunks>, GatewayError> {
+    encode_jobs_with_client_and_bank(client, jobs, None).await
+}
+
+/// Same as [`encode_jobs_with_client`], computing per-chunk `hub_baseline` on
+/// the fly when a CSLS [`crate::csls::QueryBank`] is available.
+pub async fn encode_jobs_with_client_and_bank(
+    client: &EmbedClient,
+    jobs: &[EmbedJob],
+    query_bank: Option<&crate::csls::QueryBank>,
 ) -> Result<Vec<crate::db::models::EncodedBlockChunks>, GatewayError> {
     if jobs.is_empty() {
         return Ok(Vec::new());
@@ -1044,12 +1078,17 @@ pub async fn encode_jobs_with_client(
             .chunks
             .iter()
             .zip(slice.iter())
-            .map(|(ch, raw_vec)| crate::db::models::EncodedChunk {
-                chunk_idx: ch.chunk_idx,
-                line_start: ch.line_start,
-                line_end: ch.line_end,
-                chunk_chars: ch.chunk_chars,
-                embedding: to_storage_halfvec(raw_vec).0,
+            .map(|(ch, raw_vec)| {
+                let embedding = to_storage_halfvec(raw_vec).0;
+                let hub_baseline = query_bank.map(|b| b.hub_baseline_halfvec(&embedding));
+                crate::db::models::EncodedChunk {
+                    chunk_idx: ch.chunk_idx,
+                    line_start: ch.line_start,
+                    line_end: ch.line_end,
+                    chunk_chars: ch.chunk_chars,
+                    embedding,
+                    hub_baseline,
+                }
             })
             .collect();
 
@@ -1069,7 +1108,19 @@ pub async fn embed_batch(
     client: &EmbedClient,
     jobs: &[EmbedJob],
 ) -> Result<(), GatewayError> {
-    let encoded = encode_jobs_with_client(client, jobs).await?;
+    embed_batch_with_bank(pool, client, jobs, None).await
+}
+
+pub async fn embed_batch_with_bank(
+    pool: &PgPool,
+    client: &EmbedClient,
+    jobs: &[EmbedJob],
+    query_bank: Option<&crate::csls::QueryBank>,
+) -> Result<(), GatewayError> {
+    let encoded = encode_jobs_with_client_and_bank(client, jobs, query_bank).await?;
+    if encoded.is_empty() {
+        return Ok(());
+    }
     store::replace_block_chunks_and_centroids(pool, &encoded).await?;
     tracing::debug!(
         blocks = encoded.len(),

@@ -164,6 +164,7 @@ pub struct EncodedChunk {
     pub line_end: i32,
     pub chunk_chars: i32,
     pub embedding: HalfVector,
+    pub hub_baseline: Option<f32>,
 }
 
 /// Prepared sub-chunks + compatibility L2 centroid for atomic persistence into

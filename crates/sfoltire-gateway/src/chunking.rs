@@ -143,12 +143,38 @@ pub fn chunk_block(input: ChunkInput<'_>) -> Vec<PreparedChunk> {
     chunk_block_with_target(input, DEFAULT_PROSE_CHUNK_TARGET_CHARS)
 }
 
+/// Returns true when a block is a bare folded `media/image/*` placeholder with
+/// only dimensions/vision-token/sha256 metadata and no real caption, OCR, or
+/// user description. Such stubs carry zero semantic signal and should be skipped
+/// by the embedder.
+pub fn is_empty_media_image_stub(path: &str, raw_content: &str) -> bool {
+    let path_low = path.trim().to_ascii_lowercase();
+    if !path_low.starts_with("media/image/") {
+        return false;
+    }
+    let trimmed = raw_content.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Any multi-line payload (e.g. `\ncontext: ...` or OCR text) has real signal.
+    if trimmed.contains('\n') || trimmed.chars().count() > 240 {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    (low.starts_with("media attachment image/") && low.contains("sha256="))
+        || (low.starts_with("[folded:image ") && low.ends_with(']'))
+}
+
 pub fn chunk_block_with_target(
     input: ChunkInput<'_>,
     prose_target_chars: usize,
 ) -> Vec<PreparedChunk> {
     let source = input.raw_content;
     let base_line = input.block_line_start.max(1) as usize;
+
+    if is_empty_media_image_stub(input.path, source) {
+        return Vec::new();
+    }
 
     if source.trim().is_empty() {
         let fallback_text = format_embed_text(
@@ -1058,5 +1084,47 @@ mod tests {
         let expected = std::f32::consts::FRAC_1_SQRT_2;
         assert!((c0 - expected).abs() < 5e-3, "c0={c0}");
         assert!((c1 - expected).abs() < 5e-3, "c1={c1}");
+    }
+
+    #[test]
+    fn empty_media_image_stub_is_skipped_but_captioned_image_is_embedded() {
+        let bare =
+            "media attachment image/jpeg (1920x1080, ~2042 vision tokens, sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef)";
+        assert!(is_empty_media_image_stub("media/image/jpeg", bare));
+        let bare_chunks = chunk_block(ChunkInput {
+            mem_id: "mem:img1",
+            project: "proj",
+            path: "media/image/jpeg",
+            symbol: "1920x1080",
+            block_line_start: 0,
+            raw_content: bare,
+            folded_summary: "image/jpeg 1920x1080 (~2042 vision tok)",
+        });
+        assert!(
+            bare_chunks.is_empty(),
+            "bare media/image stub should produce 0 chunks to skip embedding"
+        );
+
+        let captioned = format!(
+            "{bare}\ncontext: Screenshot showing PostgreSQL EXPLAIN ANALYZE HNSW index scan latency"
+        );
+        assert!(!is_empty_media_image_stub("media/image/jpeg", &captioned));
+        let cap_chunks = chunk_block(ChunkInput {
+            mem_id: "mem:img2",
+            project: "proj",
+            path: "media/image/jpeg",
+            symbol: "1920x1080",
+            block_line_start: 0,
+            raw_content: &captioned,
+            folded_summary: "image/jpeg 1920x1080 (~2042 vision tok)",
+        });
+        assert_eq!(
+            cap_chunks.len(),
+            1,
+            "captioned/OCR media block must keep normal vectorization"
+        );
+
+        // Non-media path with similar text is never skipped.
+        assert!(!is_empty_media_image_stub("docs/notes.md", bare));
     }
 }

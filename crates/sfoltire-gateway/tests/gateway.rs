@@ -5994,7 +5994,10 @@ async fn migration_003_backfill_batches_chunks_and_preserves_unchanged_hashes(po
             let payload: serde_json::Value =
                 serde_json::from_slice(&request.body).unwrap_or_default();
             let inputs = payload["input"].as_array().cloned().unwrap_or_default();
-            self.batch_sizes.lock().unwrap().push(inputs.len());
+            // Record document-chunk backfill batches (excluding one-time CSLS query-bank calls).
+            if payload.get("input_type").and_then(|v| v.as_str()) != Some("query") {
+                self.batch_sizes.lock().unwrap().push(inputs.len());
+            }
             let data: Vec<serde_json::Value> = inputs
                 .iter()
                 .enumerate()
@@ -6377,6 +6380,7 @@ async fn chunk_cleanup_on_space_signature_change_project_delete_and_db_reset(poo
                         line_end: c.line_end,
                         chunk_chars: c.chunk_chars,
                         embedding: vector_for(&c.embed_text),
+                        hub_baseline: None,
                     })
                     .collect(),
             };
@@ -6528,6 +6532,7 @@ async fn tail_non_literal_needle_ranks_first_and_extracts_exact_tail_excerpt(poo
                 line_end: c.line_end,
                 chunk_chars: c.chunk_chars,
                 embedding: hv,
+                hub_baseline: None,
             });
         }
         let (centroid, raw_dim) = sfoltire_gateway::chunking::centroid_halfvec(&raw_vecs).unwrap();
@@ -6789,29 +6794,35 @@ async fn hnsw_two_stage_cte_uses_index_scan_at_scale(pool: PgPool) {
         EXPLAIN (ANALYZE, BUFFERS)
         WITH top_chunks AS MATERIALIZED (
             SELECT c.block_id, c.chunk_idx, c.line_start, c.line_end,
-                   (c.embedding <=> $2::halfvec)::float8 AS dist
+                   (c.embedding <=> $2::halfvec)::float8 AS dist,
+                   COALESCE(c.hub_baseline, 0.0)::float8 AS hub_baseline
             FROM memory_block_chunks c
             WHERE c.project = $1
             ORDER BY c.embedding <=> $2::halfvec ASC
             LIMIT $3
         ),
-        best_blocks AS (
-            SELECT DISTINCT ON (block_id)
-                   block_id AS mem_id, line_start, line_end,
-                   (1.0 - dist)::float8 AS score
+        scored_chunks AS (
+            SELECT block_id AS mem_id, chunk_idx, line_start, line_end,
+                   (1.0 - dist)::float8 AS raw_cos,
+                   ((1.0 - dist) - $4::float8 * hub_baseline)::float8 AS csls_score,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY block_id
+                       ORDER BY ((1.0 - dist) - $4::float8 * hub_baseline) DESC, chunk_idx ASC
+                   ) AS rn
             FROM top_chunks
-            ORDER BY block_id, dist ASC, chunk_idx ASC
         )
-        SELECT mem_id, score, line_start, line_end
-        FROM best_blocks
-        ORDER BY score DESC, mem_id
-        LIMIT $4
+        SELECT mem_id, chunk_idx, line_start, line_end, raw_cos, csls_score
+        FROM scored_chunks
+        WHERE rn <= 2
+        ORDER BY csls_score DESC, mem_id ASC, chunk_idx ASC
+        LIMIT $5
         "#,
     )
     .bind("proj-scale")
     .bind(&qv)
-    .bind(160i64)
-    .bind(40i64)
+    .bind(200i64)
+    .bind(0.70f64)
+    .bind(80i64)
     .fetch_all(&mut *tx)
     .await
     .unwrap();
@@ -6821,27 +6832,33 @@ async fn hnsw_two_stage_cte_uses_index_scan_at_scale(pool: PgPool) {
         EXPLAIN (ANALYZE, BUFFERS)
         WITH top_chunks AS MATERIALIZED (
             SELECT c.block_id, c.chunk_idx, c.line_start, c.line_end,
-                   (c.embedding <=> $1::halfvec)::float8 AS dist
+                   (c.embedding <=> $1::halfvec)::float8 AS dist,
+                   COALESCE(c.hub_baseline, 0.0)::float8 AS hub_baseline
             FROM memory_block_chunks c
             ORDER BY c.embedding <=> $1::halfvec ASC
             LIMIT $2
         ),
-        best_blocks AS (
-            SELECT DISTINCT ON (block_id)
-                   block_id AS mem_id, line_start, line_end,
-                   (1.0 - dist)::float8 AS score
+        scored_chunks AS (
+            SELECT block_id AS mem_id, chunk_idx, line_start, line_end,
+                   (1.0 - dist)::float8 AS raw_cos,
+                   ((1.0 - dist) - $3::float8 * hub_baseline)::float8 AS csls_score,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY block_id
+                       ORDER BY ((1.0 - dist) - $3::float8 * hub_baseline) DESC, chunk_idx ASC
+                   ) AS rn
             FROM top_chunks
-            ORDER BY block_id, dist ASC, chunk_idx ASC
         )
-        SELECT mem_id, score, line_start, line_end
-        FROM best_blocks
-        ORDER BY score DESC, mem_id
-        LIMIT $3
+        SELECT mem_id, chunk_idx, line_start, line_end, raw_cos, csls_score
+        FROM scored_chunks
+        WHERE rn <= 2
+        ORDER BY csls_score DESC, mem_id ASC, chunk_idx ASC
+        LIMIT $4
         "#,
     )
     .bind(&qv)
-    .bind(160i64)
-    .bind(40i64)
+    .bind(200i64)
+    .bind(0.70f64)
+    .bind(80i64)
     .fetch_all(&mut *tx)
     .await
     .unwrap();
@@ -6926,6 +6943,7 @@ async fn mcp_and_rest_search_defaults_parity_and_chunk_span_exposure(pool: PgPoo
                 line_end: c.line_end,
                 chunk_chars: c.chunk_chars,
                 embedding: emb,
+                hub_baseline: None,
             }
         })
         .collect();
@@ -7131,6 +7149,7 @@ async fn rama_b_collapses_max_chunk_before_median_and_propagates_tail_span(pool:
                     line_end: c.line_end,
                     chunk_chars: c.chunk_chars,
                     embedding: emb,
+                    hub_baseline: None,
                 }
             })
             .collect();
@@ -7349,4 +7368,297 @@ async fn refold_bypasses_recall_memory_variants_and_folds_codemode(pool: PgPool)
         persisted_recalls, 0,
         "recall_memory outputs must never be persisted as new memory_blocks"
     );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn migration_004_lz4_csls_hub_baseline_and_query_bank(pool: PgPool) {
+    use sfoltire_gateway::csls::{
+        backfill_missing_hub_baselines, ensure_query_bank, CSLS_QUERY_BANK,
+    };
+    use sfoltire_gateway::db::models::{EncodedBlockChunks, EncodedChunk};
+    use sfoltire_gateway::embed::{to_storage_halfvec, EmbedClient, PG_EMBED_DIM};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Verify LZ4 TOAST compression on `memory_blocks.raw_content` & `messages.raw_content`.
+    let comps: Vec<(String, String)> = sqlx::query_as(
+        r#"
+        SELECT c.relname::text, a.attcompression::text
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        WHERE c.relname IN ('memory_blocks', 'messages')
+          AND a.attname = 'raw_content'
+        ORDER BY c.relname
+        "#,
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        comps,
+        vec![
+            ("memory_blocks".to_string(), "l".to_string()),
+            ("messages".to_string(), "l".to_string()),
+        ],
+        "expected LZ4 ('l') compression on memory_blocks.raw_content and messages.raw_content"
+    );
+
+    // 2. Mock InstructQueryOnly embedder verifying query-register payloads (`input_type == "query"`
+    //    and `instruction` present, never `"document"`), and counting HTTP calls.
+    let http_calls = Arc::new(AtomicUsize::new(0));
+    let saw_doc_call = Arc::new(AtomicUsize::new(0));
+    let missing_instr = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls_srv = Arc::clone(&http_calls);
+    let doc_srv = Arc::clone(&saw_doc_call);
+    let instr_srv = Arc::clone(&missing_instr);
+
+    let srv_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let calls = Arc::clone(&calls_srv);
+            let doc = Arc::clone(&doc_srv);
+            let miss = Arc::clone(&instr_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(rest) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = rest.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap_or(buf.len());
+                let body_bytes = &buf[he..];
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(body_bytes).unwrap_or_default();
+                calls.fetch_add(1, Ordering::Relaxed);
+                if req_json.get("input_type").and_then(|v| v.as_str()) != Some("query") {
+                    doc.fetch_add(1, Ordering::Relaxed);
+                }
+                if req_json
+                    .get("instruction")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    miss.fetch_add(1, Ordering::Relaxed);
+                }
+                let inputs = req_json
+                    .get("input")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                // Return unit vectors strongly aligned with axis 0 so hub chunks on axis 0
+                // get a high `hub_baseline`.
+                let mut data = Vec::with_capacity(inputs);
+                for idx in 0..inputs {
+                    let mut v = vec![0.0f32; 8];
+                    v[0] = 0.95;
+                    v[1 + (idx % 7)] = 0.31225;
+                    data.push(serde_json::json!({ "index": idx, "embedding": v }));
+                }
+                let resp_body = serde_json::json!({ "data": data }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let cfg = Config {
+        embed_url: format!("http://{addr}/v1"),
+        embed_model: "microsoft/harrier-oss-v1-0.6b".to_string(),
+        embed_dim: 1024,
+        embed_batch: 64,
+        ..Config::default()
+    };
+    let client = EmbedClient::from_config(&cfg).unwrap();
+
+    // First call embeds 128 queries (2 HTTP batches of 64) in query register and caches in DB.
+    let bank1 = ensure_query_bank(&pool, &client)
+        .await
+        .unwrap()
+        .expect("query bank");
+    assert_eq!(bank1.len(), CSLS_QUERY_BANK.len());
+    assert_eq!(saw_doc_call.load(Ordering::Relaxed), 0);
+    assert_eq!(missing_instr.load(Ordering::Relaxed), 0);
+    let calls_after_first = http_calls.load(Ordering::Relaxed);
+    assert_eq!(calls_after_first, 2);
+
+    // Second call hits `embed_query_bank` cache: 0 additional HTTP requests.
+    let bank2 = ensure_query_bank(&pool, &client)
+        .await
+        .unwrap()
+        .expect("cached query bank");
+    assert_eq!(bank2.len(), CSLS_QUERY_BANK.len());
+    assert_eq!(http_calls.load(Ordering::Relaxed), calls_after_first);
+
+    // 3. Seed two blocks with `hub_baseline = NULL`:
+    //    - `mem:hub`: aligned with axis 0 (raw_cos to query = 0.72, hub_baseline ~ 0.95)
+    //    - `mem:specific`: orthogonal to axis 0 (raw_cos to query = 0.65, hub_baseline ~ 0.0)
+    //    Without CSLS (lambda=0), `mem:hub` wins (0.72 > 0.65).
+    //    With CSLS (lambda=0.70), `mem:hub` drops to ~0.72 - 0.665 = 0.055 while
+    //    `mem:specific` stays at ~0.65 -> Rank #1!
+    let proj = "csls-test";
+    let mut hub_v = vec![0.0f32; PG_EMBED_DIM];
+    hub_v[0] = 1.0;
+    let hub_hv = to_storage_halfvec(&hub_v).0;
+
+    let mut spec_v = vec![0.0f32; PG_EMBED_DIM];
+    spec_v[100] = 1.0;
+    let spec_hv = to_storage_halfvec(&spec_v).0;
+
+    let mut q_v = vec![0.0f32; PG_EMBED_DIM];
+    q_v[0] = 0.72;
+    q_v[100] = 0.65;
+    q_v[200] = (1.0f32 - 0.72 * 0.72 - 0.65 * 0.65).sqrt();
+    let q_hv = to_storage_halfvec(&q_v).0;
+
+    let mut hub_blk = block(
+        proj,
+        "read",
+        "hub.txt",
+        "",
+        "generic boilerplate passage",
+        None,
+    );
+    hub_blk.mem_id = "mem:hub".to_string();
+    let mut spec_blk = block(proj, "read", "spec.txt", "", "rare needle passage", None);
+    spec_blk.mem_id = "mem:specific".to_string();
+    let blocks = vec![hub_blk, spec_blk];
+    store::upsert_memory_blocks(&pool, &blocks).await.unwrap();
+    store::replace_block_chunks_and_centroids(
+        &pool,
+        &[
+            EncodedBlockChunks {
+                mem_id: "mem:hub".to_string(),
+                project: proj.to_string(),
+                centroid: hub_hv.clone(),
+                raw_dim: 1024,
+                chunks: vec![EncodedChunk {
+                    chunk_idx: 0,
+                    line_start: 1,
+                    line_end: 5,
+                    chunk_chars: 25,
+                    embedding: hub_hv,
+                    hub_baseline: None,
+                }],
+            },
+            EncodedBlockChunks {
+                mem_id: "mem:specific".to_string(),
+                project: proj.to_string(),
+                centroid: spec_hv.clone(),
+                raw_dim: 1024,
+                chunks: vec![EncodedChunk {
+                    chunk_idx: 0,
+                    line_start: 1,
+                    line_end: 5,
+                    chunk_chars: 20,
+                    embedding: spec_hv,
+                    hub_baseline: None,
+                }],
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Pure-CPU backfill populates `hub_baseline` with 0 HTTP calls to embedder.
+    assert!(store::has_chunks_needing_hub_baseline(&pool).await.unwrap());
+    let updated = backfill_missing_hub_baselines(&pool, bank2).await.unwrap();
+    assert_eq!(updated, 2);
+    assert!(!store::has_chunks_needing_hub_baseline(&pool).await.unwrap());
+    assert_eq!(
+        http_calls.load(Ordering::Relaxed),
+        calls_after_first,
+        "hub_baseline CPU backfill must make 0 HTTP calls to embedder"
+    );
+
+    // Search with CSLS enabled (default lambda = 0.70): `mem:specific` beats `mem:hub`.
+    let hits_csls = search::hybrid_search(
+        &pool,
+        &search::SearchParams {
+            project: proj.to_string(),
+            query: String::new(),
+            top_k: 5,
+            include_ppr: false,
+            csls_lambda: 0.70,
+            ..Default::default()
+        },
+        Some(&q_hv),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hits_csls.len(), 2);
+    assert_eq!(
+        hits_csls[0].mem_id, "mem:specific",
+        "CSLS should promote specific chunk above generic hub"
+    );
+
+    // Search with CSLS disabled (lambda = 0.0): raw cosine puts `mem:hub` first.
+    let hits_raw = search::hybrid_search(
+        &pool,
+        &search::SearchParams {
+            project: proj.to_string(),
+            query: String::new(),
+            top_k: 5,
+            include_ppr: false,
+            csls_lambda: 0.0,
+            ..Default::default()
+        },
+        Some(&q_hv),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hits_raw.len(), 2);
+    assert_eq!(
+        hits_raw[0].mem_id, "mem:hub",
+        "lambda=0.0 should fall back to raw cosine ordering"
+    );
+
+    // 4. Changing embed space signature clears old `embed_query_bank` rows.
+    store::sync_embed_space_signature(&pool, &client.space_signature())
+        .await
+        .unwrap();
+    let invalidated = store::sync_embed_space_signature(&pool, "other-embed-model")
+        .await
+        .unwrap();
+    assert!(invalidated > 0);
+    let remaining_bank: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM embed_query_bank")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining_bank, 0);
+
+    srv_handle.abort();
 }

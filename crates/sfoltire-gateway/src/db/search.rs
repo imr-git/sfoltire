@@ -22,7 +22,7 @@ use pgvector::HalfVector;
 use serde::Serialize;
 use sqlx::{Acquire, FromRow, PgPool};
 
-use sfoltire_core::fusion::{rrf_fuse, WeightedRanking};
+use sfoltire_core::fusion::{dbsf_fuse, WeightedRanking};
 use sfoltire_core::graph::{personalized_pagerank, CodeGraph, PprConfig};
 
 use crate::db::models::{Candidate, MemoryBlock, SearchHit, Signals, TruthFact};
@@ -54,6 +54,8 @@ pub struct SearchParams {
     /// pathless `bash`/`tool`/`folded`, or blocks stamped with `session_id`)
     /// from search results.
     pub exclude_session_folds: bool,
+    /// CSLS hubness penalty weight (`0.0` disables hubness scaling).
+    pub csls_lambda: f64,
 }
 
 impl Default for SearchParams {
@@ -71,38 +73,88 @@ impl Default for SearchParams {
             trgm_threshold: 0.15,
             include_ppr: true,
             exclude_session_folds: DEFAULT_EXCLUDE_SESSION_FOLDS,
+            csls_lambda: crate::csls::DEFAULT_CSLS_LAMBDA,
         }
     }
 }
 
-/// Sub-chunk vector candidate returned by the 2-stage HNSW CTE (`max-chunk`
-/// per `block_id`), carrying the winning chunk's file-absolute line span.
+/// Sub-chunk vector candidate returned by the 2-stage HNSW CTE (`RN <= 2`
+/// per `block_id`), carrying both raw cosine similarity and CSLS-adjusted score
+/// plus the chunk's file-absolute line span.
 #[derive(Debug, Clone, FromRow)]
-struct VectorCandidate {
-    mem_id: String,
-    score: f64,
-    line_start: i32,
-    line_end: i32,
+pub(crate) struct VectorChunkCandidate {
+    pub(crate) mem_id: String,
+    #[allow(dead_code)]
+    pub(crate) chunk_idx: i16,
+    pub(crate) line_start: i32,
+    pub(crate) line_end: i32,
+    pub(crate) raw_cos: f64,
+    pub(crate) csls_score: f64,
 }
 
-/// RRF weight multiplier applied to disjunctive `OR`-`tsquery` fallback hits
+/// RRF/DBSF weight multiplier applied to disjunctive `OR`-`tsquery` fallback hits
 /// when conjunctive `AND` FTS returns fewer than `top_k` results on natural
 /// language queries with `>= 3` content-bearing terms.
 const DISJUNCTIVE_FTS_WEIGHT_FACTOR: f64 = 0.45;
 
-/// Compute the inner HNSW sub-chunk over-fetch limit before collapsing by `block_id`.
+/// Compute the inner HNSW sub-chunk over-fetch limit before CSLS rescoring and
+/// `RN <= 2` per-block pooling. Floor of `200` ensures deep needles (#62–#87)
+/// enter the CSLS rescue window.
 pub(crate) fn compute_chunk_limit(top_k: usize, cand: usize) -> usize {
     cand.saturating_mul(4)
         .max(top_k.saturating_mul(16))
-        .clamp(64, 1000)
+        .clamp(200, 1000)
 }
 
-/// Compute `hnsw.ef_search` for the 2-stage CTE scan: `LEAST(1000, GREATEST(64, cfg, chunk_limit))`.
+/// Compute `hnsw.ef_search` for the 2-stage CTE scan: `LEAST(1000, GREATEST(200, cfg, chunk_limit))`.
 pub(crate) fn compute_effective_ef_search(cfg_ef_search: i32, chunk_limit: usize) -> i32 {
     cfg_ef_search
-        .max(64)
+        .max(200)
         .max(chunk_limit.min(1000) as i32)
         .min(1000)
+}
+
+/// Result of collapsing an `RN <= 2` multi-chunk vector pool into per-block
+/// candidates for hybrid fusion, preserving each block's winning chunk span
+/// and raw cosine similarity.
+pub(crate) struct CollapsedVectorPool {
+    pub(crate) candidates: Vec<Candidate>,
+    pub(crate) spans: HashMap<String, (i32, i32)>,
+    pub(crate) raw_cos_by_id: HashMap<String, f64>,
+}
+
+/// Collapse an `RN <= 2` multi-chunk vector pool into per-block candidates
+/// (preserving the highest-scoring chunk's `(line_start, line_end)` span and
+/// raw cosine similarity for telemetry). Kept separate from SQL so Commit 8's
+/// QPP-gated listwise reranker can rescore the raw `RN <= 2` pool right before
+/// final per-block collapse.
+pub(crate) fn collapse_vector_pool(
+    pool: &[VectorChunkCandidate],
+    limit: usize,
+) -> CollapsedVectorPool {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(pool.len().min(limit));
+    let mut candidates = Vec::with_capacity(pool.len().min(limit));
+    let mut spans: HashMap<String, (i32, i32)> = HashMap::with_capacity(pool.len().min(limit));
+    let mut raw_cos_by_id: HashMap<String, f64> = HashMap::with_capacity(pool.len().min(limit));
+
+    for vc in pool {
+        if candidates.len() >= limit {
+            break;
+        }
+        if seen.insert(vc.mem_id.as_str()) {
+            spans.insert(vc.mem_id.clone(), (vc.line_start, vc.line_end));
+            raw_cos_by_id.insert(vc.mem_id.clone(), vc.raw_cos);
+            candidates.push(Candidate {
+                mem_id: vc.mem_id.clone(),
+                score: vc.csls_score,
+            });
+        }
+    }
+    CollapsedVectorPool {
+        candidates,
+        spans,
+        raw_cos_by_id,
+    }
 }
 
 /// One ranked list plus the raw scores, so signals can be reported per hit.
@@ -231,6 +283,7 @@ pub async fn hybrid_search_with_truth(
 
     let mut lists: Vec<RankedList> = Vec::new();
     let mut winning_chunk_spans: HashMap<String, (i32, i32)> = HashMap::new();
+    let mut raw_vector_cos_by_id: HashMap<String, f64> = HashMap::new();
 
     // 1. Full-text (dual GIN: stemmed 'english' + unstemmed/multilingual 'simple' over path+symbol+body).
     if !query_text.is_empty() {
@@ -381,7 +434,8 @@ pub async fn hybrid_search_with_truth(
         });
     }
 
-    // 3. Semantic (2-stage CTE HNSW max-chunk over `memory_block_chunks`).
+    // 3. Semantic (2-stage CTE HNSW + CSLS hubness + `RN <= 2` multi-chunk pool
+    //    over `memory_block_chunks`).
     //
     // Two explicit `OR`-free SQL branches keep PostgreSQL on `Index Scan using
     // idx_memory_block_chunks_embedding`:
@@ -392,87 +446,110 @@ pub async fn hybrid_search_with_truth(
         let leg = Instant::now();
         let is_global = params.project == "*";
         let has_block_filter = kinds.is_some() || prefix.is_some();
+        let csls_lambda = if params.csls_lambda.is_finite() {
+            params
+                .csls_lambda
+                .clamp(crate::csls::MIN_CSLS_LAMBDA, crate::csls::MAX_CSLS_LAMBDA)
+        } else {
+            crate::csls::DEFAULT_CSLS_LAMBDA
+        };
+        let pool_limit = (cand.saturating_mul(2)).min(2000) as i64;
 
-        let vec_rows: Vec<VectorCandidate> = match (is_global, has_block_filter) {
+        let vec_pool: Vec<VectorChunkCandidate> = match (is_global, has_block_filter) {
             (true, false) => {
-                sqlx::query_as::<_, VectorCandidate>(
+                sqlx::query_as::<_, VectorChunkCandidate>(
                     r#"
                     WITH top_chunks AS MATERIALIZED (
                         SELECT c.block_id,
                                c.chunk_idx,
                                c.line_start,
                                c.line_end,
-                               (c.embedding <=> $1::halfvec)::float8 AS dist
+                               (c.embedding <=> $1::halfvec)::float8 AS dist,
+                               COALESCE(c.hub_baseline, 0.0)::float8 AS hub_baseline
                         FROM memory_block_chunks c
                         ORDER BY c.embedding <=> $1::halfvec ASC
                         LIMIT $2
                     ),
-                    best_blocks AS (
-                        SELECT DISTINCT ON (block_id)
-                               block_id AS mem_id,
+                    scored_chunks AS (
+                        SELECT block_id AS mem_id,
+                               chunk_idx,
                                line_start,
                                line_end,
-                               (1.0 - dist)::float8 AS score
+                               (1.0 - dist)::float8 AS raw_cos,
+                               ((1.0 - dist) - $3::float8 * hub_baseline)::float8 AS csls_score,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY block_id
+                                   ORDER BY ((1.0 - dist) - $3::float8 * hub_baseline) DESC, chunk_idx ASC
+                               ) AS rn
                         FROM top_chunks
-                        ORDER BY block_id, dist ASC, chunk_idx ASC
                     )
-                    SELECT mem_id, score, line_start, line_end
-                    FROM best_blocks
-                    ORDER BY score DESC, mem_id
-                    LIMIT $3
+                    SELECT mem_id, chunk_idx, line_start, line_end, raw_cos, csls_score
+                    FROM scored_chunks
+                    WHERE rn <= 2
+                    ORDER BY csls_score DESC, mem_id ASC, chunk_idx ASC
+                    LIMIT $4
                     "#,
                 )
                 .bind(qv)
                 .bind(chunk_limit as i64)
-                .bind(cand as i64)
+                .bind(csls_lambda)
+                .bind(pool_limit)
                 .fetch_all(&mut *tx)
                 .await?
             }
             (false, false) => {
-                sqlx::query_as::<_, VectorCandidate>(
+                sqlx::query_as::<_, VectorChunkCandidate>(
                     r#"
                     WITH top_chunks AS MATERIALIZED (
                         SELECT c.block_id,
                                c.chunk_idx,
                                c.line_start,
                                c.line_end,
-                               (c.embedding <=> $2::halfvec)::float8 AS dist
+                               (c.embedding <=> $2::halfvec)::float8 AS dist,
+                               COALESCE(c.hub_baseline, 0.0)::float8 AS hub_baseline
                         FROM memory_block_chunks c
                         WHERE c.project = $1
                         ORDER BY c.embedding <=> $2::halfvec ASC
                         LIMIT $3
                     ),
-                    best_blocks AS (
-                        SELECT DISTINCT ON (block_id)
-                               block_id AS mem_id,
+                    scored_chunks AS (
+                        SELECT block_id AS mem_id,
+                               chunk_idx,
                                line_start,
                                line_end,
-                               (1.0 - dist)::float8 AS score
+                               (1.0 - dist)::float8 AS raw_cos,
+                               ((1.0 - dist) - $4::float8 * hub_baseline)::float8 AS csls_score,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY block_id
+                                   ORDER BY ((1.0 - dist) - $4::float8 * hub_baseline) DESC, chunk_idx ASC
+                               ) AS rn
                         FROM top_chunks
-                        ORDER BY block_id, dist ASC, chunk_idx ASC
                     )
-                    SELECT mem_id, score, line_start, line_end
-                    FROM best_blocks
-                    ORDER BY score DESC, mem_id
-                    LIMIT $4
+                    SELECT mem_id, chunk_idx, line_start, line_end, raw_cos, csls_score
+                    FROM scored_chunks
+                    WHERE rn <= 2
+                    ORDER BY csls_score DESC, mem_id ASC, chunk_idx ASC
+                    LIMIT $5
                     "#,
                 )
                 .bind(&params.project)
                 .bind(qv)
                 .bind(chunk_limit as i64)
-                .bind(cand as i64)
+                .bind(csls_lambda)
+                .bind(pool_limit)
                 .fetch_all(&mut *tx)
                 .await?
             }
             (true, true) => {
-                sqlx::query_as::<_, VectorCandidate>(
+                sqlx::query_as::<_, VectorChunkCandidate>(
                     r#"
                     WITH top_chunks AS MATERIALIZED (
                         SELECT c.block_id,
                                c.chunk_idx,
                                c.line_start,
                                c.line_end,
-                               (c.embedding <=> $1::halfvec)::float8 AS dist
+                               (c.embedding <=> $1::halfvec)::float8 AS dist,
+                               COALESCE(c.hub_baseline, 0.0)::float8 AS hub_baseline
                         FROM memory_block_chunks c
                         JOIN memory_blocks mb ON mb.mem_id = c.block_id
                         WHERE ($2::text[] IS NULL OR mb.source_kind = ANY($2))
@@ -480,38 +557,45 @@ pub async fn hybrid_search_with_truth(
                         ORDER BY c.embedding <=> $1::halfvec ASC
                         LIMIT $4
                     ),
-                    best_blocks AS (
-                        SELECT DISTINCT ON (block_id)
-                               block_id AS mem_id,
+                    scored_chunks AS (
+                        SELECT block_id AS mem_id,
+                               chunk_idx,
                                line_start,
                                line_end,
-                               (1.0 - dist)::float8 AS score
+                               (1.0 - dist)::float8 AS raw_cos,
+                               ((1.0 - dist) - $5::float8 * hub_baseline)::float8 AS csls_score,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY block_id
+                                   ORDER BY ((1.0 - dist) - $5::float8 * hub_baseline) DESC, chunk_idx ASC
+                               ) AS rn
                         FROM top_chunks
-                        ORDER BY block_id, dist ASC, chunk_idx ASC
                     )
-                    SELECT mem_id, score, line_start, line_end
-                    FROM best_blocks
-                    ORDER BY score DESC, mem_id
-                    LIMIT $5
+                    SELECT mem_id, chunk_idx, line_start, line_end, raw_cos, csls_score
+                    FROM scored_chunks
+                    WHERE rn <= 2
+                    ORDER BY csls_score DESC, mem_id ASC, chunk_idx ASC
+                    LIMIT $6
                     "#,
                 )
                 .bind(qv)
                 .bind(&kinds)
                 .bind(&prefix)
                 .bind(chunk_limit as i64)
-                .bind(cand as i64)
+                .bind(csls_lambda)
+                .bind(pool_limit)
                 .fetch_all(&mut *tx)
                 .await?
             }
             (false, true) => {
-                sqlx::query_as::<_, VectorCandidate>(
+                sqlx::query_as::<_, VectorChunkCandidate>(
                     r#"
                     WITH top_chunks AS MATERIALIZED (
                         SELECT c.block_id,
                                c.chunk_idx,
                                c.line_start,
                                c.line_end,
-                               (c.embedding <=> $2::halfvec)::float8 AS dist
+                               (c.embedding <=> $2::halfvec)::float8 AS dist,
+                               COALESCE(c.hub_baseline, 0.0)::float8 AS hub_baseline
                         FROM memory_block_chunks c
                         JOIN memory_blocks mb ON mb.mem_id = c.block_id
                         WHERE c.project = $1
@@ -520,19 +604,24 @@ pub async fn hybrid_search_with_truth(
                         ORDER BY c.embedding <=> $2::halfvec ASC
                         LIMIT $5
                     ),
-                    best_blocks AS (
-                        SELECT DISTINCT ON (block_id)
-                               block_id AS mem_id,
+                    scored_chunks AS (
+                        SELECT block_id AS mem_id,
+                               chunk_idx,
                                line_start,
                                line_end,
-                               (1.0 - dist)::float8 AS score
+                               (1.0 - dist)::float8 AS raw_cos,
+                               ((1.0 - dist) - $6::float8 * hub_baseline)::float8 AS csls_score,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY block_id
+                                   ORDER BY ((1.0 - dist) - $6::float8 * hub_baseline) DESC, chunk_idx ASC
+                               ) AS rn
                         FROM top_chunks
-                        ORDER BY block_id, dist ASC, chunk_idx ASC
                     )
-                    SELECT mem_id, score, line_start, line_end
-                    FROM best_blocks
-                    ORDER BY score DESC, mem_id
-                    LIMIT $6
+                    SELECT mem_id, chunk_idx, line_start, line_end, raw_cos, csls_score
+                    FROM scored_chunks
+                    WHERE rn <= 2
+                    ORDER BY csls_score DESC, mem_id ASC, chunk_idx ASC
+                    LIMIT $7
                     "#,
                 )
                 .bind(&params.project)
@@ -540,25 +629,19 @@ pub async fn hybrid_search_with_truth(
                 .bind(&kinds)
                 .bind(&prefix)
                 .bind(chunk_limit as i64)
-                .bind(cand as i64)
+                .bind(csls_lambda)
+                .bind(pool_limit)
                 .fetch_all(&mut *tx)
                 .await?
             }
         };
 
         timings.vector_ms = leg.elapsed().as_secs_f64() * 1000.0;
-        let rows: Vec<Candidate> = vec_rows
-            .into_iter()
-            .map(|vc| {
-                winning_chunk_spans.insert(vc.mem_id.clone(), (vc.line_start, vc.line_end));
-                Candidate {
-                    mem_id: vc.mem_id,
-                    score: vc.score,
-                }
-            })
-            .collect();
+        let collapsed = collapse_vector_pool(&vec_pool, cand);
+        winning_chunk_spans = collapsed.spans;
+        raw_vector_cos_by_id = collapsed.raw_cos_by_id;
         lists.push(RankedList {
-            candidates: rows,
+            candidates: collapsed.candidates,
             weight: params.weights[2],
             signal: SignalKind::Vector,
         });
@@ -628,7 +711,7 @@ pub async fn hybrid_search_with_truth(
 
     tx.commit().await?;
 
-    // ── fuse ────────────────────────────────────────────────────────────────
+    // ── fuse (Dynamic DBSF: μ ± 3σ with active-leg weight renormalization) ──
     let rankings: Vec<WeightedRanking> = lists
         .iter()
         .map(|l| WeightedRanking {
@@ -641,7 +724,7 @@ pub async fn hybrid_search_with_truth(
         })
         .collect();
 
-    let fused = rrf_fuse(&rankings, params.rrf_k);
+    let fused = dbsf_fuse(&rankings);
     if fused.is_empty() {
         let project_facts = load_project_truth_facts(pool, &params.project).await?;
         let active_facts = matching_active_truth_facts(&project_facts, query_text, &[]);
@@ -683,7 +766,15 @@ pub async fn hybrid_search_with_truth(
     for list in &lists {
         for c in &list.candidates {
             let sig = signals_by_id.entry(c.mem_id.clone()).or_default();
-            list.signal.set(sig, c.score);
+            let reported = if list.signal == SignalKind::Vector {
+                raw_vector_cos_by_id
+                    .get(&c.mem_id)
+                    .copied()
+                    .unwrap_or(c.score)
+            } else {
+                c.score
+            };
+            list.signal.set(sig, reported);
         }
     }
 
@@ -1176,13 +1267,13 @@ mod tests {
 
     #[test]
     fn chunk_limit_and_ef_search_respect_bounds() {
-        assert_eq!(compute_chunk_limit(1, 20), 80);
+        assert_eq!(compute_chunk_limit(1, 20), 200);
         assert_eq!(compute_chunk_limit(10, 200), 800);
         assert_eq!(compute_chunk_limit(50, 500), 1000);
         assert_eq!(compute_chunk_limit(63, 63), 1000);
         assert_eq!(compute_chunk_limit(100, 1000), 1000);
-        assert_eq!(compute_effective_ef_search(40, 80), 80);
-        assert_eq!(compute_effective_ef_search(200, 80), 200);
+        assert_eq!(compute_effective_ef_search(40, 200), 200);
+        assert_eq!(compute_effective_ef_search(250, 200), 250);
         assert_eq!(compute_effective_ef_search(1500, 800), 1000);
     }
 }

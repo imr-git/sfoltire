@@ -58,7 +58,38 @@
 
 ---
 
+## Hito 2 — Recuperación de Alta Precisión, Compresión de Chats Puros, Conteo Exacto y Semantic Map-Reduce (Commits 7–13)
+
+### Bloque 2A — Mitigación de Hubness (CSLS), Pool Multi-Chunk, Reranking Selectivo y Enriquecimiento Opt-in (Commits 7–9)
+
+8. - [x] **Commit 7** — **Migración `004_lz4_and_csls.sql`, skip stubs `media/image/*`, `CSLS` en registro de query, pool `RN <= 2` y fusión `DBSF` dinámica**
+   - `migrations/004_lz4_and_csls.sql` (aditiva, `IF NOT EXISTS`, sin `BEGIN`/`COMMIT`): compresión `LZ4` en `memory_blocks.raw_content` y `messages.raw_content`; columna `memory_block_chunks.hub_baseline REAL` (nullable); tabla caché `embed_query_bank (space_signature TEXT, query_idx SMALLINT, embedding halfvec(1024))` con limpieza coordinada en `sync_embed_space_signature` y `reset_all_tables`.
+   - Skip de vectorización en stubs vacíos `media/image/*` (~130 chars sin descripción/OCR real), preservando vectorización si el bloque trae texto/OCR real.
+   - `CSLS` hubness en Rust puro (0 BLAS externo, 0 re-embedding de los `~14K` chunks): banco estático de `~128` queries mixtas embeddeadas 1 sola vez usando el **camino de query** (con prefijo `Instruct: ...\nQuery: ` para `InstructQueryOnly`) y cacheadas en `embed_query_bank`; `hub_baseline` = media de las top-10 similitudes coseno contra el banco; cálculo al vuelo en `replace_block_chunks_and_centroids` + backfill CPU puro para `hub_baseline IS NULL`; `SFOLTIRE_CSLS_LAMBDA` (`f64`, default `0.70`, rango `0.0..=1.2`).
+   - Búsqueda vectorial (`db/search.rs`): dos ramas SQL explícitas sin `OR`, `chunk_limit >= 200`, `ef_search = LEAST(1000, GREATEST(200, cfg.hnsw_ef_search, chunk_limit))`, `hnsw.iterative_scan = relaxed_order`, `csls_score = (1.0 - dist) - lambda * coalesce(hub_baseline, 0.0)`, pool multi-chunk `ROW_NUMBER() OVER (PARTITION BY block_id ORDER BY csls_score DESC, chunk_idx ASC) <= 2` (colapso final por `block_id` al construir `SearchHit`, listo para Commit 8), y fusión `DBSF` dinámica que pone peso `0.0` a brazos con `0` hits renormalizando los activos.
+
+9. - [ ] **Commit 8** — **Reranking listwise QPP-gated sobre Top-20/25 crudos**
+   - Disparo condicional por Query Performance Prediction (QPP) sobre el pool `RN <= 2` antes del colapso final por `block_id`, midiendo explícitamente impacto en TTFT del turno siguiente (evitando expulsar el KV cache del chat padre en 1 GPU).
+
+10. - [ ] **Commit 9** — **Enriquecimiento de anclas opt-in (`SFOLTIRE_ANCHOR_ENRICH=false`)**
+    - Generación en background de `anchor_text` repitiendo sujeto/símbolo original solo cuando `SFOLTIRE_ANCHOR_ENRICH=true` y la ventana idle del upstream es `>= 180s`.
+
+### Bloque 2B — Compresión de Chats Puros, Ledger de Eventos, Conteo Exacto y Semantic Map-Reduce (Commits 10–13)
+
+11. - [ ] **Commit 10** — ***Near-Duplicate Collapse* + *Episodic Turn Rollup***
+    - Colapso determinista de párrafos/bloques casi duplicados (`>= 200` chars, `content_sha256` + 4-gram Jaccard → `[same as mem:xxxx]`) y empaquetado episódico de turnos antiguos de chat puro al superar `> 75%` sin bloques grandes plegables, preservando siempre `raw_content` intacto en DB.
+
+12. - [ ] **Commit 11** — **Ledger `session_events` + `sfoltire_count_exact`**
+    - Tabla `session_events` poblada en write-time (`tool_call`, `error_sig`, `file_edit`, `fact_conflict`) y tool HTTP + MCP `sfoltire_count_exact` (`COUNT(*)`, `GROUP BY`, `regexp_matches` sin `LIMIT K`) etiquetado `VERIFIED_TRUE`.
+
+13. - [ ] **Commit 12** — **`sfoltire_count_semantic` (Semantic Map-Reduce)**
+    - Default `filtered` (umbral coseno sobre chunks, sin `LIMIT 10`) y modo `exhaustive`; prefijo corto compartido, `enable_thinking: false`, `json_schema` estricto, concurrencia `1–2`, caché persistente en Postgres `(content_sha256, predicate_hash, map_model)`, siempre etiquetado `SEMANTIC_ESTIMATE`.
+
+14. - [ ] **Commit 13** — **Gate Hito 2**
+    - Verificación falsable integral: `test4-needle v1` (chat puro `> 140K` sin HTTP 400), `test4-needle v2` (`TAIL` + paráfrasis + CSLS/rerank), `RULER (cwe+fwe)`, `OOLONG` y `LongMemEval` frente al baseline `v0.1.7`.
+
+---
+
 ## Hitos Posteriores de `v0.2.0` (Resumen)
-- **Hito 2 — Compresión de chats puros, conteo exacto y Semantic Map-Reduce:** compresión `LZ4` en columnas `TEXT`, *Near-Duplicate Collapse*, *Episodic Turn Rollup*, tabla `session_events`, `sfoltire_count_exact` (`VERIFIED_TRUE`) y `sfoltire_count_semantic` (`SEMANTIC_ESTIMATE` con caché en Postgres).
 - **Hito 3 — Multi-Upstream, `POST /mcp` HTTP y protocolos:** ruteo `/u/<alias>/v1`, passthrough de credenciales cloud, `POST /mcp` Streamable HTTP con observabilidad unificada en Web UI, `/v1/messages` (Anthropic) y `/v1/responses` (OpenAI), más mejoras en `sfoltire integrate`.
 - **Hito 4 — Docker liviano, Web UI/UX, mantenimiento y release:** evaluación de embedder liviano multi-arch, corrección de `SAVED (%)` y filtros/columnas en Web UI, `sfoltire gc`, plegado opcional de audio/video, endurecimiento de instaladores/CI y actualización final verificada de `docs/index.html`.

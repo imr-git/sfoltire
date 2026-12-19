@@ -869,6 +869,9 @@ fn queue_embeddings(gateway: &Gateway, blocks: &[NewMemoryBlock]) -> usize {
     let mut queued = 0;
     for block in blocks {
         let job = crate::embed::EmbedJob::from_new_block_with_target(block, target_chars);
+        if job.chunks.is_empty() {
+            continue;
+        }
         if tx.try_send(job).is_ok() {
             queued += 1;
         }
@@ -892,11 +895,20 @@ pub(crate) async fn embed_sync_with_job(
     let jobs: Vec<crate::embed::EmbedJob> = blocks
         .iter()
         .map(|b| crate::embed::EmbedJob::from_new_block_with_target(b, target_chars))
+        .filter(|j| !j.chunks.is_empty())
         .collect();
     let total = jobs.len();
+    if total == 0 {
+        return 0;
+    }
+    let bank = crate::csls::ensure_query_bank(&gateway.pool, &client)
+        .await
+        .ok()
+        .flatten();
     let mut embedded = 0;
     for batch in jobs.chunks(24) {
-        match crate::embed::encode_jobs_with_client(&client, batch).await {
+        match crate::embed::encode_jobs_with_client_and_bank(&client, batch, bank.as_deref()).await
+        {
             Ok(encoded) => {
                 match store::replace_block_chunks_and_centroids(&gateway.pool, &encoded).await {
                     Ok(saved) => {
@@ -1242,6 +1254,20 @@ pub fn spawn_reembed_job(gateway: Gateway, project: Option<String>, upgrade_lega
                    mb.content_sha256, mb.embedding, mb.priority, mb.session_id, mb.created_at
             FROM memory_blocks mb
             WHERE ($1::text IS NULL OR mb.project = $1)
+              AND NOT (
+                    lower(btrim(mb.path, E' \t\r\n')) LIKE 'media/image/%'
+                AND (
+                      btrim(mb.raw_content, E' \t\r\n') = ''
+                   OR (
+                        position(E'\n' IN btrim(mb.raw_content, E' \t\r\n')) = 0
+                    AND char_length(btrim(mb.raw_content, E' \t\r\n')) <= 240
+                    AND (
+                          lower(btrim(mb.raw_content, E' \t\r\n')) LIKE 'media attachment image/%sha256=%'
+                       OR lower(btrim(mb.raw_content, E' \t\r\n')) LIKE '[folded:image %]'
+                    )
+                   )
+                )
+              )
               AND (
                     mb.embedding IS NULL
                  OR NOT EXISTS (
@@ -1286,6 +1312,11 @@ pub fn spawn_reembed_job(gateway: Gateway, project: Option<String>, upgrade_lega
             return;
         }
 
+        let bank = crate::csls::ensure_query_bank(&gateway.pool, &client)
+            .await
+            .ok()
+            .flatten();
+
         let mut done = 0usize;
         // 24 blocks/batch (~130-220 sub-chunks on legacy >600c blocks):
         // sent in batched HTTP `embed_documents` requests and committed per
@@ -1296,9 +1327,15 @@ pub fn spawn_reembed_job(gateway: Gateway, project: Option<String>, upgrade_lega
             let jobs: Vec<crate::embed::EmbedJob> = batch
                 .iter()
                 .map(|b| crate::embed::EmbedJob::from_memory_block_with_target(b, target_chars))
+                .filter(|j| !j.chunks.is_empty())
                 .collect();
+            if jobs.is_empty() {
+                continue;
+            }
 
-            match crate::embed::encode_jobs_with_client(&client, &jobs).await {
+            match crate::embed::encode_jobs_with_client_and_bank(&client, &jobs, bank.as_deref())
+                .await
+            {
                 Ok(encoded) => {
                     match store::replace_block_chunks_and_centroids(&gateway.pool, &encoded).await {
                         Ok(saved) => {

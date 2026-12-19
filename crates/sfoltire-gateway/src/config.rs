@@ -155,6 +155,9 @@ pub struct Config {
     /// Target Unicode character length for prose/log/tool sub-chunks
     /// (`SFOLTIRE_CHUNK_TARGET_CHARS`, default `800`, clamped to `300..=1400`).
     pub chunk_target_chars: usize,
+    /// CSLS hubness penalty weight (`SFOLTIRE_CSLS_LAMBDA`, default `0.70`,
+    /// clamped to `0.0..=1.2`; `0.0` disables hubness scaling).
+    pub csls_lambda: f64,
 }
 
 impl Default for Config {
@@ -213,6 +216,7 @@ impl Default for Config {
             max_image_edge: 1_536,
             semantic_recall_min_sim: None,
             chunk_target_chars: crate::chunking::DEFAULT_PROSE_CHUNK_TARGET_CHARS,
+            csls_lambda: crate::csls::DEFAULT_CSLS_LAMBDA,
         }
     }
 }
@@ -418,6 +422,16 @@ impl Config {
                         crate::chunking::MIN_PROSE_CHUNK_TARGET_CHARS,
                         crate::chunking::MAX_PROSE_CHUNK_TARGET_CHARS,
                     );
+            }
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_CSLS_LAMBDA") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                let parsed = parse_env::<f64>("SFOLTIRE_CSLS_LAMBDA", trimmed)?;
+                if parsed.is_finite() {
+                    cfg.csls_lambda =
+                        parsed.clamp(crate::csls::MIN_CSLS_LAMBDA, crate::csls::MAX_CSLS_LAMBDA);
+                }
             }
         }
         if let Ok(v) = std::env::var("SFOLTIRE_LOG") {

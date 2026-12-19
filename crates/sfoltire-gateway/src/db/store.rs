@@ -894,6 +894,7 @@ pub async fn replace_block_chunks_and_centroids(
     let mut c_chars = Vec::with_capacity(total_chunks);
     let mut c_embeddings = Vec::with_capacity(total_chunks);
     let mut c_dims = Vec::with_capacity(total_chunks);
+    let mut c_hub_baselines: Vec<Option<f32>> = Vec::with_capacity(total_chunks);
 
     for blk in batch {
         let clean_id = sfoltire_core::strip_nul(&blk.mem_id);
@@ -910,6 +911,7 @@ pub async fn replace_block_chunks_and_centroids(
             c_chars.push(ch.chunk_chars.max(0));
             c_embeddings.push(ch.embedding.clone());
             c_dims.push(blk.raw_dim);
+            c_hub_baselines.push(ch.hub_baseline);
         }
     }
 
@@ -924,15 +926,15 @@ pub async fn replace_block_chunks_and_centroids(
             r#"
             INSERT INTO memory_block_chunks
                 (block_id, project, chunk_idx, line_start, line_end, chunk_chars,
-                 is_legacy_single, embedding, embedding_dim)
+                 is_legacy_single, embedding, embedding_dim, hub_baseline)
             SELECT block_id, project, chunk_idx, line_start, line_end, chunk_chars,
-                   FALSE, embedding, embedding_dim
+                   FALSE, embedding, embedding_dim, hub_baseline
             FROM UNNEST(
                 $1::text[], $2::text[], $3::smallint[], $4::int[],
-                $5::int[], $6::int[], $7::halfvec[], $8::smallint[]
+                $5::int[], $6::int[], $7::halfvec[], $8::smallint[], $9::real[]
             ) AS t(
                 block_id, project, chunk_idx, line_start,
-                line_end, chunk_chars, embedding, embedding_dim
+                line_end, chunk_chars, embedding, embedding_dim, hub_baseline
             )
             "#,
         )
@@ -944,6 +946,7 @@ pub async fn replace_block_chunks_and_centroids(
         .bind(&c_chars)
         .bind(&c_embeddings)
         .bind(&c_dims)
+        .bind(&c_hub_baselines)
         .execute(&mut *tx)
         .await?;
     }
@@ -969,27 +972,159 @@ pub async fn replace_block_chunks_and_centroids(
 }
 
 /// True when any persisted block lacks an embedding, lacks `memory_block_chunks`
-/// rows, or still carries a pre-`003` `is_legacy_single = TRUE` seed row.
+/// rows, or still carries a pre-`003` `is_legacy_single = TRUE` seed row
+/// (excluding bare `media/image/*` placeholder stubs intentionally skipped by
+/// the embedder).
 pub async fn has_blocks_needing_chunk_backfill(pool: &PgPool) -> Result<bool, GatewayError> {
     let needs = sqlx::query_scalar::<_, bool>(
         r#"
         SELECT EXISTS (
             SELECT 1
             FROM memory_blocks mb
-            WHERE mb.embedding IS NULL
-               OR NOT EXISTS (
-                      SELECT 1 FROM memory_block_chunks c WHERE c.block_id = mb.mem_id
-                  )
-               OR EXISTS (
-                      SELECT 1 FROM memory_block_chunks c
-                      WHERE c.block_id = mb.mem_id AND c.is_legacy_single
-                  )
+            WHERE NOT (
+                    lower(btrim(mb.path, E' \t\r\n')) LIKE 'media/image/%'
+                AND (
+                      btrim(mb.raw_content, E' \t\r\n') = ''
+                   OR (
+                        position(E'\n' IN btrim(mb.raw_content, E' \t\r\n')) = 0
+                    AND char_length(btrim(mb.raw_content, E' \t\r\n')) <= 240
+                    AND (
+                          lower(btrim(mb.raw_content, E' \t\r\n')) LIKE 'media attachment image/%sha256=%'
+                       OR lower(btrim(mb.raw_content, E' \t\r\n')) LIKE '[folded:image %]'
+                    )
+                   )
+                )
+            )
+              AND (
+                    mb.embedding IS NULL
+                 OR NOT EXISTS (
+                        SELECT 1 FROM memory_block_chunks c WHERE c.block_id = mb.mem_id
+                    )
+                 OR EXISTS (
+                        SELECT 1 FROM memory_block_chunks c
+                        WHERE c.block_id = mb.mem_id AND c.is_legacy_single
+                    )
+              )
         )
         "#,
     )
     .fetch_one(pool)
     .await?;
     Ok(needs)
+}
+
+// ── CSLS query bank & hub_baseline helpers ──────────────────────────────────
+
+pub async fn load_embed_query_bank(
+    pool: &PgPool,
+    space_signature: &str,
+) -> Result<Vec<HalfVector>, GatewayError> {
+    let rows = sqlx::query_scalar::<_, HalfVector>(
+        r#"
+        SELECT embedding
+        FROM embed_query_bank
+        WHERE space_signature = $1
+        ORDER BY query_idx ASC
+        "#,
+    )
+    .bind(space_signature)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn save_embed_query_bank(
+    pool: &PgPool,
+    space_signature: &str,
+    vectors: &[HalfVector],
+) -> Result<(), GatewayError> {
+    let indices: Vec<i16> = (0..vectors.len())
+        .map(|i| i.min(i16::MAX as usize) as i16)
+        .collect();
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM embed_query_bank WHERE space_signature = $1")
+        .bind(space_signature)
+        .execute(&mut *tx)
+        .await?;
+    if !vectors.is_empty() {
+        sqlx::query(
+            r#"
+            INSERT INTO embed_query_bank (space_signature, query_idx, embedding)
+            SELECT $1, t.query_idx, t.embedding
+            FROM UNNEST($2::smallint[], $3::halfvec[]) AS t(query_idx, embedding)
+            ON CONFLICT (space_signature, query_idx) DO UPDATE SET
+                embedding = EXCLUDED.embedding
+            "#,
+        )
+        .bind(space_signature)
+        .bind(&indices)
+        .bind(vectors)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn has_chunks_needing_hub_baseline(pool: &PgPool) -> Result<bool, GatewayError> {
+    let needs = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM memory_block_chunks WHERE hub_baseline IS NULL)",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(needs)
+}
+
+pub async fn fetch_chunks_missing_hub_baseline(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<(String, i16, HalfVector)>, GatewayError> {
+    let rows = sqlx::query_as::<_, (String, i16, HalfVector)>(
+        r#"
+        SELECT block_id, chunk_idx, embedding
+        FROM memory_block_chunks
+        WHERE hub_baseline IS NULL
+        ORDER BY block_id ASC, chunk_idx ASC
+        LIMIT $1
+        "#,
+    )
+    .bind(limit.max(1))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn update_chunk_hub_baselines(
+    pool: &PgPool,
+    updates: &[(String, i16, f32)],
+) -> Result<u64, GatewayError> {
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let mut block_ids = Vec::with_capacity(updates.len());
+    let mut chunk_idxs = Vec::with_capacity(updates.len());
+    let mut hubs = Vec::with_capacity(updates.len());
+    for (bid, cidx, hub) in updates {
+        block_ids.push(bid.as_str());
+        chunk_idxs.push(*cidx);
+        hubs.push(*hub);
+    }
+    let res = sqlx::query(
+        r#"
+        UPDATE memory_block_chunks AS c
+        SET hub_baseline = u.hub
+        FROM UNNEST($1::text[], $2::smallint[], $3::real[])
+             AS u(block_id, chunk_idx, hub)
+        WHERE c.block_id = u.block_id
+          AND c.chunk_idx = u.chunk_idx
+        "#,
+    )
+    .bind(&block_ids)
+    .bind(&chunk_idxs)
+    .bind(&hubs)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 pub async fn delete_memory_block(pool: &PgPool, mem_id: &str) -> Result<bool, GatewayError> {
@@ -1333,7 +1468,7 @@ pub async fn delete_project_cascade(pool: &PgPool, project: &str) -> Result<bool
 
 pub async fn reset_all_tables(pool: &PgPool) -> Result<(), GatewayError> {
     sqlx::query(
-        "TRUNCATE TABLE truth_facts, code_edges, indexed_files, memory_block_chunks, memory_blocks, messages, sessions, projects CASCADE",
+        "TRUNCATE TABLE truth_facts, code_edges, indexed_files, memory_block_chunks, embed_query_bank, memory_blocks, messages, sessions, projects CASCADE",
     )
     .execute(pool)
     .await?;
@@ -1432,6 +1567,10 @@ pub async fn sync_embed_space_signature(
                 && prev_str != sig
             {
                 let chunks_res = sqlx::query("DELETE FROM memory_block_chunks")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM embed_query_bank WHERE space_signature <> $1")
+                    .bind(sig)
                     .execute(&mut *tx)
                     .await?;
                 let res = sqlx::query(

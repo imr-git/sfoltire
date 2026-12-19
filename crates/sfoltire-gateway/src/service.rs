@@ -755,6 +755,39 @@ impl Gateway {
         {
             let _ = crate::indexer::spawn_reembed_job(self.clone(), None, false);
         }
+        // Ensure CSLS query bank is cached (1x per vector space, query register)
+        // and backfill any NULL `hub_baseline` rows purely on CPU without
+        // re-embedding stored chunks.
+        if let Some(client) = self.embed_client() {
+            let pool = self.pool.clone();
+            tokio::spawn(async move {
+                match crate::csls::ensure_query_bank(&pool, &client).await {
+                    Ok(Some(bank)) => {
+                        if store::has_chunks_needing_hub_baseline(&pool)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            match crate::csls::backfill_missing_hub_baselines(&pool, bank).await {
+                                Ok(n) if n > 0 => {
+                                    tracing::info!(
+                                        chunks = n,
+                                        "backfilled CSLS hub_baseline on CPU without re-embedding"
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "CSLS hub_baseline CPU backfill failed");
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "CSLS query bank initialization failed");
+                    }
+                }
+            });
+        }
         Ok(invalidated)
     }
 
@@ -913,6 +946,7 @@ impl Gateway {
             trgm_threshold: self.config().trgm_threshold,
             include_ppr: req.include_ppr,
             exclude_session_folds: req.exclude_session_folds,
+            csls_lambda: self.config().csls_lambda,
         };
         self.activity.record_search();
         let (hits, facts, mut leg_timings) =
@@ -1203,6 +1237,9 @@ impl Gateway {
                         for block in &all_new_blocks {
                             let job =
                                 EmbedJob::from_new_block_with_target(block, chunk_target_chars);
+                            if job.chunks.is_empty() {
+                                continue;
+                            }
                             if tx.try_send(job).is_err() {
                                 tracing::warn!("embedding queue full; block stored without vector");
                             }
