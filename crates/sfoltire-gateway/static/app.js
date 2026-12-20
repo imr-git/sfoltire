@@ -3418,7 +3418,7 @@ function renderSystem() {
           ["PG Connections", `${num(pg.active_queries)} active / ${num(pg.total_connections)} total`],
           ["Writes (last 60s)", `${num(pg.writes_60s)} total (${num(pg.messages_last_60s)} msgs · ${num(pg.blocks_last_60s)} blocks · ${num(pg.facts_last_60s)} facts)`],
           ["Latest MCP/DB Write", pg.last_write_project ? `${pg.last_write_project}${pg.last_write_agent ? " by " + pg.last_write_agent : ""} (${fmtTime(pg.last_write_at)})` : "quiet"],
-          ["Gateway Totals", `${num(gw.total_proxy_requests || 0)} proxy turns · ${num(gw.total_rescues || 0)} rescues · ${num(gw.total_searches || 0)} hybrid searches`],
+          ["Gateway Totals", `${num(gw.total_proxy_requests || 0)} proxy turns · ${num(gw.total_rescues || 0)} rescues · ${num(gw.total_searches || 0)} hybrid searches · ${num(gw.total_mcp_calls || 0)} MCP calls`],
         ])
       )
     );

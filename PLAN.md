@@ -120,7 +120,7 @@
     - Tabla de upstreams nombrados (`SFOLTIRE_UPSTREAMS` / settings JSON) + ruteo composable `/u/<alias>/v1`, `/p/<slug>/u/<alias>/v1` y header `X-Sfoltire-Upstream: <alias>` para operar modelos locales (`Qwen4`, `Gemma 4`, `Ollama`) y APIs cloud (`DeepSeek`, `OpenRouter`, `OpenAI`, `Anthropic`) en paralelo sobre la misma base PostgreSQL.
     - Passthrough seguro de `Authorization` / `SFOLTIRE_UPSTREAM_<ALIAS>_API_KEY` (jamás persistido en `messages`, `sessions` ni logs) y aislamiento de telemetría de sesión (`EpochPolicy`, `last_prompt_tokens`, `last_cached_tokens`) al cambiar `(upstream_alias, model)`.
 
-16. - [ ] **Commit 15** — **`POST /mcp` Streamable HTTP integrado en `sfoltire serve` (`:8083/mcp` y `/p/<slug>/mcp`)**
+16. - [x] **Commit 15** — **`POST /mcp` Streamable HTTP integrado en `sfoltire serve` (`:8083/mcp` y `/p/<slug>/mcp`)**
     - Endpoint JSON-RPC / Streamable HTTP MCP servido directamente por el proceso Axum principal (cero OpenSSL, reutilizando `SfoltireMcp` y auth Bearer cuando `SFOLTIRE_API_TOKEN` está activo).
     - Ruteo `/p/<slug>/mcp` para aislamiento automático por proyecto sin `stdio` ni `mcpo`, y visibilidad unificada en vivo de llamadas MCP en `Gateway.activity` y Web UI.
 

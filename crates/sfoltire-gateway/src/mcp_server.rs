@@ -56,17 +56,419 @@ const MAX_BATCH_RECALL_IDS: usize = 25;
 pub struct SfoltireMcp {
     gateway: Gateway,
     tool_router: ToolRouter<Self>,
+    scoped_project: Option<String>,
+}
+
+/// Outcome of handling an HTTP `POST /mcp` JSON-RPC payload.
+#[derive(Debug)]
+pub enum McpHttpOutcome {
+    /// Body contained only JSON-RPC notifications or client responses (`202 Accepted`).
+    Accepted,
+    /// Single JSON-RPC response object or batch response array.
+    Response { body: Value, is_initialize: bool },
+}
+
+const SUPPORTED_MCP_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_MCP_PROTOCOL: &str = "2025-03-26";
+
+pub fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    if let Some(req) = requested.map(str::trim) {
+        for &supported in SUPPORTED_MCP_PROTOCOLS {
+            if req == supported {
+                return supported;
+            }
+        }
+    }
+    DEFAULT_MCP_PROTOCOL
+}
+
+fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>, data: Option<Value>) -> Value {
+    let mut err = serde_json::Map::new();
+    err.insert("code".to_string(), Value::from(code));
+    err.insert("message".to_string(), Value::String(message.into()));
+    if let Some(d) = data {
+        err.insert("data".to_string(), d);
+    }
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": Value::Object(err),
+    })
+}
+
+fn jsonrpc_result(id: Value, result: Value) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
 }
 
 impl SfoltireMcp {
     pub fn new(gateway: Gateway) -> Self {
+        Self::with_scoped_project(gateway, None)
+    }
+
+    pub fn with_scoped_project(gateway: Gateway, scoped_project: Option<String>) -> Self {
         let mut tool_router = Self::tool_router();
         for route in tool_router.map.values_mut() {
             compact_input_schema(&mut route.attr.input_schema);
         }
+        let scoped_project = scoped_project
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             gateway,
             tool_router,
+            scoped_project,
+        }
+    }
+
+    fn resolve_project_opt(&self, explicit: Option<String>) -> Option<String> {
+        match explicit {
+            Some(p) if !p.trim().is_empty() => Some(p),
+            _ => self.scoped_project.clone(),
+        }
+    }
+
+    async fn resolve_effective_project(&self, explicit: Option<String>) -> String {
+        match self.resolve_project_opt(explicit) {
+            Some(p) => p,
+            None => self.gateway.active_default_project().await,
+        }
+    }
+
+    async fn run_instrumented<F>(
+        &self,
+        tool_name: &str,
+        explicit_project: Option<&str>,
+        fut: F,
+    ) -> Result<CallToolResult, ErrorData>
+    where
+        F: std::future::Future<Output = Result<CallToolResult, ErrorData>>,
+    {
+        self.gateway.activity.record_mcp_call();
+        let effective_project = match explicit_project.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => p.to_string(),
+            None => match &self.scoped_project {
+                Some(p) => p.clone(),
+                None => self.gateway.active_default_project().await,
+            },
+        };
+        let guard = self.gateway.activity.begin_job(
+            effective_project,
+            format!("mcp:{tool_name}"),
+            "running",
+            1,
+        );
+        let res = fut.await;
+        match &res {
+            Ok(call_res) => {
+                let is_err = call_res.is_error.unwrap_or(false);
+                let summary = if is_err {
+                    format!("{tool_name} returned error result")
+                } else {
+                    format!("{tool_name} ok")
+                };
+                guard.finish(!is_err, 1, Some(summary));
+            }
+            Err(err) => {
+                guard.finish(false, 1, Some(format!("{tool_name}: {}", err.message)));
+            }
+        }
+        res
+    }
+
+    /// Handle a Streamable HTTP `POST /mcp` JSON-RPC 2.0 body (single object or batch).
+    pub async fn handle_http_payload(&self, raw_body: &[u8]) -> McpHttpOutcome {
+        let parsed: Value = match serde_json::from_slice(raw_body) {
+            Ok(v) => v,
+            Err(e) => {
+                return McpHttpOutcome::Response {
+                    body: jsonrpc_error(Value::Null, -32700, format!("Parse error: {e}"), None),
+                    is_initialize: false,
+                };
+            }
+        };
+
+        match parsed {
+            Value::Object(obj) => {
+                let is_init_req = obj.get("method").and_then(Value::as_str) == Some("initialize");
+                match self.handle_jsonrpc_object(obj).await {
+                    Some(resp) => {
+                        let is_initialize = is_init_req && resp.get("error").is_none();
+                        McpHttpOutcome::Response {
+                            body: resp,
+                            is_initialize,
+                        }
+                    }
+                    None => McpHttpOutcome::Accepted,
+                }
+            }
+            Value::Array(items) => {
+                if items.is_empty() {
+                    return McpHttpOutcome::Response {
+                        body: jsonrpc_error(
+                            Value::Null,
+                            -32600,
+                            "Invalid Request: empty JSON-RPC batch",
+                            None,
+                        ),
+                        is_initialize: false,
+                    };
+                }
+                let mut responses = Vec::with_capacity(items.len());
+                let mut any_init = false;
+                for item in items {
+                    match item {
+                        Value::Object(obj) => {
+                            let is_init_req =
+                                obj.get("method").and_then(Value::as_str) == Some("initialize");
+                            if let Some(resp) = self.handle_jsonrpc_object(obj).await {
+                                if is_init_req && resp.get("error").is_none() {
+                                    any_init = true;
+                                }
+                                responses.push(resp);
+                            }
+                        }
+                        _ => {
+                            responses.push(jsonrpc_error(
+                                Value::Null,
+                                -32600,
+                                "Invalid Request: batch element must be a JSON object",
+                                None,
+                            ));
+                        }
+                    }
+                }
+                if responses.is_empty() {
+                    McpHttpOutcome::Accepted
+                } else {
+                    McpHttpOutcome::Response {
+                        body: Value::Array(responses),
+                        is_initialize: any_init,
+                    }
+                }
+            }
+            _ => McpHttpOutcome::Response {
+                body: jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: expected JSON-RPC object or batch array",
+                    None,
+                ),
+                is_initialize: false,
+            },
+        }
+    }
+
+    async fn handle_jsonrpc_object(
+        &self,
+        mut obj: serde_json::Map<String, Value>,
+    ) -> Option<Value> {
+        let id_opt = obj.remove("id");
+        let method_val = obj.remove("method");
+
+        // Client-to-server JSON-RPC response (no `method`, has `result` or `error`)
+        if method_val.is_none() && (obj.contains_key("result") || obj.contains_key("error")) {
+            return None;
+        }
+
+        let jsonrpc_ok = obj
+            .get("jsonrpc")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v == "2.0");
+
+        let method = match method_val {
+            Some(Value::String(m)) if !m.is_empty() => m,
+            _ => {
+                let id = id_opt.unwrap_or(Value::Null);
+                return Some(jsonrpc_error(
+                    id,
+                    -32600,
+                    "Invalid Request: missing or invalid 'method'",
+                    None,
+                ));
+            }
+        };
+
+        // Any JSON-RPC notification (no `id` field) produces no response object.
+        let id = id_opt?;
+
+        if !jsonrpc_ok {
+            return Some(jsonrpc_error(
+                id,
+                -32600,
+                "Invalid Request: 'jsonrpc' must be \"2.0\"",
+                None,
+            ));
+        }
+
+        let params = obj.remove("params").unwrap_or(Value::Null);
+
+        match method.as_str() {
+            "initialize" => {
+                let requested = params
+                    .as_object()
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(Value::as_str);
+                let protocol_version = negotiate_protocol_version(requested);
+                let info = self.get_info();
+                let mut result = serde_json::json!({
+                    "protocolVersion": protocol_version,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "sfoltire",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                });
+                if let Some(instructions) = info.instructions {
+                    if let Some(map) = result.as_object_mut() {
+                        map.insert("instructions".to_string(), Value::String(instructions));
+                    }
+                }
+                Some(jsonrpc_result(id, result))
+            }
+            "ping" => Some(jsonrpc_result(id, serde_json::json!({}))),
+            "tools/list" => {
+                let tools = self.tool_router.list_all();
+                Some(jsonrpc_result(id, serde_json::json!({ "tools": tools })))
+            }
+            "tools/call" => Some(self.handle_tools_call(id, params).await),
+            other => Some(jsonrpc_error(
+                id,
+                -32601,
+                format!("Method not found: {other}"),
+                None,
+            )),
+        }
+    }
+
+    async fn handle_tools_call(&self, id: Value, params: Value) -> Value {
+        let Some(mut map) = params.as_object().cloned() else {
+            return jsonrpc_error(
+                id,
+                -32602,
+                "Invalid params: tools/call expects an object with 'name'",
+                None,
+            );
+        };
+        let Some(name) = map
+            .remove("name")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.is_empty())
+        else {
+            return jsonrpc_error(id, -32602, "Invalid params: missing tool 'name'", None);
+        };
+        let args = match map.remove("arguments") {
+            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+            Some(v @ Value::Object(_)) => v,
+            Some(_) => {
+                return jsonrpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: 'arguments' must be a JSON object",
+                    None,
+                );
+            }
+        };
+
+        let call_res = match name.as_str() {
+            "recall_memory" => match serde_json::from_value::<RecallInput>(args) {
+                Ok(input) => self.recall_memory(Parameters(input)).await,
+                Err(e) => Err(ErrorData::invalid_params(
+                    format!("invalid arguments for recall_memory: {e}"),
+                    None,
+                )),
+            },
+            "search_hybrid" => match serde_json::from_value::<SearchInput>(args) {
+                Ok(input) => self.search_hybrid(Parameters(input)).await,
+                Err(e) => Err(ErrorData::invalid_params(
+                    format!("invalid arguments for search_hybrid: {e}"),
+                    None,
+                )),
+            },
+            "truth_query" => match serde_json::from_value::<TruthQueryInput>(args) {
+                Ok(input) => self.truth_query(Parameters(input)).await,
+                Err(e) => Err(ErrorData::invalid_params(
+                    format!("invalid arguments for truth_query: {e}"),
+                    None,
+                )),
+            },
+            "report_fact" => match serde_json::from_value::<ReportFactInput>(args) {
+                Ok(input) => self.report_fact(Parameters(input)).await,
+                Err(e) => Err(ErrorData::invalid_params(
+                    format!("invalid arguments for report_fact: {e}"),
+                    None,
+                )),
+            },
+            "list_projects" => self.list_projects().await,
+            "blackboard_stats" => match serde_json::from_value::<BlackboardInput>(args) {
+                Ok(input) => self.blackboard_stats(Parameters(input)).await,
+                Err(e) => Err(ErrorData::invalid_params(
+                    format!("invalid arguments for blackboard_stats: {e}"),
+                    None,
+                )),
+            },
+            "upsert_project" => {
+                let mut args = args;
+                if let (Some(slug), Some(obj)) = (&self.scoped_project, args.as_object_mut()) {
+                    let missing_or_empty = match obj.get("project") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(s)) => s.trim().is_empty(),
+                        _ => false,
+                    };
+                    if missing_or_empty {
+                        obj.insert("project".to_string(), Value::String(slug.clone()));
+                    }
+                }
+                match serde_json::from_value::<UpsertProjectMcpInput>(args) {
+                    Ok(input) => self.upsert_project(Parameters(input)).await,
+                    Err(e) => Err(ErrorData::invalid_params(
+                        format!("invalid arguments for upsert_project: {e}"),
+                        None,
+                    )),
+                }
+            }
+            "count_exact" => match serde_json::from_value::<CountExactInput>(args) {
+                Ok(input) => self.count_exact(Parameters(input)).await,
+                Err(e) => Err(ErrorData::invalid_params(
+                    format!("invalid arguments for count_exact: {e}"),
+                    None,
+                )),
+            },
+            "count_semantic" => match serde_json::from_value::<CountSemanticInput>(args) {
+                Ok(input) => self.count_semantic(Parameters(input)).await,
+                Err(e) => Err(ErrorData::invalid_params(
+                    format!("invalid arguments for count_semantic: {e}"),
+                    None,
+                )),
+            },
+            "code_inspect" => match serde_json::from_value::<CodeInspectInput>(args) {
+                Ok(input) => self.code_inspect(Parameters(input)).await,
+                Err(e) => Err(ErrorData::invalid_params(
+                    format!("invalid arguments for code_inspect: {e}"),
+                    None,
+                )),
+            },
+            unknown => {
+                return jsonrpc_error(id, -32601, format!("Unknown tool: {unknown}"), None);
+            }
+        };
+
+        match call_res {
+            Ok(result) => match serde_json::to_value(&result) {
+                Ok(val) => jsonrpc_result(id, val),
+                Err(e) => jsonrpc_error(
+                    id,
+                    -32603,
+                    format!("failed to serialize CallToolResult: {e}"),
+                    None,
+                ),
+            },
+            Err(err) => jsonrpc_error(id, err.code.0, err.message.into_owned(), err.data),
         }
     }
 }
@@ -764,119 +1166,119 @@ impl SfoltireMcp {
         &self,
         Parameters(input): Parameters<RecallInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ids = parse_mem_ids(&input.mem_id);
-        if ids.is_empty() {
-            return Err(ErrorData::invalid_params("mem_id must not be empty", None));
-        }
-
-        if ids.len() == 1 {
-            let mem_id = &ids[0];
-            let block = self
-                .gateway
-                .recall(mem_id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| {
-                    ErrorData::internal_error(format!("memory block {mem_id} not found"), None)
-                })?;
-            let (content, total_lines, total_chars, truncated) = slice_recalled_content(
-                &block.raw_content,
-                block.line_start,
-                input.line_start,
-                input.line_end,
-                input.grep.as_deref(),
-                input.max_chars,
-            );
-            crate::db::session_events::record_event_best_effort(
-                &self.gateway.pool,
-                &crate::db::session_events::NewSessionEvent {
-                    project: &block.project,
-                    session_id: block.session_id,
-                    turn_idx: None,
-                    block_id: &block.mem_id,
-                    event_kind: "mcp_recall",
-                    tool_name: "recall_memory",
-                    target_ref: &block.path,
-                    error_sig: "",
-                    outcome: "ok",
-                },
-            )
-            .await;
-            return json_result(&RecalledBlock {
-                mem_id: block.mem_id,
-                project: block.project,
-                source_kind: block.source_kind,
-                path: block.path,
-                symbol: block.symbol,
-                line_start: block.line_start,
-                line_end: block.line_end,
-                total_lines,
-                total_chars,
-                truncated,
-                content,
-            });
-        }
-
-        let mut blocks = Vec::with_capacity(ids.len());
-        let mut missing = Vec::new();
-        for mem_id in &ids {
-            match self.gateway.recall(mem_id).await.map_err(internal)? {
-                Some(block) => {
-                    let (content, total_lines, total_chars, truncated) = slice_recalled_content(
-                        &block.raw_content,
-                        block.line_start,
-                        input.line_start,
-                        input.line_end,
-                        input.grep.as_deref(),
-                        input.max_chars,
-                    );
-                    crate::db::session_events::record_event_best_effort(
-                        &self.gateway.pool,
-                        &crate::db::session_events::NewSessionEvent {
-                            project: &block.project,
-                            session_id: block.session_id,
-                            turn_idx: None,
-                            block_id: &block.mem_id,
-                            event_kind: "mcp_recall",
-                            tool_name: "recall_memory",
-                            target_ref: &block.path,
-                            error_sig: "",
-                            outcome: "ok",
-                        },
-                    )
-                    .await;
-                    blocks.push(RecalledBlock {
-                        mem_id: block.mem_id,
-                        project: block.project,
-                        source_kind: block.source_kind,
-                        path: block.path,
-                        symbol: block.symbol,
-                        line_start: block.line_start,
-                        line_end: block.line_end,
-                        total_lines,
-                        total_chars,
-                        truncated,
-                        content,
-                    });
-                }
-                None => missing.push(mem_id.clone()),
+        self.run_instrumented("recall_memory", None, async move {
+            let ids = parse_mem_ids(&input.mem_id);
+            if ids.is_empty() {
+                return Err(ErrorData::invalid_params("mem_id must not be empty", None));
             }
-        }
-        json_result(&BatchRecallOutput {
-            count: blocks.len(),
-            blocks,
-            missing,
+
+            if ids.len() == 1 {
+                let mem_id = &ids[0];
+                let block = self
+                    .gateway
+                    .recall(mem_id)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(|| {
+                        ErrorData::internal_error(format!("memory block {mem_id} not found"), None)
+                    })?;
+                let (content, total_lines, total_chars, truncated) = slice_recalled_content(
+                    &block.raw_content,
+                    block.line_start,
+                    input.line_start,
+                    input.line_end,
+                    input.grep.as_deref(),
+                    input.max_chars,
+                );
+                crate::db::session_events::record_event_best_effort(
+                    &self.gateway.pool,
+                    &crate::db::session_events::NewSessionEvent {
+                        project: &block.project,
+                        session_id: block.session_id,
+                        turn_idx: None,
+                        block_id: &block.mem_id,
+                        event_kind: "mcp_recall",
+                        tool_name: "recall_memory",
+                        target_ref: &block.path,
+                        error_sig: "",
+                        outcome: "ok",
+                    },
+                )
+                .await;
+                return json_result(&RecalledBlock {
+                    mem_id: block.mem_id,
+                    project: block.project,
+                    source_kind: block.source_kind,
+                    path: block.path,
+                    symbol: block.symbol,
+                    line_start: block.line_start,
+                    line_end: block.line_end,
+                    total_lines,
+                    total_chars,
+                    truncated,
+                    content,
+                });
+            }
+
+            let mut blocks = Vec::with_capacity(ids.len());
+            let mut missing = Vec::new();
+            for mem_id in &ids {
+                match self.gateway.recall(mem_id).await.map_err(internal)? {
+                    Some(block) => {
+                        let (content, total_lines, total_chars, truncated) = slice_recalled_content(
+                            &block.raw_content,
+                            block.line_start,
+                            input.line_start,
+                            input.line_end,
+                            input.grep.as_deref(),
+                            input.max_chars,
+                        );
+                        crate::db::session_events::record_event_best_effort(
+                            &self.gateway.pool,
+                            &crate::db::session_events::NewSessionEvent {
+                                project: &block.project,
+                                session_id: block.session_id,
+                                turn_idx: None,
+                                block_id: &block.mem_id,
+                                event_kind: "mcp_recall",
+                                tool_name: "recall_memory",
+                                target_ref: &block.path,
+                                error_sig: "",
+                                outcome: "ok",
+                            },
+                        )
+                        .await;
+                        blocks.push(RecalledBlock {
+                            mem_id: block.mem_id,
+                            project: block.project,
+                            source_kind: block.source_kind,
+                            path: block.path,
+                            symbol: block.symbol,
+                            line_start: block.line_start,
+                            line_end: block.line_end,
+                            total_lines,
+                            total_chars,
+                            truncated,
+                            content,
+                        });
+                    }
+                    None => missing.push(mem_id.clone()),
+                }
+            }
+            json_result(&BatchRecallOutput {
+                count: blocks.len(),
+                blocks,
+                missing,
+            })
         })
+        .await
     }
 
     pub async fn execute_search_hybrid(
         &self,
         input: SearchInput,
     ) -> Result<SearchOutput, crate::error::GatewayError> {
-        let project = match input.project.clone() {
-            Some(p) if !p.trim().is_empty() => p,
-            _ => self.gateway.active_default_project().await,
-        };
+        let project = self.resolve_effective_project(input.project.clone()).await;
         let top_k = Some(input.top_k.unwrap_or(8).clamp(1, 50));
         let query_for_event = input.query.clone();
         let (hits, facts, timings) = self
@@ -935,8 +1337,12 @@ impl SfoltireMcp {
         &self,
         Parameters(input): Parameters<SearchInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let output = self.execute_search_hybrid(input).await.map_err(internal)?;
-        json_result(&output)
+        let explicit_proj = input.project.clone();
+        self.run_instrumented("search_hybrid", explicit_proj.as_deref(), async move {
+            let output = self.execute_search_hybrid(input).await.map_err(internal)?;
+            json_result(&output)
+        })
+        .await
     }
 
     #[tool(
@@ -949,31 +1355,34 @@ impl SfoltireMcp {
         )
     )]
     async fn list_projects(&self) -> Result<CallToolResult, ErrorData> {
-        let projects = introspect::list_projects(&self.gateway.pool)
-            .await
-            .map_err(internal)?;
-        let rows: Vec<ProjectInfo> = projects
-            .into_iter()
-            .map(|p| ProjectInfo {
-                title: if p.title == p.project {
-                    String::new()
-                } else {
-                    p.title
-                },
-                project: p.project,
-                description: p.description,
-                source_kind: p.source_kind,
-                root_path: p.root_path,
-                blocks: p.blocks,
-                embeddings: p.embeddings,
-                edges: p.edges,
-                truth_facts: p.truth_facts,
+        self.run_instrumented("list_projects", None, async move {
+            let projects = introspect::list_projects(&self.gateway.pool)
+                .await
+                .map_err(internal)?;
+            let rows: Vec<ProjectInfo> = projects
+                .into_iter()
+                .map(|p| ProjectInfo {
+                    title: if p.title == p.project {
+                        String::new()
+                    } else {
+                        p.title
+                    },
+                    project: p.project,
+                    description: p.description,
+                    source_kind: p.source_kind,
+                    root_path: p.root_path,
+                    blocks: p.blocks,
+                    embeddings: p.embeddings,
+                    edges: p.edges,
+                    truth_facts: p.truth_facts,
+                })
+                .collect();
+            json_result(&ProjectsOutput {
+                count: rows.len(),
+                projects: rows,
             })
-            .collect();
-        json_result(&ProjectsOutput {
-            count: rows.len(),
-            projects: rows,
         })
+        .await
     }
 
     #[tool(
@@ -989,93 +1398,95 @@ impl SfoltireMcp {
         &self,
         Parameters(input): Parameters<TruthQueryInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let project = match input.project.clone() {
-            Some(p) if !p.trim().is_empty() => p,
-            _ => self.gateway.active_default_project().await,
-        };
-        let subject = input.subject.as_deref().unwrap_or("*").trim();
-        let status_norm = input
-            .status
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_uppercase);
+        let explicit_proj = input.project.clone();
+        self.run_instrumented("truth_query", explicit_proj.as_deref(), async move {
+            let project = self.resolve_effective_project(input.project.clone()).await;
+            let subject = input.subject.as_deref().unwrap_or("*").trim();
+            let status_norm = input
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_uppercase);
 
-        let wants_superseded = status_norm.as_deref() == Some("SUPERSEDED");
-        let include_revoked = input.include_revoked.unwrap_or(false) || wants_superseded;
+            let wants_superseded = status_norm.as_deref() == Some("SUPERSEDED");
+            let include_revoked = input.include_revoked.unwrap_or(false) || wants_superseded;
 
-        if subject.is_empty() || subject == "*" {
-            let limit = input.limit.unwrap_or(10).clamp(1, 100) as i64;
-            let status_vec: Option<Vec<String>> = match status_norm.as_deref() {
-                Some("*") | Some("ALL") => None,
-                Some(st) => Some(vec![st.to_string()]),
-                None if include_revoked => None,
-                None => Some(vec![
-                    "VERIFIED_TRUE".to_string(),
-                    "CLAIMED".to_string(),
-                    "STALE".to_string(),
-                    "FALSIFIED".to_string(),
-                ]),
-            };
-            let rows = introspect::list_truth_with_options(
-                &self.gateway.pool,
-                &project,
-                None,
-                status_vec.as_deref(),
-                limit,
-                include_revoked,
-            )
-            .await
-            .map_err(internal)?;
-            let full_values = input.full.unwrap_or(false);
-            let filtered: Vec<Fact> = rows
-                .into_iter()
-                .filter(|f| input.predicate.as_deref().is_none_or(|p| f.predicate == p))
-                .map(|row| {
-                    let mut fact = Fact::from(row);
-                    if !full_values {
-                        fact.value = compact_fact_value(&fact.value, WILDCARD_FACT_VALUE_MAX_CHARS);
-                    }
-                    fact
-                })
-                .collect();
-            return json_result(&TruthOutput {
-                project,
-                subject: "*".to_string(),
-                current: None,
-                stale_fact: None,
-                history: filtered,
-            });
-        }
-
-        let answer = self
-            .gateway
-            .truth_with_options(
-                Some(project.clone()),
-                subject,
-                input.predicate.as_deref(),
-                include_revoked,
-            )
-            .await
-            .map_err(internal)?;
-        let matches_status = |f: &TruthFact| -> bool {
-            match status_norm.as_deref() {
-                None | Some("*") | Some("ALL") => true,
-                Some(st) => f.truth_status.eq_ignore_ascii_case(st),
+            if subject.is_empty() || subject == "*" {
+                let limit = input.limit.unwrap_or(10).clamp(1, 100) as i64;
+                let status_vec: Option<Vec<String>> = match status_norm.as_deref() {
+                    Some("*") | Some("ALL") => None,
+                    Some(st) => Some(vec![st.to_string()]),
+                    None if include_revoked => None,
+                    None => Some(vec![
+                        "VERIFIED_TRUE".to_string(),
+                        "CLAIMED".to_string(),
+                        "STALE".to_string(),
+                        "FALSIFIED".to_string(),
+                    ]),
+                };
+                let rows = introspect::list_truth_with_options(
+                    &self.gateway.pool,
+                    &project,
+                    None,
+                    status_vec.as_deref(),
+                    limit,
+                    include_revoked,
+                )
+                .await
+                .map_err(internal)?;
+                let full_values = input.full.unwrap_or(false);
+                let filtered: Vec<Fact> = rows
+                    .into_iter()
+                    .filter(|f| input.predicate.as_deref().is_none_or(|p| f.predicate == p))
+                    .map(|row| {
+                        let mut fact = Fact::from(row);
+                        if !full_values {
+                            fact.value =
+                                compact_fact_value(&fact.value, WILDCARD_FACT_VALUE_MAX_CHARS);
+                        }
+                        fact
+                    })
+                    .collect();
+                return json_result(&TruthOutput {
+                    project,
+                    subject: "*".to_string(),
+                    current: None,
+                    stale_fact: None,
+                    history: filtered,
+                });
             }
-        };
-        json_result(&TruthOutput {
-            project,
-            subject: subject.to_string(),
-            current: answer.current.filter(matches_status).map(Fact::from),
-            stale_fact: answer.stale_fact.filter(matches_status).map(Fact::from),
-            history: answer
-                .history
-                .into_iter()
-                .filter(matches_status)
-                .map(Fact::from)
-                .collect(),
+
+            let answer = self
+                .gateway
+                .truth_with_options(
+                    Some(project.clone()),
+                    subject,
+                    input.predicate.as_deref(),
+                    include_revoked,
+                )
+                .await
+                .map_err(internal)?;
+            let matches_status = |f: &TruthFact| -> bool {
+                match status_norm.as_deref() {
+                    None | Some("*") | Some("ALL") => true,
+                    Some(st) => f.truth_status.eq_ignore_ascii_case(st),
+                }
+            };
+            json_result(&TruthOutput {
+                project,
+                subject: subject.to_string(),
+                current: answer.current.filter(matches_status).map(Fact::from),
+                stale_fact: answer.stale_fact.filter(matches_status).map(Fact::from),
+                history: answer
+                    .history
+                    .into_iter()
+                    .filter(matches_status)
+                    .map(Fact::from)
+                    .collect(),
+            })
         })
+        .await
     }
 
     #[tool(
@@ -1091,30 +1502,31 @@ impl SfoltireMcp {
         &self,
         Parameters(input): Parameters<ReportFactInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let project = match input.project.clone() {
-            Some(p) if !p.trim().is_empty() => p,
-            _ => self.gateway.active_default_project().await,
-        };
-        let fact = NewFact {
-            project,
-            subject: input.subject,
-            predicate: input.predicate,
-            value_json: input.value,
-            truth_status: input
-                .truth_status
-                .unwrap_or_else(|| "VERIFIED_TRUE".to_string()),
-            depends_on_paths: input.depends_on_paths.unwrap_or_default(),
-            evidence_type: input.evidence_type.unwrap_or_else(|| "mcp".to_string()),
-            evidence_ref: input.evidence_ref.unwrap_or_default(),
-            author_agent: input.author_agent.unwrap_or_else(|| "mcp".to_string()),
-            author_model: input.author_model.unwrap_or_default(),
-            session_id: None,
-            confidence: input.confidence.unwrap_or(1.0),
-        };
-        let stored = self.gateway.report_fact(fact).await.map_err(internal)?;
-        json_result(&ReportOutput {
-            fact: Fact::from(stored),
+        let explicit_proj = input.project.clone();
+        self.run_instrumented("report_fact", explicit_proj.as_deref(), async move {
+            let project = self.resolve_effective_project(input.project.clone()).await;
+            let fact = NewFact {
+                project,
+                subject: input.subject,
+                predicate: input.predicate,
+                value_json: input.value,
+                truth_status: input
+                    .truth_status
+                    .unwrap_or_else(|| "VERIFIED_TRUE".to_string()),
+                depends_on_paths: input.depends_on_paths.unwrap_or_default(),
+                evidence_type: input.evidence_type.unwrap_or_else(|| "mcp".to_string()),
+                evidence_ref: input.evidence_ref.unwrap_or_default(),
+                author_agent: input.author_agent.unwrap_or_else(|| "mcp".to_string()),
+                author_model: input.author_model.unwrap_or_default(),
+                session_id: None,
+                confidence: input.confidence.unwrap_or(1.0),
+            };
+            let stored = self.gateway.report_fact(fact).await.map_err(internal)?;
+            json_result(&ReportOutput {
+                fact: Fact::from(stored),
+            })
         })
+        .await
     }
 
     #[tool(
@@ -1130,12 +1542,17 @@ impl SfoltireMcp {
         &self,
         Parameters(input): Parameters<BlackboardInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let stats = self
-            .gateway
-            .blackboard_stats(input.project)
-            .await
-            .map_err(internal)?;
-        json_result(&stats)
+        let project = self.resolve_project_opt(input.project);
+        let proj_ref = project.clone();
+        self.run_instrumented("blackboard_stats", proj_ref.as_deref(), async move {
+            let stats = self
+                .gateway
+                .blackboard_stats(project)
+                .await
+                .map_err(internal)?;
+            json_result(&stats)
+        })
+        .await
     }
 
     #[tool(
@@ -1151,52 +1568,61 @@ impl SfoltireMcp {
         &self,
         Parameters(input): Parameters<UpsertProjectMcpInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let docs = input
-            .documents
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| {
-                let title = d
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        d.path
-                            .as_deref()
-                            .map(str::trim)
-                            .and_then(|p| std::path::Path::new(p).file_name())
-                            .and_then(|n| n.to_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("untitled")
-                            .to_string()
-                    });
-                crate::service::UpsertDocumentInput {
-                    title,
-                    content: d.content,
-                    path: d.path,
-                }
-            })
-            .collect();
-        let req = crate::service::UpsertProjectInput {
-            project: input.project,
-            title: input.title,
-            description: input.description,
-            source_kind: input.source_kind,
-            root_path: input.root_path,
-            index_root: input.index_root.unwrap_or(false),
-            documents: docs,
-            embed: true,
-            async_embed: input.async_embed,
-            activate: input.activate.unwrap_or(false),
+        let project = if input.project.trim().is_empty() {
+            self.scoped_project.clone().unwrap_or(input.project)
+        } else {
+            input.project
         };
-        let outcome = self
-            .gateway
-            .upsert_project_kb(req, |r| self.gateway.ensure_index_root_allowed(r))
-            .await
-            .map_err(internal)?;
-        json_result(&outcome)
+        let proj_ref = project.clone();
+        self.run_instrumented("upsert_project", Some(proj_ref.as_str()), async move {
+            let docs = input
+                .documents
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| {
+                    let title = d
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            d.path
+                                .as_deref()
+                                .map(str::trim)
+                                .and_then(|p| std::path::Path::new(p).file_name())
+                                .and_then(|n| n.to_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("untitled")
+                                .to_string()
+                        });
+                    crate::service::UpsertDocumentInput {
+                        title,
+                        content: d.content,
+                        path: d.path,
+                    }
+                })
+                .collect();
+            let req = crate::service::UpsertProjectInput {
+                project,
+                title: input.title,
+                description: input.description,
+                source_kind: input.source_kind,
+                root_path: input.root_path,
+                index_root: input.index_root.unwrap_or(false),
+                documents: docs,
+                embed: true,
+                async_embed: input.async_embed,
+                activate: input.activate.unwrap_or(false),
+            };
+            let outcome = self
+                .gateway
+                .upsert_project_kb(req, |r| self.gateway.ensure_index_root_allowed(r))
+                .await
+                .map_err(internal)?;
+            json_result(&outcome)
+        })
+        .await
     }
     #[tool(
         description = "Exact full-corpus count without top-k truncation (`VERIFIED_TRUE`): modes `literal`, `regex`, `events`, or `symbols` with anti-double-count deduplication across AST & doc chunks.",
@@ -1211,34 +1637,39 @@ impl SfoltireMcp {
         &self,
         Parameters(input): Parameters<CountExactInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let session_id = match input
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => Some(uuid::Uuid::parse_str(raw).map_err(|_| {
-                ErrorData::invalid_params(format!("invalid session_id UUID: '{raw}'"), None)
-            })?),
-            None => None,
-        };
-        let resp = self
-            .gateway
-            .count_exact(crate::db::count::CountExactRequest {
-                project: input.project,
-                mode: input.mode,
-                pattern: input.pattern,
-                scope: input.scope,
-                session_id,
-                source_kinds: input.source_kinds,
-                path_prefix: input.path_prefix,
-                since: input.since,
-                event_kind: input.event_kind,
-                case_sensitive: input.case_sensitive,
-            })
-            .await
-            .map_err(internal)?;
-        json_result(&resp)
+        let project = self.resolve_project_opt(input.project);
+        let proj_ref = project.clone();
+        self.run_instrumented("count_exact", proj_ref.as_deref(), async move {
+            let session_id = match input
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(uuid::Uuid::parse_str(raw).map_err(|_| {
+                    ErrorData::invalid_params(format!("invalid session_id UUID: '{raw}'"), None)
+                })?),
+                None => None,
+            };
+            let resp = self
+                .gateway
+                .count_exact(crate::db::count::CountExactRequest {
+                    project,
+                    mode: input.mode,
+                    pattern: input.pattern,
+                    scope: input.scope,
+                    session_id,
+                    source_kinds: input.source_kinds,
+                    path_prefix: input.path_prefix,
+                    since: input.since,
+                    event_kind: input.event_kind,
+                    case_sensitive: input.case_sensitive,
+                })
+                .await
+                .map_err(internal)?;
+            json_result(&resp)
+        })
+        .await
     }
 
     #[tool(
@@ -1254,19 +1685,24 @@ impl SfoltireMcp {
         &self,
         Parameters(input): Parameters<CountSemanticInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let resp = self
-            .gateway
-            .count_semantic(crate::count_semantic::CountSemanticRequest {
-                project: input.project,
-                predicate: input.predicate,
-                path_prefix: input.path_prefix,
-                source_kinds: input.source_kinds,
-                tau_low: input.tau_low,
-                max_llm_calls: input.max_llm_calls,
-            })
-            .await
-            .map_err(internal)?;
-        json_result(&resp)
+        let project = self.resolve_project_opt(input.project);
+        let proj_ref = project.clone();
+        self.run_instrumented("count_semantic", proj_ref.as_deref(), async move {
+            let resp = self
+                .gateway
+                .count_semantic(crate::count_semantic::CountSemanticRequest {
+                    project,
+                    predicate: input.predicate,
+                    path_prefix: input.path_prefix,
+                    source_kinds: input.source_kinds,
+                    tau_low: input.tau_low,
+                    max_llm_calls: input.max_llm_calls,
+                })
+                .await
+                .map_err(internal)?;
+            json_result(&resp)
+        })
+        .await
     }
 
     #[tool(
@@ -1282,21 +1718,26 @@ impl SfoltireMcp {
         &self,
         Parameters(input): Parameters<CodeInspectInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let out = self
-            .gateway
-            .code_inspect(introspect::CodeInspectRequest {
-                action: input.action,
-                project: input.project,
-                target: input.target,
-                path: input.path,
-                depth: input.depth,
-                direction: input.direction,
-                top_k: input.top_k,
-                max_chars: input.max_chars,
-            })
-            .await
-            .map_err(internal)?;
-        json_result(&out)
+        let project = self.resolve_project_opt(input.project);
+        let proj_ref = project.clone();
+        self.run_instrumented("code_inspect", proj_ref.as_deref(), async move {
+            let out = self
+                .gateway
+                .code_inspect(introspect::CodeInspectRequest {
+                    action: input.action,
+                    project,
+                    target: input.target,
+                    path: input.path,
+                    depth: input.depth,
+                    direction: input.direction,
+                    top_k: input.top_k,
+                    max_chars: input.max_chars,
+                })
+                .await
+                .map_err(internal)?;
+            json_result(&out)
+        })
+        .await
     }
 }
 

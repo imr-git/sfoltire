@@ -67,6 +67,7 @@ struct ActivityInner {
     total_proxy_requests: AtomicU64,
     total_rescues: AtomicU64,
     total_searches: AtomicU64,
+    total_mcp_calls: AtomicU64,
     requests: Mutex<Vec<ActiveRequestEntry>>,
     jobs: Mutex<VecDeque<JobEntry>>,
 }
@@ -99,11 +100,40 @@ impl Drop for RequestGuard {
     }
 }
 
+/// RAII guard for a tracked job so cancelled or panicked futures never leave a
+/// job stuck in `"running"`.
+pub struct JobGuard {
+    registry: ActivityRegistry,
+    id: u64,
+    finished: bool,
+}
+
+impl JobGuard {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn finish(mut self, ok: bool, done: usize, message: Option<String>) {
+        self.registry.finish_job(self.id, ok, done, message);
+        self.finished = true;
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.registry
+                .finish_job(self.id, false, 0, Some("cancelled".to_string()));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InProcessActivitySnapshot {
     pub total_proxy_requests: u64,
     pub total_rescues: u64,
     pub total_searches: u64,
+    pub total_mcp_calls: u64,
     pub active_requests: Vec<ActiveRequestView>,
     pub active_jobs: Vec<JobView>,
     pub recent_jobs: Vec<JobView>,
@@ -162,6 +192,25 @@ impl ActivityRegistry {
 
     pub fn record_search(&self) {
         self.inner.total_searches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_mcp_call(&self) {
+        self.inner.total_mcp_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn begin_job(
+        &self,
+        project: impl Into<String>,
+        kind: impl Into<String>,
+        phase: impl Into<String>,
+        total: usize,
+    ) -> JobGuard {
+        let id = self.start_job(project, kind, phase, total);
+        JobGuard {
+            registry: self.clone(),
+            id,
+            finished: false,
+        }
     }
 
     pub fn start_job(
@@ -291,9 +340,34 @@ impl ActivityRegistry {
             total_proxy_requests: self.inner.total_proxy_requests.load(Ordering::Relaxed),
             total_rescues: self.inner.total_rescues.load(Ordering::Relaxed),
             total_searches: self.inner.total_searches.load(Ordering::Relaxed),
+            total_mcp_calls: self.inner.total_mcp_calls.load(Ordering::Relaxed),
             active_requests,
             active_jobs,
             recent_jobs,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_guard_drop_closes_running_job_as_failed() {
+        let reg = ActivityRegistry::new();
+        reg.record_mcp_call();
+        {
+            let _guard = reg.begin_job("proj-cancel", "mcp:truth_query", "running", 1);
+            let mid = reg.snapshot();
+            assert_eq!(mid.active_jobs.len(), 1);
+            assert_eq!(mid.active_jobs[0].status, "running");
+        }
+        let after = reg.snapshot();
+        assert_eq!(after.total_mcp_calls, 1);
+        assert!(after.active_jobs.is_empty());
+        assert_eq!(after.recent_jobs.len(), 1);
+        assert_eq!(after.recent_jobs[0].status, "failed");
+        assert_eq!(after.recent_jobs[0].project, "proj-cancel");
+        assert_eq!(after.recent_jobs[0].kind, "mcp:truth_query");
     }
 }

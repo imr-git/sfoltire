@@ -145,9 +145,15 @@ async fn rewrite_project_prefix(mut request: Request, next: Next) -> Response {
         }
     }
 
-    if remaining != "/v1" && !remaining.starts_with("/v1/") {
+    if remaining == "/mcp" {
+        if scoped_upstream.is_some() {
+            return bad_project_route_response(
+                "/mcp only supports project scoping via /p/<project>/mcp (not /u/<alias>)",
+            );
+        }
+    } else if remaining != "/v1" && !remaining.starts_with("/v1/") {
         return bad_project_route_response(
-            "scoped routes must target /p/<project>/v1/..., /u/<alias>/v1/..., or both",
+            "scoped routes must target /p/<project>/v1/..., /u/<alias>/v1/..., both, or /p/<project>/mcp",
         );
     }
 
@@ -356,6 +362,12 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/truth/{id}", delete(truth_delete))
         .route("/v1/blackboard", get(blackboard_get))
         .route("/v1/index", post(index_project))
+        .route(
+            "/mcp",
+            post(mcp_http_post)
+                .get(mcp_http_get)
+                .delete(mcp_http_delete),
+        )
         .with_state(gateway);
 
     let rewrite_svc = middleware::from_fn(rewrite_project_prefix).layer(inner);
@@ -1344,6 +1356,7 @@ async fn runtime_info(State(gw): State<Gateway>) -> Response {
         "cwd": cwd,
         "in_docker": in_docker,
         "gateway_url": format!("http://127.0.0.1:{}/v1", cfg.bind.port()),
+        "mcp_url": format!("http://127.0.0.1:{}/mcp", cfg.bind.port()),
         "skill_url": "/skills/sfoltire/SKILL.md",
         "default_upstream_url": cfg.upstream_url,
         "upstreams": cfg.upstream_public_views(),
@@ -3099,6 +3112,107 @@ async fn index_project(
         elapsed_ms: report.elapsed_ms,
     })
     .into_response())
+}
+
+// ── Streamable HTTP MCP (/mcp and /p/<slug>/mcp) ────────────────────────────
+
+const MCP_SESSION_HEADER: &str = "mcp-session-id";
+
+fn explicit_mcp_project(
+    headers: &HeaderMap,
+    scoped: Option<&Extension<ScopedProject>>,
+) -> Result<Option<String>, GatewayError> {
+    if let (Some(Extension(ScopedProject(path_slug))), Some(header_slug)) =
+        (scoped, header(headers, "x-sfoltire-project"))
+    {
+        validate_project_slug(&header_slug).map_err(GatewayError::bad_request)?;
+        if path_slug != &header_slug {
+            return Err(GatewayError::bad_request(format!(
+                "conflicting project slug between URL prefix /p/{path_slug}/mcp and X-Sfoltire-Project: {header_slug}"
+            )));
+        }
+    }
+    explicit_route_project(headers, scoped)
+}
+
+fn accept_wants_sse_only(headers: &HeaderMap) -> bool {
+    let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let lower = accept.to_ascii_lowercase();
+    lower.contains("text/event-stream")
+        && !lower.contains("application/json")
+        && !lower.contains("*/*")
+}
+
+async fn mcp_http_post(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
+    body: axum::body::Bytes,
+) -> Result<Response, GatewayError> {
+    let project = explicit_mcp_project(&headers, scoped.as_ref())?;
+    let incoming_session = header(&headers, MCP_SESSION_HEADER);
+    let wants_sse = accept_wants_sse_only(&headers);
+
+    let mcp = crate::mcp_server::SfoltireMcp::with_scoped_project(gw, project);
+    let outcome = mcp.handle_http_payload(&body).await;
+
+    let resp = match outcome {
+        crate::mcp_server::McpHttpOutcome::Accepted => {
+            let mut r = StatusCode::ACCEPTED.into_response();
+            if let Some(sid) = incoming_session {
+                if let Ok(val) = axum::http::HeaderValue::from_str(&sid) {
+                    r.headers_mut().insert(MCP_SESSION_HEADER, val);
+                }
+            }
+            return Ok(r);
+        }
+        crate::mcp_server::McpHttpOutcome::Response {
+            body: payload,
+            is_initialize,
+        } => {
+            let session_id = if is_initialize {
+                Some(Uuid::new_v4().to_string())
+            } else {
+                incoming_session
+            };
+            let mut r = if wants_sse {
+                let data = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+                let sse_body = format!("event: message\ndata: {data}\n\n");
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "text/event-stream"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    sse_body,
+                )
+                    .into_response()
+            } else {
+                (StatusCode::OK, Json(payload)).into_response()
+            };
+            if let Some(sid) = session_id {
+                if let Ok(val) = axum::http::HeaderValue::from_str(&sid) {
+                    r.headers_mut().insert(MCP_SESSION_HEADER, val);
+                }
+            }
+            r
+        }
+    };
+    Ok(resp)
+}
+
+async fn mcp_http_get() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, "POST, DELETE")],
+    )
+        .into_response()
+}
+
+async fn mcp_http_delete() -> Response {
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[allow(dead_code)]

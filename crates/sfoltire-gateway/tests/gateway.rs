@@ -10791,3 +10791,584 @@ async fn count_semantic_dedups_nested_ast_impl_and_fn_spans(pool: PgPool) {
     assert_eq!(resp.matched_evidence[0].line_start, 10);
     assert_eq!(resp.matched_evidence[0].line_end, 20);
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn mcp_streamable_http_full_lifecycle_and_protocol(pool: PgPool) {
+    let cfg = Config {
+        project: "mcp-lifecycle".to_string(),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let mcp_url = format!("http://{addr}/mcp");
+
+    // 0. /v1/runtime exposes mcp_url
+    let rt: serde_json::Value = http
+        .get(format!("http://{addr}/v1/runtime"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        rt["mcp_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("http://127.0.0.1:") && u.ends_with("/mcp")),
+        "runtime_info must expose mcp_url: {rt}"
+    );
+
+    // 1. initialize -> returns Mcp-Session-Id header and capabilities.tools
+    let init_resp = http
+        .post(&mcp_url)
+        .header("accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), 200);
+    let session_id = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .expect("initialize must return Mcp-Session-Id header");
+    assert!(
+        uuid::Uuid::parse_str(&session_id).is_ok(),
+        "Mcp-Session-Id must be a valid UUID: {session_id}"
+    );
+    let init_json: serde_json::Value = init_resp.json().await.unwrap();
+    assert_eq!(init_json["jsonrpc"], "2.0");
+    assert_eq!(init_json["id"], 1);
+    assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+    assert!(init_json["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(init_json["result"]["serverInfo"]["name"], "sfoltire");
+    assert!(init_json["result"]["instructions"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    // 2. notifications/initialized -> 202 Accepted with empty body
+    let notif_resp = http
+        .post(&mcp_url)
+        .header("mcp-session-id", &session_id)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notif_resp.status(), 202);
+    assert!(notif_resp.bytes().await.unwrap().is_empty());
+
+    // 3. ping -> result: {}
+    let ping_json: serde_json::Value = http
+        .post(&mcp_url)
+        .header("mcp-session-id", &session_id)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "p1",
+            "method": "ping"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ping_json["result"], serde_json::json!({}));
+
+    // 4. tools/list -> 10 tools with all 4 boolean ToolAnnotations
+    let list_json: serde_json::Value = http
+        .post(&mcp_url)
+        .header("mcp-session-id", &session_id)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tools = list_json["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    assert_eq!(tools.len(), 10, "expected 10 compact MCP tools");
+    for tool in tools {
+        let ann = tool["annotations"]
+            .as_object()
+            .expect("each tool must have annotations");
+        for key in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(
+                ann.get(key).is_some_and(serde_json::Value::is_boolean),
+                "tool {} missing boolean annotation {key}",
+                tool["name"]
+            );
+        }
+    }
+
+    // 5. tools/call: report_fact, truth_query, count_exact
+    let report_json: serde_json::Value = http
+        .post(&mcp_url)
+        .header("mcp-session-id", &session_id)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "report_fact",
+                "arguments": {
+                    "subject": "mcp_http_port",
+                    "predicate": "listen_port",
+                    "value": 8083,
+                    "truth_status": "VERIFIED_TRUE",
+                    "author_agent": "mcp-http-test"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        report_json.get("error").is_none(),
+        "report_fact failed: {report_json}"
+    );
+    let report_text = report_json["result"]["content"][0]["text"]
+        .as_str()
+        .expect("CallToolResult text");
+    let report_payload: serde_json::Value = serde_json::from_str(report_text).unwrap();
+    assert_eq!(report_payload["fact"]["subject"], "mcp_http_port");
+    assert_eq!(report_payload["fact"]["value"], 8083);
+
+    let truth_json: serde_json::Value = http
+        .post(&mcp_url)
+        .header("mcp-session-id", &session_id)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "truth_query",
+                "arguments": {
+                    "subject": "mcp_http_port"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let truth_payload: serde_json::Value =
+        serde_json::from_str(truth_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(truth_payload["current"]["value"], 8083);
+
+    let count_json: serde_json::Value = http
+        .post(&mcp_url)
+        .header("mcp-session-id", &session_id)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "count_exact",
+                "arguments": {
+                    "mode": "literal",
+                    "pattern": "nonexistent_token_xyz"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        count_json.get("error").is_none(),
+        "count_exact failed: {count_json}"
+    );
+    let count_payload: serde_json::Value =
+        serde_json::from_str(count_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(count_payload["exact_count"], 0);
+
+    // 6. SSE-only Accept header returns text/event-stream framing
+    let sse_resp = http
+        .post(&mcp_url)
+        .header("accept", "text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "ping"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    assert!(sse_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/event-stream")));
+    let sse_text = sse_resp.text().await.unwrap();
+    assert!(sse_text.starts_with("event: message\ndata: "));
+    assert!(sse_text.contains("\"id\":6"));
+
+    // 7. JSON-RPC error cases: malformed JSON (-32700), empty batch (-32600), unknown tool (-32601)
+    let parse_err: serde_json::Value = http
+        .post(&mcp_url)
+        .header("content-type", "application/json")
+        .body("{not valid json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(parse_err["error"]["code"], -32700);
+
+    let empty_batch: serde_json::Value = http
+        .post(&mcp_url)
+        .json(&serde_json::json!([]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_batch["error"]["code"], -32600);
+
+    let unknown_tool: serde_json::Value = http
+        .post(&mcp_url)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "does_not_exist", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unknown_tool["error"]["code"], -32601);
+
+    // 8. GET /mcp -> 405 Method Not Allowed, DELETE /mcp -> 204 No Content
+    let get_resp = http.get(&mcp_url).send().await.unwrap();
+    assert_eq!(get_resp.status(), 405);
+
+    let del_resp = http
+        .delete(&mcp_url)
+        .header("mcp-session-id", &session_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 204);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn mcp_project_scoped_route_isolates_kbs_and_rejects_conflicts(pool: PgPool) {
+    let cfg = Config {
+        project: "global_default_kb".to_string(),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::new();
+
+    // Write fact to proj_alpha via /p/proj_alpha/mcp WITHOUT passing `project` in arguments
+    let write_alpha: serde_json::Value = http
+        .post(format!("http://{addr}/p/proj_alpha/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "report_fact",
+                "arguments": {
+                    "subject": "alpha_only_secret",
+                    "predicate": "status",
+                    "value": "isolated_alpha"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        write_alpha.get("error").is_none(),
+        "write_alpha failed: {write_alpha}"
+    );
+
+    // Global active KB in /health must remain untouched
+    let health: serde_json::Value = http
+        .get(format!("http://{addr}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["project"], "global_default_kb");
+
+    // Reading via /p/proj_beta/mcp (no `project` arg) must NOT see proj_alpha's fact
+    let read_beta: serde_json::Value = http
+        .post(format!("http://{addr}/p/proj_beta/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "truth_query",
+                "arguments": { "subject": "alpha_only_secret" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let beta_payload: serde_json::Value =
+        serde_json::from_str(read_beta["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(beta_payload["project"], "proj_beta");
+    assert!(beta_payload["current"].is_null());
+
+    // Reading via /p/proj_alpha/mcp (no `project` arg) MUST see proj_alpha's fact
+    let read_alpha: serde_json::Value = http
+        .post(format!("http://{addr}/p/proj_alpha/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "truth_query",
+                "arguments": { "subject": "alpha_only_secret" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alpha_payload: serde_json::Value =
+        serde_json::from_str(read_alpha["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(alpha_payload["project"], "proj_alpha");
+    assert_eq!(alpha_payload["current"]["value"], "isolated_alpha");
+
+    // Conflict between /p/proj_alpha/mcp and X-Sfoltire-Project: proj_beta -> 400 Bad Request
+    let conflict = http
+        .post(format!("http://{addr}/p/proj_alpha/mcp"))
+        .header("x-sfoltire-project", "proj_beta")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "ping"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 400);
+
+    // Upstream prefix on /mcp is rejected with 400
+    let bad_upstream = http
+        .post(format!("http://{addr}/p/proj_alpha/u/local/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "ping"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_upstream.status(), 400);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn mcp_endpoints_enforce_bearer_token_authentication(pool: PgPool) {
+    let cfg = Config {
+        project: "mcp-auth".to_string(),
+        embed_enabled: false,
+        api_token: Some("secret-mcp-token-123".to_string()),
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let ping_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "ping"
+    });
+
+    for path in ["/mcp", "/p/proj_alpha/mcp"] {
+        let url = format!("http://{addr}{path}");
+        let no_auth = http.post(&url).json(&ping_body).send().await.unwrap();
+        assert_eq!(no_auth.status(), 401, "{path} without token must be 401");
+
+        let bad_auth = http
+            .post(&url)
+            .header("authorization", "Bearer wrong-token")
+            .json(&ping_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_auth.status(),
+            401,
+            "{path} with wrong token must be 401"
+        );
+
+        let ok_auth = http
+            .post(&url)
+            .header("authorization", "Bearer secret-mcp-token-123")
+            .json(&ping_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_auth.status(), 200, "{path} with valid token must be 200");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn mcp_tool_calls_emit_live_activity_telemetry_without_leaking_running_jobs(pool: PgPool) {
+    let cfg = Config {
+        project: "mcp-telemetry".to_string(),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::new();
+
+    // Execute a successful tool call on /p/proj_tel/mcp
+    let ok_call = http
+        .post(format!("http://{addr}/p/proj_tel/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "truth_query",
+                "arguments": {}
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_call.status(), 200);
+
+    // Execute a failing tool call (empty mem_id) to ensure failed jobs are closed cleanly
+    let err_call: serde_json::Value = http
+        .post(format!("http://{addr}/p/proj_tel/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "recall_memory",
+                "arguments": { "mem_id": "   " }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(err_call["error"]["code"], -32602);
+
+    // Check /v1/activity
+    let activity: serde_json::Value = http
+        .get(format!("http://{addr}/v1/activity"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(activity["gateway"]["total_mcp_calls"], 2);
+    assert!(
+        activity["gateway"]["active_jobs"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "no MCP job may remain stuck in active_jobs: {activity}"
+    );
+    let recent = activity["gateway"]["recent_jobs"]
+        .as_array()
+        .expect("recent_jobs array");
+    assert!(
+        recent.iter().any(|j| {
+            j["kind"] == "mcp:truth_query"
+                && j["project"] == "proj_tel"
+                && j["status"] == "completed"
+        }),
+        "recent_jobs must contain completed mcp:truth_query for proj_tel: {recent:?}"
+    );
+    assert!(
+        recent.iter().any(|j| {
+            j["kind"] == "mcp:recall_memory"
+                && j["project"] == "proj_tel"
+                && j["status"] == "failed"
+        }),
+        "recent_jobs must contain failed mcp:recall_memory for proj_tel: {recent:?}"
+    );
+}
