@@ -213,6 +213,13 @@ type EmbedTelemetryCache =
     Arc<std::sync::Mutex<Option<(Instant, crate::embed::EmbedderTelemetry)>>>;
 type SharedProjectCache = Arc<std::sync::Mutex<Option<(Instant, Option<String>)>>>;
 type ProjectRootsCache = Arc<std::sync::Mutex<Option<(Instant, Vec<(String, String)>)>>>;
+/// Bounded in-memory LRU cache (`<= 256` entries) for OpenAI Responses API
+/// `previous_response_id` chaining, scoped by `(project, upstream_alias, response_id)`.
+pub(crate) type ResponsesLruCache = Arc<
+    std::sync::Mutex<
+        std::collections::VecDeque<((String, String, String), Vec<serde_json::Value>)>,
+    >,
+>;
 
 const UPSTREAM_CTX_TTL: Duration = Duration::from_secs(60);
 /// A probe that found no upstream context window (`None`) is cached only briefly:
@@ -248,6 +255,8 @@ pub struct Gateway {
     pub(crate) project_roots_cache: ProjectRootsCache,
     /// Live in-process activity (proxy streams, index/ingest/re-embed jobs).
     pub activity: crate::activity::ActivityRegistry,
+    /// Bounded LRU cache for `/v1/responses` `previous_response_id` continuation.
+    pub(crate) responses_cache: ResponsesLruCache,
 }
 
 /// llama-server exposes `/props` with `build_info` and a `.gguf` model path;
@@ -311,6 +320,7 @@ impl Gateway {
             shared_project_cache: Arc::new(std::sync::Mutex::new(None)),
             project_roots_cache: Arc::new(std::sync::Mutex::new(None)),
             activity,
+            responses_cache: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         }
     }
 

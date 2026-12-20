@@ -435,7 +435,7 @@ pub async fn propagate_stale(
             SELECT id, subject
             FROM truth_facts
             WHERE project = $1
-              AND truth_status = 'VERIFIED_TRUE'
+              AND (truth_status = 'VERIFIED_TRUE' OR adjudication_state = 'CONSENSUS_SUPPORTED')
               AND invalidated_at IS NULL
               AND (
                     depends_on_paths && $2::text[]
@@ -450,6 +450,22 @@ pub async fn propagate_stale(
                              OR right(dp.p, length(cp.p) + 1) = '/' || cp.p
                           )
                     )
+                 OR EXISTS (
+                        SELECT 1
+                        FROM truth_witnesses w,
+                             unnest($2::text[]) AS cp(p)
+                        WHERE w.project = $1
+                          AND w.fact_id = truth_facts.id
+                          AND w.invalidated_at IS NULL
+                          AND w.file_path IS NOT NULL
+                          AND w.file_path <> ''
+                          AND cp.p <> ''
+                          AND (
+                                w.file_path = cp.p
+                             OR right(cp.p, length(w.file_path) + 1) = '/' || w.file_path
+                             OR right(w.file_path, length(cp.p) + 1) = '/' || cp.p
+                          )
+                    )
               )
         ), cascade AS (
             SELECT id, subject FROM seeds
@@ -460,7 +476,7 @@ pub async fn propagate_stale(
               ON f.project = $1
              AND f.invalidated_at IS NULL
              AND (
-                   (f.truth_status = 'VERIFIED_TRUE' AND (
+                   ((f.truth_status = 'VERIFIED_TRUE' OR f.adjudication_state = 'CONSENSUS_SUPPORTED') AND (
                        f.depends_on_paths && ARRAY[c.subject]
                     OR f.evidence_ref = 'fact:' || c.id::text
                    ))
@@ -994,6 +1010,34 @@ async fn insert_witness_row(
     Ok(Some(rec))
 }
 
+async fn append_witness_file_path_dep(
+    pool: &PgPool,
+    fact_id: i64,
+    witness: Option<&WitnessRecord>,
+) -> Result<(), GatewayError> {
+    if let Some(path) = witness
+        .and_then(|w| w.file_path.as_deref())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        sqlx::query(
+            r#"
+            UPDATE truth_facts
+            SET depends_on_paths = CASE
+                WHEN $2 = ANY(COALESCE(depends_on_paths, '{}'::text[])) THEN COALESCE(depends_on_paths, '{}'::text[])
+                ELSE array_append(COALESCE(depends_on_paths, '{}'::text[]), $2)
+            END
+            WHERE id = $1
+            "#,
+        )
+        .bind(fact_id)
+        .bind(path)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Deterministically verify `witness_ref` against PostgreSQL and persist a
 /// `Tier 3` witness row in `truth_witnesses`.
 pub async fn verify_and_record_witness(
@@ -1100,6 +1144,7 @@ pub async fn report_fact_mcp(
                 let stored = report_fact(pool, fact).await?;
                 let witness =
                     insert_witness_row(pool, &stored.project, stored.id, witness_probe).await?;
+                append_witness_file_path_dep(pool, stored.id, witness.as_ref()).await?;
                 let updated_sql = format!(
                     "UPDATE truth_facts SET evidence_tier = GREATEST(evidence_tier, 3) WHERE id = $1 RETURNING {TRUTH_FACT_COLUMNS}"
                 );
@@ -1136,6 +1181,7 @@ pub async fn report_fact_mcp(
                 let stored = report_fact(pool, fact).await?;
                 let witness =
                     insert_witness_row(pool, &stored.project, stored.id, witness_probe).await?;
+                append_witness_file_path_dep(pool, stored.id, witness.as_ref()).await?;
                 let updated_sql = format!(
                     "UPDATE truth_facts SET evidence_tier = GREATEST(evidence_tier, 3) WHERE id = $1 RETURNING {TRUTH_FACT_COLUMNS}"
                 );
@@ -2132,6 +2178,11 @@ async fn adjudicate_challenge(
     let author_family = infer_model_family(&author_model);
     let trgm_tokens = extract_trgm_tokens(&subject, &predicate_base, proposition);
     let depends_on_paths = req.depends_on_paths.unwrap_or_default();
+    let emb_hv = try_embed_text(embed, proposition).await.map(|(hv, _)| hv);
+    let neg_hv = match req.falsifier.as_deref() {
+        Some(f) if !f.trim().is_empty() => try_embed_text(embed, f).await.map(|(hv, _)| hv),
+        _ => None,
+    };
 
     let insert_sql = format!(
         "INSERT INTO truth_facts ( \
@@ -2139,9 +2190,9 @@ async fn adjudicate_challenge(
             truth_status, adjudication_state, evidence_tier, polarity, scope_json, \
             topic_cluster_id, falsifier_text, crux_cmd, depends_on_paths, \
             evidence_type, evidence_ref, author_agent, author_model, author_family, \
-            trgm_tokens \
+            embedding, negation_embedding, trgm_tokens \
          ) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'CLAIMED', 'CLAIMED', 0, $7, $8, $9, $10, $11, $12, 'mcp', $13, $14, $15, $16, $17) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'CLAIMED', 'CLAIMED', 0, $7, $8, $9, $10, $11, $12, 'mcp', $13, $14, $15, $16, $17, $18, $19) \
          RETURNING {TRUTH_FACT_COLUMNS}"
     );
     let inserted = sqlx::query_as::<_, TruthFact>(&insert_sql)
@@ -2161,6 +2212,8 @@ async fn adjudicate_challenge(
         .bind(&author_agent)
         .bind(&author_model)
         .bind(&author_family)
+        .bind(&emb_hv)
+        .bind(&neg_hv)
         .bind(&trgm_tokens)
         .fetch_one(pool)
         .await?;
@@ -2629,6 +2682,7 @@ async fn adjudicate_witness(
         .ok_or_else(|| GatewayError::NotFound(format!("truth fact #{fact_id}")))?;
 
     let witness = verify_and_record_witness(pool, project, fact_id, witness_ref).await?;
+    append_witness_file_path_dep(pool, fact_id, Some(&witness)).await?;
 
     sqlx::query(
         r#"

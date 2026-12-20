@@ -179,7 +179,7 @@ async fn rewrite_project_prefix(mut request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-fn explicit_route_project(
+pub(crate) fn explicit_route_project(
     headers: &HeaderMap,
     scoped: Option<&Extension<ScopedProject>>,
 ) -> Result<Option<String>, GatewayError> {
@@ -193,7 +193,7 @@ fn explicit_route_project(
     Ok(None)
 }
 
-fn explicit_route_upstream(
+pub(crate) fn explicit_route_upstream(
     headers: &HeaderMap,
     scoped: Option<&Extension<ScopedUpstream>>,
 ) -> Result<Option<String>, GatewayError> {
@@ -216,7 +216,7 @@ fn explicit_route_upstream(
 /// `Authorization` header strictly in memory (never persisted or logged).
 ///
 /// Security invariant: `SFOLTIRE_API_TOKEN` is NEVER forwarded to any upstream.
-fn resolve_upstream(
+pub(crate) fn resolve_upstream(
     cfg: &Config,
     requested_alias: Option<&str>,
     headers: &HeaderMap,
@@ -268,8 +268,14 @@ fn resolve_upstream(
     } else if cfg.api_token.is_none() {
         header(headers, "authorization")
             .filter(|v| v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer "))
+            .or_else(|| {
+                header(headers, "x-api-key")
+                    .filter(|v| !v.is_empty())
+                    .map(|k| format!("Bearer {k}"))
+            })
     } else {
-        // Gateway bearer token protects sfoltire itself; never forward it upstream.
+        // Gateway token (`Authorization` or `x-api-key`) protects sfoltire itself;
+        // never forward it to any upstream.
         None
     };
 
@@ -331,6 +337,12 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(crate::proxy::anthropic::messages))
+        .route(
+            "/v1/messages/count_tokens",
+            post(crate::proxy::anthropic::count_tokens),
+        )
+        .route("/v1/responses", post(crate::proxy::responses::responses))
         .route("/v1/projects", get(list_projects).post(upsert_project))
         .route("/v1/projects/{project}", delete(delete_project))
         .route("/v1/projects/{project}/reembed", post(reembed_project))
@@ -408,13 +420,20 @@ async fn require_token(State(token): State<String>, request: Request, next: Next
     if request.method() == Method::OPTIONS || public_path(request.uri().path()) {
         return next.run(request).await;
     }
-    let authorized = request
+    let bearer_ok = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(|value| value.trim() == token)
         .unwrap_or(false);
+    let api_key_ok = request
+        .headers()
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim() == token)
+        .unwrap_or(false);
+    let authorized = bearer_ok || api_key_ok;
     if authorized {
         return next.run(request).await;
     }
@@ -1556,20 +1575,50 @@ async fn delete_block(
 
 // ── chat proxy ──────────────────────────────────────────────────────────────
 
-async fn chat_completions(
-    State(gw): State<Gateway>,
-    headers: HeaderMap,
-    scoped: Option<Extension<ScopedProject>>,
-    scoped_upstream: Option<Extension<ScopedUpstream>>,
-    Json(mut body): Json<Value>,
-) -> Result<Response, GatewayError> {
+pub(crate) struct PreparedChatRequest {
+    pub(crate) body: Value,
+    pub(crate) resolved_upstream: ResolvedUpstream,
+    pub(crate) project: String,
+    pub(crate) model: String,
+    pub(crate) session_id: Uuid,
+    pub(crate) stream: bool,
+    pub(crate) clean: bool,
+    pub(crate) reasoning_off: bool,
+    pub(crate) user_text: String,
+    pub(crate) req_guard: crate::activity::RequestGuard,
+    pub(crate) started: Instant,
+    pub(crate) estimated_prompt_tokens: usize,
+}
+
+pub(crate) struct ExecutedChatJson {
+    pub(crate) value: Value,
+    pub(crate) served_model: String,
+    pub(crate) reasoning: Option<String>,
+    pub(crate) usage: UsageReport,
+}
+
+pub(crate) fn resolve_request_upstream(
+    gw: &Gateway,
+    headers: &HeaderMap,
+    scoped_upstream: Option<&Extension<ScopedUpstream>>,
+) -> Result<ResolvedUpstream, GatewayError> {
+    let cfg = gw.config();
+    let explicit_upstream = explicit_route_upstream(headers, scoped_upstream)?;
+    resolve_upstream(&cfg, explicit_upstream.as_deref(), headers)
+}
+
+pub(crate) async fn prepare_chat_request(
+    gw: &Gateway,
+    headers: &HeaderMap,
+    scoped: Option<&Extension<ScopedProject>>,
+    resolved_upstream: ResolvedUpstream,
+    mut body: Value,
+    fallback_session_uuid: Option<Uuid>,
+) -> Result<PreparedChatRequest, GatewayError> {
     if body.get("messages").and_then(|m| m.as_array()).is_none() {
         return Err(GatewayError::bad_request("messages must be an array"));
     }
     let started = Instant::now();
-    let cfg = gw.config();
-    let explicit_upstream = explicit_route_upstream(&headers, scoped_upstream.as_ref())?;
-    let resolved_upstream = resolve_upstream(&cfg, explicit_upstream.as_deref(), &headers)?;
 
     let messages_slice = body
         .get("messages")
@@ -1577,7 +1626,7 @@ async fn chat_completions(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let system_hash = crate::service::system_prompt_hash(messages_slice);
-    let explicit_project = explicit_route_project(&headers, scoped.as_ref())?;
+    let explicit_project = explicit_route_project(headers, scoped)?;
     let (project, project_explicit_or_matched) = gw
         .resolve_request_project(
             explicit_project.as_deref(),
@@ -1625,7 +1674,7 @@ async fn chat_completions(
 
     let session_model = qualify_session_model(&resolved_upstream.alias, &model);
     let mut session = if let Some(id) =
-        header(&headers, "x-sfoltire-session").and_then(|s| Uuid::parse_str(&s).ok())
+        header(headers, "x-sfoltire-session").and_then(|s| Uuid::parse_str(&s).ok())
     {
         let base = gw
             .session(id)
@@ -1642,10 +1691,11 @@ async fn chat_completions(
             gw.ensure_session_with_id(derived, &project, &session_model)
                 .await?
         }
-    } else if let Some(affinity_id) = header(&headers, "x-session-id")
-        .or_else(|| header(&headers, "session-id"))
-        .or_else(|| header(&headers, "session_id"))
+    } else if let Some(affinity_id) = header(headers, "x-session-id")
+        .or_else(|| header(headers, "session-id"))
+        .or_else(|| header(headers, "session_id"))
         .and_then(|s| Uuid::parse_str(&s).ok())
+        .or(fallback_session_uuid)
     {
         let effective_id = derive_upstream_session_id(affinity_id, &resolved_upstream.alias);
         gw.ensure_session_with_id(effective_id, &project, &session_model)
@@ -1816,6 +1866,38 @@ async fn chat_completions(
         .map(|msgs| crate::service::estimate_messages_prompt_chars(msgs) / 3)
         .unwrap_or(0);
 
+    Ok(PreparedChatRequest {
+        body,
+        resolved_upstream,
+        project,
+        model,
+        session_id: session.id,
+        stream,
+        clean,
+        reasoning_off,
+        user_text,
+        req_guard,
+        started,
+        estimated_prompt_tokens,
+    })
+}
+
+pub(crate) async fn execute_chat_stream_channel(
+    gw: Gateway,
+    prepared: PreparedChatRequest,
+) -> Result<(String, tokio::sync::mpsc::Receiver<bytes::Bytes>), GatewayError> {
+    let PreparedChatRequest {
+        body,
+        resolved_upstream,
+        model,
+        session_id,
+        user_text,
+        req_guard,
+        started,
+        estimated_prompt_tokens,
+        ..
+    } = prepared;
+
     let mut upstream_fut = Box::pin(
         resolved_upstream
             .apply_auth(gw.http.post(resolved_upstream.chat_completions_url()))
@@ -1823,28 +1905,95 @@ async fn chat_completions(
             .send(),
     );
 
-    if stream {
-        // Milliseconds so tests can exercise the slow-prefill path; production
-        // default stays 15 s.
-        let preopen_wait = Duration::from_millis(gw.config().sse_keepalive_ms.max(1));
-        match tokio::time::timeout(preopen_wait, upstream_fut.as_mut()).await {
-            Ok(result) => {
-                let upstream = result?;
-                let status = upstream.status();
-                if !status.is_success() {
-                    let text = upstream.text().await.unwrap_or_default();
-                    return Err(GatewayError::Upstream {
-                        status: status.as_u16(),
-                        body: text,
-                    });
-                }
-                return stream_response(
-                    gw,
-                    resolved_upstream,
+    // Milliseconds so tests can exercise the slow-prefill path; production
+    // default stays 15 s.
+    let preopen_wait = Duration::from_millis(gw.config().sse_keepalive_ms.max(1));
+    match tokio::time::timeout(preopen_wait, upstream_fut.as_mut()).await {
+        Ok(result) => {
+            let upstream = result?;
+            let status = upstream.status();
+            if !status.is_success() {
+                let text = upstream.text().await.unwrap_or_default();
+                return Err(GatewayError::Upstream {
+                    status: status.as_u16(),
+                    body: text,
+                });
+            }
+            Ok(stream_supervised_channel(
+                gw,
+                resolved_upstream,
+                upstream,
+                session_id,
+                body,
+                user_text,
+                req_guard,
+                StreamClock {
+                    started,
+                    estimated_prompt_tokens,
+                },
+            )
+            .await)
+        }
+        Err(_) => {
+            // Slow CPU prefill: answer the SSE request immediately and keep
+            // the client alive with protocol-legal comments until the first
+            // upstream bytes arrive.
+            let (keep_tx, keep_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
+            let bg = gw.clone();
+            let bg_upstream = resolved_upstream.clone();
+            let bg_body = body.clone();
+            let bg_user = user_text.clone();
+            let bg_session = session_id;
+            let bg_model = model.clone();
+            let bg_keepalive = preopen_wait;
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(bg_keepalive);
+                ticker.tick().await;
+                let upstream = loop {
+                    tokio::select! {
+                        biased;
+                        _ = keep_tx.closed() => return,
+                        result = &mut upstream_fut => break result,
+                        _ = ticker.tick() => {
+                            if keep_tx
+                                .send(bytes::Bytes::from_static(b": ping\n\n"))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                };
+                let upstream = match upstream {
+                    Ok(response) if response.status().is_success() => response,
+                    Ok(response) => {
+                        let status = response.status();
+                        let text = response.text().await.unwrap_or_default();
+                        tracing::warn!(%status, body = %text, "slow upstream rejected the request");
+                        let _ = keep_tx
+                            .send(synthetic_sse_error(
+                                &bg_model,
+                                &format!("upstream returned HTTP {status}: {text}"),
+                            ))
+                            .await;
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "slow upstream request failed");
+                        let _ = keep_tx
+                            .send(synthetic_sse_error(&bg_model, &error.to_string()))
+                            .await;
+                        return;
+                    }
+                };
+                let (_ct, mut rx) = stream_supervised_channel(
+                    bg,
+                    bg_upstream,
                     upstream,
-                    session.id,
-                    body,
-                    user_text,
+                    bg_session,
+                    bg_body,
+                    bg_user,
                     req_guard,
                     StreamClock {
                         started,
@@ -1852,101 +2001,37 @@ async fn chat_completions(
                     },
                 )
                 .await;
-            }
-            Err(_) => {
-                // Slow CPU prefill: answer the SSE request immediately and keep
-                // the client alive with protocol-legal comments until the first
-                // upstream bytes arrive.
-                let (keep_tx, mut keep_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
-                let bg = gw.clone();
-                let bg_upstream = resolved_upstream.clone();
-                let bg_body = body.clone();
-                let bg_user = user_text.clone();
-                let bg_session = session.id;
-                let bg_model = model.clone();
-                let bg_keepalive = preopen_wait;
-                tokio::spawn(async move {
-                    let mut ticker = tokio::time::interval(bg_keepalive);
-                    ticker.tick().await;
-                    let upstream = loop {
-                        tokio::select! {
-                            biased;
-                            _ = keep_tx.closed() => return,
-                            result = &mut upstream_fut => break result,
-                            _ = ticker.tick() => {
-                                if keep_tx
-                                    .send(bytes::Bytes::from_static(b": ping\n\n"))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                    };
-                    let upstream = match upstream {
-                        Ok(response) if response.status().is_success() => response,
-                        Ok(response) => {
-                            let status = response.status();
-                            let text = response.text().await.unwrap_or_default();
-                            tracing::warn!(%status, body = %text, "slow upstream rejected the request");
-                            let _ = keep_tx
-                                .send(synthetic_sse_error(
-                                    &bg_model,
-                                    &format!("upstream returned HTTP {status}: {text}"),
-                                ))
-                                .await;
-                            return;
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "slow upstream request failed");
-                            let _ = keep_tx
-                                .send(synthetic_sse_error(&bg_model, &error.to_string()))
-                                .await;
-                            return;
-                        }
-                    };
-                    match stream_response(
-                        bg,
-                        bg_upstream,
-                        upstream,
-                        bg_session,
-                        bg_body,
-                        bg_user,
-                        req_guard,
-                        StreamClock {
-                            started,
-                            estimated_prompt_tokens,
-                        },
-                    )
-                    .await
-                    {
-                        Ok(response) => {
-                            let mut data = response.into_body().into_data_stream();
-                            while let Some(Ok(chunk)) = data.next().await {
-                                if keep_tx.send(chunk).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "slow upstream stream failed");
-                            let _ = keep_tx
-                                .send(synthetic_sse_error(&bg_model, &error.to_string()))
-                                .await;
-                        }
+                while let Some(chunk) = rx.recv().await {
+                    if keep_tx.send(chunk).await.is_err() {
+                        break;
                     }
-                });
-                let body = Body::from_stream(
-                    futures_util::stream::poll_fn(move |cx| keep_rx.poll_recv(cx))
-                        .map(Ok::<_, std::io::Error>),
-                );
-                return sse_response("text/event-stream; charset=utf-8".to_string(), body);
-            }
+                }
+            });
+            Ok(("text/event-stream; charset=utf-8".to_string(), keep_rx))
         }
     }
+}
 
-    let upstream = upstream_fut.await?;
+pub(crate) async fn execute_chat_non_streaming(
+    gw: &Gateway,
+    prepared: PreparedChatRequest,
+) -> Result<ExecutedChatJson, GatewayError> {
+    let PreparedChatRequest {
+        body,
+        resolved_upstream,
+        model,
+        session_id,
+        clean,
+        reasoning_off,
+        req_guard,
+        ..
+    } = prepared;
+
+    let upstream = resolved_upstream
+        .apply_auth(gw.http.post(resolved_upstream.chat_completions_url()))
+        .json(&body)
+        .send()
+        .await?;
     let status = upstream.status();
 
     if !status.is_success() {
@@ -1957,46 +2042,78 @@ async fn chat_completions(
         });
     }
 
-    {
-        let mut value: Value = upstream.json().await?;
-        if gw.config().length_rescue {
-            req_guard.set_phase("length_rescue");
-            rescue_blank_length_for_upstream(&gw, &resolved_upstream, &body, &mut value).await;
-        }
-        // The session label follows the model that actually answered. Upstreams
-        // report the served model in `model`; if they omit it, the request's
-        // model is the best available fallback.
-        let served_model = value
-            .get("model")
-            .and_then(|m| m.as_str())
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| model.clone());
-        let qualified_served_model = qualify_session_model(&resolved_upstream.alias, &served_model);
-        if let Err(e) =
-            crate::db::store::update_session_model(&gw.pool, session.id, &qualified_served_model)
-                .await
-        {
-            tracing::warn!(error = %e, "failed to update the session model label");
-        }
-        if clean && !reasoning_off {
-            strip_hanzi_from_choices(&mut value);
-        }
-        let (content, reasoning) = crate::service::extract_assistant_message(
-            &mut value,
-            gw.adapter.as_ref(),
-            gw.config().strip_reasoning,
-        );
-        let usage = crate::service::usage_from_json(&value);
-        if let Err(e) = gw
-            .record_assistant_turn(session.id, &content, reasoning.as_deref(), &usage)
-            .await
-        {
-            tracing::warn!(error = %e, "failed to persist assistant turn");
-        }
-        Ok(Json(value).into_response())
+    let mut value: Value = upstream.json().await?;
+    if gw.config().length_rescue {
+        req_guard.set_phase("length_rescue");
+        rescue_blank_length_for_upstream(gw, &resolved_upstream, &body, &mut value).await;
     }
+    // The session label follows the model that actually answered. Upstreams
+    // report the served model in `model`; if they omit it, the request's
+    // model is the best available fallback.
+    let served_model = value
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| model.clone());
+    let qualified_served_model = qualify_session_model(&resolved_upstream.alias, &served_model);
+    if let Err(e) =
+        crate::db::store::update_session_model(&gw.pool, session_id, &qualified_served_model).await
+    {
+        tracing::warn!(error = %e, "failed to update the session model label");
+    }
+    if clean && !reasoning_off {
+        strip_hanzi_from_choices(&mut value);
+    }
+    let (content, reasoning) = crate::service::extract_assistant_message(
+        &mut value,
+        gw.adapter.as_ref(),
+        gw.config().strip_reasoning,
+    );
+    let usage = crate::service::usage_from_json(&value);
+    if let Err(e) = gw
+        .record_assistant_turn(session_id, &content, reasoning.as_deref(), &usage)
+        .await
+    {
+        tracing::warn!(error = %e, "failed to persist assistant turn");
+    }
+    Ok(ExecutedChatJson {
+        value,
+        served_model,
+        reasoning,
+        usage,
+    })
+}
+
+async fn chat_completions(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
+    scoped_upstream: Option<Extension<ScopedUpstream>>,
+    Json(body): Json<Value>,
+) -> Result<Response, GatewayError> {
+    let resolved_upstream = resolve_request_upstream(&gw, &headers, scoped_upstream.as_ref())?;
+    let prepared = prepare_chat_request(
+        &gw,
+        &headers,
+        scoped.as_ref(),
+        resolved_upstream,
+        body,
+        None,
+    )
+    .await?;
+
+    if prepared.stream {
+        let (content_type, mut rx) = execute_chat_stream_channel(gw, prepared).await?;
+        let body = Body::from_stream(
+            futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)).map(Ok::<_, std::io::Error>),
+        );
+        return sse_response(content_type, body);
+    }
+
+    let executed = execute_chat_non_streaming(&gw, prepared).await?;
+    Ok(Json(executed.value).into_response())
 }
 
 fn reasoning_off(body: &Value) -> bool {
@@ -2041,33 +2158,6 @@ fn strip_hanzi_from_choices(value: &mut Value) {
 struct StreamClock {
     started: Instant,
     estimated_prompt_tokens: usize,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn stream_response(
-    gw: Gateway,
-    target_upstream: ResolvedUpstream,
-    upstream: reqwest::Response,
-    session_id: Uuid,
-    request: Value,
-    user_text: String,
-    req_guard: crate::activity::RequestGuard,
-    clock: StreamClock,
-) -> Result<Response, GatewayError> {
-    // Every SSE stream is supervised: the idle watchdog and the terminal-chunk
-    // invariant must hold even when rescue and loop-break are disabled. The
-    // supervisor forwards chunks unchanged, so passthrough stays byte-for-byte.
-    stream_supervised(
-        gw,
-        target_upstream,
-        upstream,
-        session_id,
-        request,
-        user_text,
-        req_guard,
-        clock,
-    )
-    .await
 }
 
 /// Filter SSE chunks to intercept a blank `finish_reason == "length"` event
@@ -2237,7 +2327,7 @@ fn prepend_missing_finish(wire: Vec<u8>, telemetry: &mut SseTelemetry, model: &s
 /// 4. Per-chunk idle watchdog and a synthetic `"length"` terminator on any
 ///    premature upstream EOF.
 #[allow(clippy::too_many_arguments)]
-async fn stream_supervised(
+async fn stream_supervised_channel(
     gw: Gateway,
     target_upstream: ResolvedUpstream,
     upstream: reqwest::Response,
@@ -2246,7 +2336,7 @@ async fn stream_supervised(
     user_text: String,
     req_guard: crate::activity::RequestGuard,
     clock: StreamClock,
-) -> Result<Response, GatewayError> {
+) -> (String, tokio::sync::mpsc::Receiver<bytes::Bytes>) {
     let content_type = content_type(&upstream);
     let fallback_model = request
         .get("model")
@@ -2254,7 +2344,7 @@ async fn stream_supervised(
         .unwrap_or_default()
         .to_string();
     let terminal_model = fallback_model.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
+    let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
     tokio::spawn(async move {
         let active_guard = req_guard;
         let cfg = gw.config().clone();
@@ -2562,10 +2652,7 @@ async fn stream_supervised(
         .await;
     });
 
-    let body = Body::from_stream(
-        futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)).map(Ok::<_, std::io::Error>),
-    );
-    sse_response(content_type, body)
+    (content_type, rx)
 }
 
 async fn distill_triggered(
@@ -2782,7 +2869,7 @@ fn content_type(upstream: &reqwest::Response) -> String {
         .to_string()
 }
 
-fn sse_response(content_type: String, body: Body) -> Result<Response, GatewayError> {
+pub(crate) fn sse_response(content_type: String, body: Body) -> Result<Response, GatewayError> {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)

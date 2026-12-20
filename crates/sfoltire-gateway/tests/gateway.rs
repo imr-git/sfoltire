@@ -12049,3 +12049,657 @@ async fn truth_v2_b8_4_fk_integrity_and_cleanup_cascades(pool: PgPool) {
         assert_eq!(cnt, 0, "{table} must be empty after reset_all_tables");
     }
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn anthropic_messages_end_to_end_refold_blackboard_streaming_count_tokens_and_x_api_key_isolation(
+    pool: PgPool,
+) {
+    let upstream_mock = MockServer::start().await;
+
+    let non_stream_reply = serde_json::json!({
+        "id": "chatcmpl-anth-1",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "qwen4-local",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "reasoning_content": "checking blackboard rule",
+                "content": "Verified rustls-only policy."
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": 900,
+            "completion_tokens": 42,
+            "prompt_tokens_details": { "cached_tokens": 600 }
+        }
+    });
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({ "stream": false }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(non_stream_reply))
+        .mount(&upstream_mock)
+        .await;
+
+    let sse_body = concat!(
+        "data: {\"id\":\"chatcmpl-anth-s1\",\"model\":\"qwen4-local\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<think>plan</think>Streamed ok\"}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-anth-s1\",\"model\":\"qwen4-local\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":300}}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({ "stream": true }),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body),
+        )
+        .mount(&upstream_mock)
+        .await;
+
+    sqlx::query(
+        "INSERT INTO projects (project, title) VALUES ('anth_proj', 'anth_proj') ON CONFLICT DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let cfg = Config {
+        project: "default".to_string(),
+        embed_enabled: false,
+        api_token: Some("secret-gw-token".to_string()),
+        upstream_url: format!("{}/v1", upstream_mock.uri()),
+        upstream_max_ctx: Some(131_072),
+        refold: sfoltire_core::RefoldConfig {
+            max_inline_chars: 120,
+            keep_recent: 0,
+            stride: 1,
+            coordinated_epoch: false,
+            query_guard: false,
+            activate_pct: 0.0,
+            target_low_pct: 0.0,
+            ..sfoltire_core::RefoldConfig::default()
+        },
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    gw.report_fact(sfoltire_gateway::db::models::NewFact {
+        project: "anth_proj".to_string(),
+        subject: "pin:arch".to_string(),
+        predicate: "tls_policy".to_string(),
+        value_json: serde_json::json!("rustls-only-zero-openssl"),
+        truth_status: "VERIFIED_TRUE".to_string(),
+        confidence: 1.0,
+        evidence_ref: "AGENTS.md:2".to_string(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let addr = spawn_router(gw).await;
+    let client = reqwest::Client::new();
+
+    // 1. Missing auth -> 401
+    let unauth = client
+        .post(format!("{addr}/p/anth_proj/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // 2. Authenticated with `x-api-key` -> non-streaming + ReFold + Blackboard + DB persistence
+    let big_tool_output = "LOG_LINE_REPEAT_0123456789\n".repeat(120);
+    let session_uuid = uuid::Uuid::new_v4().to_string();
+    let resp = client
+        .post(format!("{addr}/p/anth_proj/v1/messages"))
+        .header("x-api-key", "secret-gw-token")
+        .json(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 256,
+            "metadata": { "user_id": session_uuid },
+            "system": "You are a Rust auditor.",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "tool_use", "id": "toolu_old", "name": "read_log", "input": { "file": "run.log" } }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "toolu_old", "content": big_tool_output }
+                    ]
+                },
+                { "role": "assistant", "content": "Got the log." },
+                { "role": "user", "content": "What is our TLS policy?" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["type"], "message");
+    assert_eq!(body["stop_reason"], "end_turn");
+    assert_eq!(body["usage"]["input_tokens"], 300);
+    assert_eq!(body["usage"]["cache_read_input_tokens"], 600);
+    assert_eq!(body["usage"]["output_tokens"], 42);
+    assert_eq!(body["content"][0]["type"], "thinking");
+    assert_eq!(body["content"][1]["type"], "text");
+    assert_eq!(body["content"][1]["text"], "Verified rustls-only policy.");
+
+    // Verify SFOLTIRE_API_TOKEN NEVER reached upstream via x-api-key or Authorization
+    let received = upstream_mock.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let req0 = &received[0];
+    assert!(
+        !req0.headers.contains_key("x-api-key"),
+        "x-api-key must never be forwarded upstream"
+    );
+    assert!(
+        !req0.headers.contains_key("authorization"),
+        "SFOLTIRE_API_TOKEN must never leak via Authorization"
+    );
+    let req0_body_str = String::from_utf8_lossy(&req0.body);
+    assert!(
+        req0_body_str.contains("rustls-only-zero-openssl"),
+        "Blackboard pin:* fact must be injected into upstream prompt"
+    );
+
+    // Verify ReFold created at least one memory_block and session/messages persisted in Postgres
+    let block_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM memory_blocks WHERE project = 'anth_proj'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        block_cnt >= 1,
+        "ReFold should fold large tool_result into memory_blocks"
+    );
+    let msg_cnt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM messages WHERE session_id = $1::uuid")
+            .bind(&session_uuid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(msg_cnt >= 1, "assistant turn must be persisted in Postgres");
+
+    // 3. Streaming SSE `/v1/messages` with `x-api-key`
+    let sse_resp = client
+        .post(format!("{addr}/v1/messages"))
+        .header("x-api-key", "secret-gw-token")
+        .json(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 128,
+            "stream": true,
+            "messages": [{"role": "user", "content": "stream please"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    let sse_text = sse_resp.text().await.unwrap();
+    assert!(sse_text.contains("event: message_start"));
+    assert!(sse_text.contains("event: content_block_start"));
+    assert!(sse_text.contains("\"thinking\":\"plan\""));
+    assert!(sse_text.contains("\"text\":\"Streamed ok\""));
+    assert!(sse_text.contains("\"stop_reason\":\"end_turn\""));
+    assert!(sse_text.contains("event: message_stop"));
+
+    // 4. Deterministic offline `/v1/messages/count_tokens`
+    let cnt_resp = client
+        .post(format!("{addr}/v1/messages/count_tokens"))
+        .header("x-api-key", "secret-gw-token")
+        .json(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "system": "Be helpful.",
+            "messages": [{"role": "user", "content": "Count these tokens deterministically."}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cnt_resp.status(), 200);
+    let cnt_body: serde_json::Value = cnt_resp.json().await.unwrap();
+    assert!(cnt_body["input_tokens"].as_u64().unwrap_or(0) > 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn openai_responses_end_to_end_scoped_streaming_tools_previous_id_and_incomplete(
+    pool: PgPool,
+) {
+    let default_mock = MockServer::start().await;
+    let cloud_mock = MockServer::start().await;
+
+    // Cloud turn 1: returns a function_call
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({ "stream": false }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-resp-1",
+            "model": "cloud-coder",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_status_1",
+                        "type": "function",
+                        "function": {
+                            "name": "git_status",
+                            "arguments": "{\"short\":true}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 120, "completion_tokens": 18 }
+        })))
+        .up_to_n_times(1)
+        .mount(&cloud_mock)
+        .await;
+
+    // Cloud turn 2 (with previous_response_id + function_call_output): returns final text
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({ "stream": false }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-resp-2",
+            "model": "cloud-coder",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Working tree is clean."
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 180, "completion_tokens": 9 }
+        })))
+        .mount(&cloud_mock)
+        .await;
+
+    // Default upstream streaming: truncated by `finish_reason: "length"` -> must emit `response.incomplete`
+    let trunc_sse = concat!(
+        "data: {\"id\":\"chatcmpl-trunc\",\"model\":\"local-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial out\"}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-trunc\",\"model\":\"local-qwen\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":90,\"completion_tokens\":10}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({ "stream": true }),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(trunc_sse),
+        )
+        .mount(&default_mock)
+        .await;
+
+    sqlx::query(
+        "INSERT INTO projects (project, title) VALUES ('resp_proj', 'resp_proj') ON CONFLICT DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut upstreams = std::collections::BTreeMap::new();
+    upstreams.insert(
+        "cloud".to_string(),
+        sfoltire_gateway::config::UpstreamProfile {
+            alias: "cloud".to_string(),
+            base_url: format!("{}/v1", cloud_mock.uri()),
+            api_key_env: None,
+            api_key: None,
+            max_ctx: Some(128_000),
+            thinking_toggle_mode: None,
+            default_model: Some("cloud-coder".to_string()),
+        },
+    );
+
+    let cfg = Config {
+        project: "default".to_string(),
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", default_mock.uri()),
+        upstream_max_ctx: Some(131_072),
+        upstreams,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let addr = spawn_router(gw).await;
+    let client = reqwest::Client::new();
+
+    // 1. Turn 1 on `/p/resp_proj/u/cloud/v1/responses` -> function_call
+    let r1 = client
+        .post(format!("{addr}/p/resp_proj/u/cloud/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "cloud-coder",
+            "instructions": "Use git_status.",
+            "tools": [{
+                "type": "function",
+                "name": "git_status",
+                "description": "Show git status",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "short": { "type": "boolean" } },
+                    "required": ["short"]
+                }
+            }],
+            "input": "Check git status"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let b1: serde_json::Value = r1.json().await.unwrap();
+    assert_eq!(b1["object"], "response");
+    assert_eq!(b1["status"], "completed");
+    let resp_id = b1["id"].as_str().unwrap().to_string();
+    assert!(resp_id.starts_with("resp_"));
+    assert_eq!(b1["output"][0]["type"], "function_call");
+    assert_eq!(b1["output"][0]["call_id"], "call_status_1");
+    assert_eq!(b1["output"][0]["name"], "git_status");
+
+    // 2. Turn 2 chaining `previous_response_id` + `function_call_output`
+    let r2 = client
+        .post(format!("{addr}/p/resp_proj/u/cloud/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "cloud-coder",
+            "previous_response_id": resp_id,
+            "input": [{
+                "type": "function_call_output",
+                "call_id": "call_status_1",
+                "output": "nothing to commit"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let b2: serde_json::Value = r2.json().await.unwrap();
+    assert_eq!(b2["status"], "completed");
+    assert_eq!(b2["output"][0]["type"], "message");
+    assert_eq!(
+        b2["output"][0]["content"][0]["text"],
+        "Working tree is clean."
+    );
+
+    // Verify cloud turn 2 received chained history: system -> user -> assistant(tool_calls) -> tool
+    let cloud_reqs = cloud_mock.received_requests().await.unwrap();
+    assert_eq!(cloud_reqs.len(), 2);
+    let req2_json: serde_json::Value = serde_json::from_slice(&cloud_reqs[1].body).unwrap();
+    let roles: Vec<&str> = req2_json["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get("role").and_then(serde_json::Value::as_str))
+        .collect();
+    assert!(
+        roles.windows(3).any(|w| w == ["user", "assistant", "tool"]),
+        "chained previous_response_id must preserve user -> assistant -> tool sequence, got {roles:?}"
+    );
+
+    // 3. Streaming SSE `/v1/responses` truncated by `length` -> `response.incomplete` (never completed)
+    let r3 = client
+        .post(format!("{addr}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "local-qwen",
+            "stream": true,
+            "input": "Write a long essay"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), 200);
+    let sse_text = r3.text().await.unwrap();
+    assert!(sse_text.contains("event: response.created"));
+    assert!(sse_text.contains("event: response.in_progress"));
+    assert!(sse_text.contains("event: response.output_text.delta"));
+    assert!(sse_text.contains("event: response.incomplete"));
+    assert!(sse_text.contains("max_output_tokens"));
+    assert!(
+        !sse_text.contains("event: response.completed"),
+        "truncated stream must NEVER emit response.completed"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn truth_v2_block0_witness_file_path_stale_challenge_embeddings_and_author_floor(
+    pool: PgPool,
+) {
+    let embed_mock = MockServer::start().await;
+    let fake_vec = vec![0.01_f32; 1024];
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "list",
+            "data": [{ "object": "embedding", "index": 0, "embedding": fake_vec }],
+            "model": "mock-embed"
+        })))
+        .mount(&embed_mock)
+        .await;
+
+    let proj = "truth_b0_proj";
+    sqlx::query("INSERT INTO projects (project, title) VALUES ($1, $1) ON CONFLICT DO NOTHING")
+        .bind(proj)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Seed a memory_block so `file:src/proxy/server.rs` resolves as a Rust-verified witness
+    sqlx::query(
+        r#"
+        INSERT INTO memory_blocks (mem_id, project, source_kind, path, symbol, line_start, line_end, raw_content, folded_summary, content_sha256, priority)
+        VALUES ('b0_file_blk', $1, 'read', 'src/proxy/server.rs', '', 1, 1, 'fn router() {}', 'fn router', 'deadbeef', 10)
+        "#,
+    )
+    .bind(proj)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: true,
+        embed_url: format!("{}/v1/embeddings", embed_mock.uri()),
+        embed_dim: 1024,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    // 1. Propose without `depends_on_paths`, attach `file:` witness -> `depends_on_paths` anchored -> `propagate_stale` marks STALE
+    let p1 = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "propose".to_string(),
+            project: Some(proj.to_string()),
+            proposition: Some("router mounts /v1/messages on axum".to_string()),
+            author_model: Some("qwen/qwen3-coder".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let f1_id = p1.fact.as_ref().unwrap().id;
+
+    let w1 = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "witness".to_string(),
+            project: Some(proj.to_string()),
+            fact_id: Some(f1_id),
+            witness_ref: Some("file:src/proxy/server.rs".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let deps_after: Vec<String> = w1
+        .fact
+        .as_ref()
+        .unwrap()
+        .depends_on_paths
+        .clone()
+        .unwrap_or_default();
+    assert!(
+        deps_after.contains(&"src/proxy/server.rs".to_string()),
+        "witness.file_path must be anchored to truth_facts.depends_on_paths, got {deps_after:?}"
+    );
+
+    let stale_ids = sfoltire_gateway::db::truth::propagate_stale(
+        &pool,
+        proj,
+        &["src/proxy/server.rs".to_string()],
+    )
+    .await
+    .unwrap();
+    assert!(stale_ids.contains(&f1_id));
+    let (st, adj_st): (String, String) =
+        sqlx::query_as("SELECT truth_status, adjudication_state FROM truth_facts WHERE id = $1")
+            .bind(f1_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(st, "STALE");
+    assert_eq!(adj_st, "STALE");
+
+    // 1b. CONSENSUS_SUPPORTED (Tier 1, truth_status = 'CLAIMED') is also marked STALE by propagate_stale
+    let cs_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO truth_facts (
+            project, subject, predicate, value_json, truth_status,
+            adjudication_state, evidence_tier, depends_on_paths, evidence_type, evidence_ref
+        )
+        VALUES ($1, 'consensus_sub', 'rule', '"v1"'::jsonb, 'CLAIMED', 'CONSENSUS_SUPPORTED', 1, ARRAY['src/consensus.rs'], 'mcp', '')
+        RETURNING id
+        "#,
+    )
+    .bind(proj)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let cs_stale = sfoltire_gateway::db::truth::propagate_stale(
+        &pool,
+        proj,
+        &["src/consensus.rs".to_string()],
+    )
+    .await
+    .unwrap();
+    assert!(cs_stale.contains(&cs_id));
+    let (cs_st, cs_adj): (String, String) =
+        sqlx::query_as("SELECT truth_status, adjudication_state FROM truth_facts WHERE id = $1")
+            .bind(cs_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(cs_st, "STALE");
+    assert_eq!(cs_adj, "STALE");
+
+    // 2. `adjudicate_challenge` persists both `embedding` and `negation_embedding`
+    let p2 = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "propose".to_string(),
+            project: Some(proj.to_string()),
+            proposition: Some("cache limit is 256 entries".to_string()),
+            falsifier: Some("cache limit is unlimited".to_string()),
+            author_model: Some("qwen/qwen3-coder".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let f2_id = p2.fact.as_ref().unwrap().id;
+
+    let chal = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "challenge".to_string(),
+            project: Some(proj.to_string()),
+            fact_id: Some(f2_id),
+            stance: Some("REFUTES".to_string()),
+            proposition: Some("cache limit is 512 entries".to_string()),
+            falsifier: Some("cache limit is 256 entries".to_string()),
+            author_model: Some("anthropic/claude-sonnet-4".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let chal_id = chal.fact.as_ref().unwrap().id;
+    let (has_emb, has_neg): (bool, bool) = sqlx::query_as(
+        "SELECT embedding IS NOT NULL, negation_embedding IS NOT NULL FROM truth_facts WHERE id = $1",
+    )
+    .bind(chal_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(has_emb, "adjudicate_challenge must persist embedding");
+    assert!(
+        has_neg,
+        "adjudicate_challenge must persist negation_embedding"
+    );
+
+    // 3. `verdict` with missing `author_model` on one side must be rejected (`REJECTED_SAME_FAMILY`)
+    let anon = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "propose".to_string(),
+            project: Some(proj.to_string()),
+            proposition: Some("anon claim alpha".to_string()),
+            author_model: Some(String::new()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let anon_id = anon.fact.as_ref().unwrap().id;
+    let _anon_chal = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "challenge".to_string(),
+            project: Some(proj.to_string()),
+            fact_id: Some(anon_id),
+            stance: Some("REFUTES".to_string()),
+            proposition: Some("named claim beta".to_string()),
+            author_model: Some("anthropic/claude-sonnet-4".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let dos = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "dossier".to_string(),
+            project: Some(proj.to_string()),
+            fact_id: Some(anon_id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let token = dos.blind_dossier.as_ref().unwrap().dossier_token.clone();
+    let verd = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "verdict".to_string(),
+            project: Some(proj.to_string()),
+            dossier_token: Some(token),
+            pass1_choice: Some("SLOT_1".to_string()),
+            pass2_choice: Some("SLOT_2".to_string()),
+            judge_model: Some("google/gemini-2.5-pro".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        verd.verdict.as_ref().unwrap(),
+        sfoltire_core::DualPassVerdict::RejectedSameFamily { .. }
+    ));
+}

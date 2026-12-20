@@ -944,6 +944,21 @@ pub fn evaluate_dual_pass_verdict(
         };
     }
 
+    let missing_author_a = author_families_a.is_empty()
+        || author_families_a
+            .iter()
+            .any(|f| infer_model_family(f).is_empty());
+    let missing_author_b = author_families_b.is_empty()
+        || author_families_b
+            .iter()
+            .any(|f| infer_model_family(f).is_empty());
+    if missing_author_a || missing_author_b {
+        return DualPassVerdict::RejectedSameFamily {
+            judge_family,
+            reason: "cross-family promotion to CONSENSUS_SUPPORTED (Tier 1) requires an identifiable author_model on both sides of the dispute".to_string(),
+        };
+    }
+
     let conflicted_author = author_families_a
         .iter()
         .chain(author_families_b.iter())
@@ -1366,5 +1381,32 @@ mod tests {
             }
             other => panic!("expected ConsensusWinner, got {other:?}"),
         }
+
+        // Missing or empty author family on either side must be rejected
+        let missing_a = evaluate_dual_pass_verdict(
+            &built.slot_mapping,
+            &[],
+            &fam_b,
+            "google/gemini-2.5-pro",
+            "SLOT_1",
+            "SLOT_2",
+        );
+        assert!(matches!(
+            missing_a,
+            DualPassVerdict::RejectedSameFamily { .. }
+        ));
+
+        let empty_b = evaluate_dual_pass_verdict(
+            &built.slot_mapping,
+            &fam_a,
+            &[String::new()],
+            "google/gemini-2.5-pro",
+            "SLOT_1",
+            "SLOT_2",
+        );
+        assert!(matches!(
+            empty_b,
+            DualPassVerdict::RejectedSameFamily { .. }
+        ));
     }
 }
