@@ -612,6 +612,128 @@ pub async fn connected_paths(
     Ok(paths)
 }
 
+/// Bidirectional bounded BFS (up to `max_hops`, clamped to `3`) over structural
+/// `code_edges` (`call`, `import`, `inherit`, `use`, `define`) starting from
+/// `frontier_paths`.
+///
+/// Fast-path `O(1)`: returns an empty [`AstDistanceMap`] without loading graph
+/// tables when `frontier_paths` is empty or the project has no structural edges.
+pub async fn ast_distances_from_frontier(
+    pool: &PgPool,
+    project: &str,
+    frontier_paths: &[String],
+    max_hops: u8,
+) -> Result<sfoltire_core::ast_eviction::AstDistanceMap, GatewayError> {
+    use sfoltire_core::ast_eviction::{
+        normalize_ast_path, path_matches_set, AstDistanceMap, MAX_TRACKED_AST_HOPS,
+    };
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let frontier_set: HashSet<String> = frontier_paths
+        .iter()
+        .map(|p| normalize_ast_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if frontier_set.is_empty() {
+        return Ok(AstDistanceMap::default());
+    }
+
+    let has_edges: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS(
+            SELECT 1
+            FROM code_edges
+            WHERE project = $1
+              AND weight > 0
+              AND edge_kind IN ('call', 'import', 'inherit', 'use', 'define')
+            LIMIT 1
+        )
+        "#,
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await?;
+    if !has_edges {
+        return Ok(AstDistanceMap::default());
+    }
+
+    let edges: Vec<(String, String)> = sqlx::query_as(
+        r#"
+        SELECT src_mem_id, dst_mem_id
+        FROM code_edges
+        WHERE project = $1
+          AND weight > 0
+          AND edge_kind IN ('call', 'import', 'inherit', 'use', 'define')
+        "#,
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await?;
+    if edges.is_empty() {
+        return Ok(AstDistanceMap::default());
+    }
+
+    let block_paths: Vec<(String, String)> = sqlx::query_as(
+        r#"
+        SELECT mem_id, path
+        FROM memory_blocks
+        WHERE project = $1
+          AND path <> ''
+        "#,
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await?;
+
+    let mut mem_to_path: HashMap<&str, &str> = HashMap::with_capacity(block_paths.len());
+    let mut seed_mem_ids: Vec<&str> = Vec::new();
+    let mut distances = AstDistanceMap::new();
+
+    for (mem_id, path) in &block_paths {
+        mem_to_path.insert(mem_id.as_str(), path.as_str());
+        if path_matches_set(path, &frontier_set) {
+            seed_mem_ids.push(mem_id.as_str());
+            distances.insert(path, 0);
+        }
+    }
+    if seed_mem_ids.is_empty() {
+        return Ok(AstDistanceMap::default());
+    }
+
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (src, dst) in &edges {
+        adj.entry(src.as_str()).or_default().push(dst.as_str());
+        adj.entry(dst.as_str()).or_default().push(src.as_str());
+    }
+
+    let hop_cap = max_hops.min(MAX_TRACKED_AST_HOPS);
+    let mut visited: HashSet<&str> = HashSet::with_capacity(seed_mem_ids.len() * 4);
+    let mut queue: VecDeque<(&str, u8)> = VecDeque::new();
+    for seed in seed_mem_ids {
+        if visited.insert(seed) {
+            queue.push_back((seed, 0));
+        }
+    }
+
+    while let Some((node, dist)) = queue.pop_front() {
+        if let Some(&p) = mem_to_path.get(node) {
+            distances.insert(p, dist);
+        }
+        if dist >= hop_cap {
+            continue;
+        }
+        if let Some(neighbors) = adj.get(node) {
+            for &next in neighbors {
+                if visited.insert(next) {
+                    queue.push_back((next, dist + 1));
+                }
+            }
+        }
+    }
+
+    Ok(distances)
+}
+
 // ── memory blocks ───────────────────────────────────────────────────────────
 
 const MEMORY_COLUMNS: &str = "mem_id, project, source_kind, path, symbol, line_start, \

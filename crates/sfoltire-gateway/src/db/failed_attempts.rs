@@ -169,6 +169,32 @@ pub async fn find_unresolved_attempt(
     )
 }
 
+/// Distinct file paths with unresolved `failed_attempts` in this session,
+/// used to seed the Active Frontier for `d_AST` eviction protection.
+pub async fn unresolved_attempt_paths(
+    pool: &PgPool,
+    project: &str,
+    session_id: Uuid,
+) -> Result<Vec<String>, GatewayError> {
+    let paths = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT DISTINCT path
+        FROM failed_attempts
+        WHERE project = $1
+          AND session_id = $2
+          AND resolved_at IS NULL
+          AND path <> ''
+        ORDER BY path
+        LIMIT 32
+        "#,
+    )
+    .bind(project)
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(paths)
+}
+
 #[derive(Debug, Clone)]
 struct EditCallInfo {
     call_id: Option<String>,

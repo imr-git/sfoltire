@@ -189,6 +189,8 @@ pub struct PruneOutcome {
     pub folded: Vec<FoldedRecord>,
     pub saved_chars: usize,
     pub kept_large_blocks: usize,
+    #[serde(default)]
+    pub effective_l_work: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1250,13 +1252,69 @@ impl Gateway {
         let (visual_mutations, visual_new_blocks) = plan_historical_visual_parts(messages, &ctx);
         let visual_saved_chars: usize = visual_mutations.iter().map(|m| m.saved_chars).sum();
 
-        // Phase 3: Async graph query-links lookup (read-only) + pure text ReFold,
-        // tail-only Near-Duplicate Diff Collapse, and pure-chat Episodic Turn Rollup.
+        // Phase 3: Async graph query-links lookup, 3-hop `code_edges` AST
+        // distance map, soft page-fault counter, and pure text ReFold /
+        // Near-Duplicate Diff Collapse / Episodic Turn Rollup.
         let links = match query {
             Some(text) if ctx.refold_cfg.query_guard && ctx.refold_cfg.query_guard_graph => {
                 self.query_links(project, text).await.unwrap_or_default()
             }
             _ => QueryLinks::default(),
+        };
+
+        let subtask_analysis = sfoltire_core::ast_eviction::analyze_subtasks(messages);
+        let mut frontier_paths: Vec<String> = Vec::new();
+        for p in &subtask_analysis.active_edited_paths {
+            if !frontier_paths.contains(p) {
+                frontier_paths.push(p.clone());
+            }
+        }
+        for p in &subtask_analysis.active_error_paths {
+            if !frontier_paths.contains(p) {
+                frontier_paths.push(p.clone());
+            }
+        }
+        if let Some(sess) = session {
+            if let Ok(unresolved) =
+                crate::db::failed_attempts::unresolved_attempt_paths(&self.pool, project, sess.id)
+                    .await
+            {
+                for p in unresolved {
+                    if !frontier_paths.contains(&p) {
+                        frontier_paths.push(p);
+                    }
+                }
+            }
+        }
+        if let Some(q) = query {
+            for p in sfoltire_core::ast_eviction::extract_paths_from_text(q) {
+                if !frontier_paths.contains(&p) {
+                    frontier_paths.push(p);
+                }
+            }
+        }
+
+        let ast_distances = store::ast_distances_from_frontier(
+            &self.pool,
+            project,
+            &frontier_paths,
+            sfoltire_core::ast_eviction::MAX_TRACKED_AST_HOPS,
+        )
+        .await
+        .unwrap_or_default();
+
+        let recent_soft_faults = if let Some(sess) = session {
+            let prior_folded_raw = raw_mem_ids_from_committed(&committed_mem_ids, &[]);
+            crate::db::session_events::count_recent_soft_page_faults(
+                &self.pool,
+                project,
+                sess.id,
+                &prior_folded_raw,
+            )
+            .await
+            .unwrap_or(0)
+        } else {
+            0
         };
 
         let mut plan = plan_text_refold(
@@ -1265,6 +1323,9 @@ impl Gateway {
             &links,
             &committed_mem_ids,
             visual_saved_chars,
+            &ast_distances,
+            &subtask_analysis.closed_paths,
+            recent_soft_faults,
         );
         plan.pre_pruned_reasoning_chars = monotonic_cot_saved;
         plan.visual_mutations = visual_mutations;
@@ -1388,6 +1449,17 @@ impl Gateway {
             }
         }
 
+        // Emit compact sub-task closure tombstone (<= 48 tokens) exclusively in
+        // `tail.step` when the current turn closed a sub-task (zero prefix mutation).
+        if let Some(ref boundary) = subtask_analysis.latest_boundary {
+            if boundary.boundary_msg_idx().saturating_add(2) >= messages.len() {
+                tail.step
+                    .push(sfoltire_core::ast_eviction::format_subtask_tombstone(
+                        boundary,
+                    ));
+            }
+        }
+
         // Observe trailing Edit/Write/Patch & test outcomes:
         //   - auto-propagate STALE on successful edits (non-fatal)
         //   - record/resolve `failed_attempts` and surface `[REGRESSION WARNING]`
@@ -1430,7 +1502,11 @@ impl Gateway {
                     );
                 }
                 for rec in &outcome.folded {
-                    if newly_committed.iter().any(|id| id == &rec.mem_id) {
+                    if rec.reason != "FoldedMonotonic"
+                        && newly_committed
+                            .iter()
+                            .any(|id| id.split('#').next() == Some(rec.mem_id.as_str()))
+                    {
                         crate::db::session_events::record_event_best_effort(
                             &self.pool,
                             &crate::db::session_events::NewSessionEvent {
@@ -1937,6 +2013,7 @@ fn is_injected_tail_marker_line(block: &str) -> bool {
         "[contract_guard:",
         "[syntax_alert:",
         "[epoch_tombstone:",
+        "[subtask_closed:",
     ];
     BRACKETED_PREFIXES
         .iter()
@@ -2344,6 +2421,7 @@ struct PrunePlan {
     visual_new_blocks: Vec<NewMemoryBlock>,
     episode_plans: Vec<sfoltire_core::rollup::EpisodeBatchPlan>,
     epoch_sweep_triggered: bool,
+    effective_l_work: usize,
     kept_large_blocks: usize,
     pre_pruned_reasoning_chars: usize,
     recall_hints: Vec<String>,
@@ -2639,13 +2717,21 @@ fn prune_active_epoch_cot(
     (saved, newly_committed_cots)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_text_refold(
     messages: &[Value],
     ctx: &PruneContext<'_>,
     links: &QueryLinks,
     committed_mem_ids: &HashSet<String>,
     visual_saved_chars: usize,
+    ast_distances: &sfoltire_core::ast_eviction::AstDistanceMap,
+    closed_subtask_paths: &HashSet<String>,
+    recent_soft_faults: usize,
 ) -> PrunePlan {
+    let mut effective_refold_cfg = ctx.refold_cfg.clone();
+    if recent_soft_faults >= 2 {
+        effective_refold_cfg.keep_recent = effective_refold_cfg.keep_recent.saturating_add(1);
+    }
     let total_messages_chars =
         estimate_messages_prompt_chars(messages).saturating_sub(visual_saved_chars);
     let mut inputs: Vec<RefoldInput> = Vec::new();
@@ -2890,10 +2976,12 @@ fn plan_text_refold(
         cold_cache,
         fixed_prefix_tokens: ctx.fixed_prefix_tokens,
         has_recall_tool: ctx.has_recall_tool,
+        ast_distances: (!ast_distances.is_empty()).then_some(ast_distances),
+        closed_subtask_paths: (!closed_subtask_paths.is_empty()).then_some(closed_subtask_paths),
     };
 
-    let input_occ_keys = compute_occurrence_keys(refold_inputs, &ctx.refold_cfg);
-    let decisions = plan_refold_session(refold_inputs, &ctx.refold_cfg, &session_opts);
+    let input_occ_keys = compute_occurrence_keys(refold_inputs, &effective_refold_cfg);
+    let decisions = plan_refold_session(refold_inputs, &effective_refold_cfg, &session_opts);
     let mut plan = PrunePlan::default();
 
     for (slot_pos, decision) in decisions.iter().enumerate() {
@@ -3226,22 +3314,27 @@ fn plan_text_refold(
         &ctx.active_cfg.upstream_url,
         &format!("{:?}", ctx.active_cfg.thinking_mode()),
     );
-    let l_work = sfoltire_core::compute_watermark_tokens(
-        ctx.refold_cfg.max_ctx_tokens,
+    let base_l_work = sfoltire_core::compute_watermark_tokens(
+        effective_refold_cfg.max_ctx_tokens,
         ctx.reserve_output_tokens,
         ctx.fixed_prefix_tokens,
-        ctx.refold_cfg.target_low_pct,
+        effective_refold_cfg.target_low_pct,
     )
     .saturating_sub(ctx.fixed_prefix_tokens)
     .max(2_048);
+    let l_work = sfoltire_core::ast_eviction::compute_l_work_with_page_faults(
+        base_l_work,
+        recent_soft_faults,
+    );
     let epoch_policy = sfoltire_core::EpochPolicy::compute(
         backend,
-        ctx.refold_cfg.max_ctx_tokens,
+        effective_refold_cfg.max_ctx_tokens,
         ctx.reserve_output_tokens,
         ctx.fixed_prefix_tokens,
         l_work,
         1_024,
     );
+    plan.effective_l_work = epoch_policy.l_work;
     let high_wm = sfoltire_core::compute_watermark_tokens(
         ctx.refold_cfg.max_ctx_tokens,
         ctx.reserve_output_tokens,
@@ -3324,6 +3417,7 @@ fn apply_prune_plan(
         saved_chars: plan.pre_pruned_reasoning_chars,
         kept_large_blocks: plan.kept_large_blocks,
         folded: Vec::new(),
+        effective_l_work: plan.effective_l_work,
     };
     let mut newly_committed: Vec<String> = Vec::new();
 

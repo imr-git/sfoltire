@@ -2558,7 +2558,24 @@ async fn recall(
     Path(mem_id): Path<String>,
 ) -> Result<Response, GatewayError> {
     match gw.recall(&mem_id).await? {
-        Some(block) => Ok(Json(block).into_response()),
+        Some(block) => {
+            crate::db::session_events::record_event_best_effort(
+                &gw.pool,
+                &crate::db::session_events::NewSessionEvent {
+                    project: &block.project,
+                    session_id: block.session_id,
+                    turn_idx: None,
+                    block_id: &block.mem_id,
+                    event_kind: "mcp_recall",
+                    tool_name: "http_recall",
+                    target_ref: &block.path,
+                    error_sig: "",
+                    outcome: "ok",
+                },
+            )
+            .await;
+            Ok(Json(block).into_response())
+        }
         None => Err(GatewayError::NotFound(format!("memory block {mem_id}"))),
     }
 }

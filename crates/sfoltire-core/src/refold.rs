@@ -127,7 +127,7 @@ impl QueryLinks {
     }
 }
 
-fn ends_with_segments(path: &str, suffix: &str) -> bool {
+pub(crate) fn ends_with_segments(path: &str, suffix: &str) -> bool {
     let suffix = suffix.trim_start_matches("./");
     if suffix.is_empty() {
         return false;
@@ -233,6 +233,13 @@ pub struct RefoldSessionOptions<'a> {
     /// and below watermark, newly admitted blocks use a `>= 8_000` char floor
     /// so compact tool outputs stay inline without requiring MCP recall.
     pub has_recall_tool: bool,
+    /// Optional pure AST hop-distance map (`0..=3`, `None` = `>= 4` / dead
+    /// branch) from the current Active Frontier in `code_edges`.
+    pub ast_distances: Option<&'a crate::ast_eviction::AstDistanceMap>,
+    /// Optional set of file paths belonging to closed sub-tasks (`Edit -> Test
+    /// exit 0` or `git commit/checkout/switch exit 0`), queued for highest
+    /// eviction priority on the next Epoch Sweep.
+    pub closed_subtask_paths: Option<&'a std::collections::HashSet<String>>,
 }
 
 impl<'a> RefoldSessionOptions<'a> {
@@ -252,6 +259,8 @@ impl<'a> RefoldSessionOptions<'a> {
             cold_cache: false,
             fixed_prefix_tokens: 0,
             has_recall_tool: true,
+            ast_distances: None,
+            closed_subtask_paths: None,
         }
     }
 }
@@ -517,27 +526,75 @@ pub fn plan_refold_session(
     };
     let mut kind_folded = [false; 6];
 
+    let has_ast_distances = opts.ast_distances.is_some_and(|m| !m.is_empty());
+    let has_closed_paths = opts.closed_subtask_paths.is_some_and(|s| !s.is_empty());
+    let has_ast_priority = has_ast_distances || has_closed_paths;
+    let eviction_rank = |input: &RefoldInput| -> u8 {
+        if let Some(p) = input
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(closed) = opts.closed_subtask_paths {
+                if !closed.is_empty() && crate::ast_eviction::path_matches_set(p, closed) {
+                    return 0;
+                }
+            }
+            if let Some(dist_map) = opts.ast_distances {
+                if !dist_map.is_empty() {
+                    return match dist_map.distance_for(p) {
+                        Some(0) => 4, // Active Frontier — maximum protection
+                        Some(1) => 3,
+                        Some(2) => 2,
+                        Some(_) | None => 1, // d_AST >= 3 or unlinked dead branch
+                    };
+                }
+            }
+            return 2;
+        }
+        // Blocks without a file path (e.g. prose/bash without path) stay below
+        // closed sub-tasks and dead branches when AST distances are active,
+        // preserving deterministic chronological FIFO among themselves.
+        if has_ast_distances {
+            1
+        } else {
+            2
+        }
+    };
+
     for (slot, indices) in by_kind.iter().enumerate() {
         let total = indices.len();
         let mut keep_count = total.min(keep);
+        let ordered: Vec<usize> = if has_ast_priority && total > 1 {
+            let mut v = indices.clone();
+            // Lower `eviction_rank` is evicted first; ties preserve oldest-first FIFO.
+            v.sort_by_key(|&idx| (eviction_rank(&inputs[idx]), idx));
+            v
+        } else {
+            indices.clone()
+        };
         // Working-state preservation: keep at least the latest substantial `Prose`
         // assistant deliverable inline past `tail_horizon` unless it exceeds
         // `prose_floor_max_chars`, so bursts of file reads never erase the active code state.
         let min_keep = if slot == kind_slot(BlockKind::Prose)
             && total > 0
             && cfg.prose_floor_max_chars > 0
-            && inputs[indices[total - 1]].content.len() <= cfg.prose_floor_max_chars
+            && inputs[ordered[total - 1]].content.len() <= cfg.prose_floor_max_chars
         {
             1.min(keep)
         } else {
             0
         };
         if tail_horizon > 0 {
-            while keep_count > min_keep && indices[total - keep_count] < tail_horizon {
+            while keep_count > min_keep
+                && ordered[total - keep_count] < tail_horizon
+                && (!has_ast_priority || eviction_rank(&inputs[ordered[total - keep_count]]) <= 2)
+            {
                 keep_count -= 1;
             }
         }
-        let foldable = &indices[..total - keep_count];
+        let foldable = &ordered[..total - keep_count];
 
         // Milestone batching: fold in whole `stride` groups, oldest first. The
         // newest `foldable.len() % stride` blocks normally wait for the next
@@ -596,7 +653,7 @@ pub fn plan_refold_session(
             decisions[idx] = Some(decision);
         }
 
-        for &idx in &indices[total - keep_count..] {
+        for &idx in &ordered[total - keep_count..] {
             decisions[idx] = Some(FoldingDecision {
                 original_index: idx,
                 reason: FoldReason::KeptRecent,
@@ -2145,6 +2202,8 @@ mod tests {
             cold_cache: false,
             fixed_prefix_tokens: 0,
             has_recall_tool: true,
+            ast_distances: None,
+            closed_subtask_paths: None,
         };
         let epoch_plan = plan_refold_session(&inputs, &cfg, &opts);
         // Ancient sparse prose at index 0 MUST fold in the same epoch (no hole left behind!),
@@ -2218,6 +2277,8 @@ mod tests {
             cold_cache: false,
             fixed_prefix_tokens: 0,
             has_recall_tool: true,
+            ast_distances: None,
+            closed_subtask_paths: None,
         };
         let plan = plan_refold_session(&inputs, &cfg, &opts);
         assert!(plan[0].is_folded(), "older prose before latest should fold");
@@ -2262,6 +2323,8 @@ mod tests {
             cold_cache: false,
             fixed_prefix_tokens: 0,
             has_recall_tool: true,
+            ast_distances: None,
+            closed_subtask_paths: None,
         };
         let plan = plan_refold_session(&inputs, &cfg, &opts);
         assert!(
@@ -2364,6 +2427,8 @@ mod tests {
             cold_cache: false,
             fixed_prefix_tokens: 0,
             has_recall_tool: false,
+            ast_distances: None,
+            closed_subtask_paths: None,
         };
         let plan = plan_refold_session(&inputs, &cfg, &opts);
         assert_eq!(
@@ -2380,6 +2445,163 @@ mod tests {
             plan[2].reason,
             FoldReason::FoldedAtAdmission,
             "fresh 9K block (>8K) must still crush at admission"
+        );
+    }
+
+    #[test]
+    fn ast_distance_and_closed_subtask_evict_before_active_frontier_preserving_invariants() {
+        let cfg = RefoldConfig {
+            keep_recent: 2,
+            stride: 1,
+            max_inline_chars: 100,
+            query_guard: true,
+            query_guard_min_overlap: 0.34,
+            query_guard_min_terms: 1,
+            max_ctx_tokens: 0,
+            ..Default::default()
+        };
+        let mk_read = |path: &str, body: &str| RefoldInput {
+            kind: BlockKind::Read,
+            content: format!("// {path}\n{body}\n{}", "let x = 1;\n".repeat(30)),
+            path: Some(path.to_string()),
+            symbol: None,
+            line_start: None,
+            line_end: None,
+        };
+
+        // Order in conversation (oldest -> newest):
+        // 0: already committed monotonic block (d_AST = 0, must stay FoldedMonotonic!)
+        // 1: d_AST = 0 (Active Frontier — old chronologically, must be KEPT!)
+        // 2: d_AST = 1 (1 hop — old chronologically, must be KEPT!)
+        // 3: d_AST = 3 (exploratory dead branch, newer — must FOLD!)
+        // 4: closed subtask path (newest — must FOLD!)
+        // 5: unlinked dead branch, but matches user query — must stay ProtectedByQuery!
+        let inputs = vec![
+            mk_read("src/committed.rs", "fn committed_fn() {}"),
+            mk_read("src/frontier.rs", "fn active_frontier() {}"),
+            mk_read("src/hop1.rs", "fn direct_dep() {}"),
+            mk_read("src/hop3.rs", "fn far_branch() {}"),
+            mk_read("src/closed_task.rs", "fn finished_subtask() {}"),
+            mk_read("src/unlinked_queried.rs", "fn special_token_validator() {}"),
+        ];
+
+        let committed_canonical = canonicalize_terminal(&inputs[0].content);
+        let committed_id = FoldedBlock::mem_id_for_salted(&committed_canonical, &cfg.salt);
+        let mut committed = std::collections::HashSet::new();
+        committed.insert(committed_id);
+
+        let mut ast = crate::ast_eviction::AstDistanceMap::new();
+        ast.insert("src/committed.rs", 0);
+        ast.insert("src/frontier.rs", 0);
+        ast.insert("src/hop1.rs", 1);
+        ast.insert("src/hop3.rs", 3);
+        ast.insert("src/closed_task.rs", 1);
+
+        let mut closed = std::collections::HashSet::new();
+        closed.insert("src/closed_task.rs".to_string());
+
+        let links = QueryLinks::default();
+        let opts = RefoldSessionOptions {
+            query: Some("explain special_token_validator"),
+            links: &links,
+            committed_mem_ids: &committed,
+            base_prompt_chars: 0,
+            chars_per_token_x100: 355,
+            reserve_output_tokens: 0,
+            cold_cache: false,
+            fixed_prefix_tokens: 0,
+            has_recall_tool: true,
+            ast_distances: Some(&ast),
+            closed_subtask_paths: Some(&closed),
+        };
+
+        let decisions = plan_refold_session(&inputs, &cfg, &opts);
+        assert_eq!(
+            decisions[0].reason,
+            FoldReason::FoldedMonotonic,
+            "committed block must NEVER unfold even at d_AST=0"
+        );
+        assert_eq!(
+            decisions[1].reason,
+            FoldReason::KeptRecent,
+            "d_AST=0 Active Frontier must survive ahead of newer dead/closed blocks"
+        );
+        assert_eq!(
+            decisions[2].reason,
+            FoldReason::KeptRecent,
+            "d_AST=1 neighbor must survive ahead of newer dead/closed blocks"
+        );
+        assert!(
+            decisions[3].is_folded(),
+            "d_AST=3 exploratory dead branch must evict first: {:?}",
+            decisions[3].reason
+        );
+        assert!(
+            decisions[4].is_folded(),
+            "closed_subtask_paths block must evict first even if newest: {:?}",
+            decisions[4].reason
+        );
+        assert_eq!(
+            decisions[5].reason,
+            FoldReason::ProtectedByQuery,
+            "ProtectedByQuery must still protect queried dead branch"
+        );
+    }
+
+    #[test]
+    fn closed_subtask_does_not_force_physical_fold_below_watermark() {
+        let cfg = RefoldConfig {
+            keep_recent: 1,
+            stride: 1,
+            max_inline_chars: 100,
+            max_ctx_tokens: 100_000,
+            activate_pct: 0.45,
+            target_low_pct: 0.25,
+            query_guard: false,
+            ..Default::default()
+        };
+        let inputs = vec![
+            RefoldInput {
+                kind: BlockKind::Read,
+                content: format!("// closed\n{}", "let a = 1;\n".repeat(40)),
+                path: Some("src/done.rs".to_string()),
+                symbol: None,
+                line_start: None,
+                line_end: None,
+            },
+            RefoldInput {
+                kind: BlockKind::Read,
+                content: format!("// active\n{}", "let b = 2;\n".repeat(40)),
+                path: Some("src/active.rs".to_string()),
+                symbol: None,
+                line_start: None,
+                line_end: None,
+            },
+        ];
+        let mut closed = std::collections::HashSet::new();
+        closed.insert("src/done.rs".to_string());
+        let mut ast = crate::ast_eviction::AstDistanceMap::new();
+        ast.insert("src/active.rs", 0);
+
+        let empty = std::collections::HashSet::new();
+        let links = QueryLinks::default();
+        let opts = RefoldSessionOptions {
+            query: None,
+            links: &links,
+            committed_mem_ids: &empty,
+            base_prompt_chars: 0,
+            chars_per_token_x100: 355,
+            reserve_output_tokens: 0,
+            cold_cache: false,
+            fixed_prefix_tokens: 0,
+            has_recall_tool: true,
+            ast_distances: Some(&ast),
+            closed_subtask_paths: Some(&closed),
+        };
+        let decisions = plan_refold_session(&inputs, &cfg, &opts);
+        assert!(
+            decisions.iter().all(|d| !d.is_folded()),
+            "below watermark, closed sub-task must NOT trigger a physical mid-epoch fold"
         );
     }
 }

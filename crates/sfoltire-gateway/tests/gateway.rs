@@ -3075,6 +3075,7 @@ async fn tool_continuation_and_contracts_dedup_user_and_guard_syntax(pool: PgPoo
         }],
         saved_chars: 3800,
         kept_large_blocks: 0,
+        effective_l_work: 0,
     };
     gw.record_user_turn_step(sess.id, "build widget", &fold_a, false)
         .await
@@ -3103,6 +3104,7 @@ async fn tool_continuation_and_contracts_dedup_user_and_guard_syntax(pool: PgPoo
         }],
         saved_chars: 7700,
         kept_large_blocks: 0,
+        effective_l_work: 0,
     };
     gw.record_user_turn_step(sess.id, "build widget", &fold_b, true)
         .await
@@ -9057,4 +9059,284 @@ async fn session_events_records_mcp_recall_detects_doom_loop_and_cleans_up(pool:
         .await
         .unwrap();
     assert_eq!(after_reset, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ast_bfs_three_hop_and_disconnected_eviction_in_prune_chat_request_session(pool: PgPool) {
+    let proj = "ast-bfs-proj";
+    let mut cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    cfg.refold.keep_recent = 2;
+    cfg.refold.stride = 1;
+    cfg.refold.max_inline_chars = 120;
+    cfg.refold.query_guard = false;
+    cfg.refold.activate_pct = 0.0;
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    let mk_code_block = |id: &str, path: &str| NewMemoryBlock {
+        mem_id: id.to_string(),
+        project: proj.to_string(),
+        source_kind: "read".to_string(),
+        path: path.to_string(),
+        symbol: String::new(),
+        line_start: 1,
+        line_end: 20,
+        raw_content: format!("// {path}\npub fn stub() {{}}"),
+        folded_summary: format!("{path} stub"),
+        content_sha256: vec![1, 2, 3, 4],
+        embedding: None,
+        priority: 0.5,
+        session_id: None,
+    };
+    store::upsert_memory_blocks(
+        &pool,
+        &[
+            mk_code_block("code:a", "src/a.rs"),
+            mk_code_block("code:b", "src/b.rs"),
+            mk_code_block("code:c", "src/c.rs"),
+            mk_code_block("code:d", "src/d.rs"),
+            mk_code_block("code:e", "src/e.rs"),
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Directed chain A -> B -> C -> D plus cycle B -> A; E is completely disconnected.
+    store::insert_edges(
+        &pool,
+        &[
+            NewCodeEdge {
+                project: proj.to_string(),
+                src_mem_id: "code:a".to_string(),
+                dst_mem_id: "code:b".to_string(),
+                edge_kind: "call".to_string(),
+                weight: 1.0,
+            },
+            NewCodeEdge {
+                project: proj.to_string(),
+                src_mem_id: "code:b".to_string(),
+                dst_mem_id: "code:a".to_string(),
+                edge_kind: "import".to_string(),
+                weight: 1.0,
+            },
+            NewCodeEdge {
+                project: proj.to_string(),
+                src_mem_id: "code:b".to_string(),
+                dst_mem_id: "code:c".to_string(),
+                edge_kind: "call".to_string(),
+                weight: 1.0,
+            },
+            NewCodeEdge {
+                project: proj.to_string(),
+                src_mem_id: "code:c".to_string(),
+                dst_mem_id: "code:d".to_string(),
+                edge_kind: "use".to_string(),
+                weight: 1.0,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Verify exact 3-hop BFS distances (and cycle immunity).
+    let dist_map = store::ast_distances_from_frontier(&pool, proj, &["src/a.rs".to_string()], 3)
+        .await
+        .unwrap();
+    assert_eq!(dist_map.distance_for("src/a.rs"), Some(0));
+    assert_eq!(dist_map.distance_for("src/b.rs"), Some(1));
+    assert_eq!(dist_map.distance_for("src/c.rs"), Some(2));
+    assert_eq!(dist_map.distance_for("src/d.rs"), Some(3));
+    assert_eq!(dist_map.distance_for("src/e.rs"), None);
+
+    // Build a conversation where A (d=0) and B (d=1) are OLDER than D (d=3) and E (None).
+    // Active edit on `src/a.rs` seeds the Active Frontier -> E and D must evict first!
+    let big_body = |tag: &str| {
+        format!(
+            "// file {tag}\n{}",
+            (0..25)
+                .map(|i| format!("pub fn {tag}_fn_{i}() -> usize {{ {i} }}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    let mut body = serde_json::json!({
+        "model": "qwen4",
+        "messages": [
+            { "role": "user", "content": "Refactor module pipeline" },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    { "id": "r_a", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\": \"src/a.rs\"}" } },
+                    { "id": "r_b", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\": \"src/b.rs\"}" } },
+                    { "id": "r_d", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\": \"src/d.rs\"}" } },
+                    { "id": "r_e", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\": \"src/e.rs\"}" } },
+                    { "id": "e_a", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\": \"src/a.rs\"}" } }
+                ]
+            },
+            { "role": "tool", "tool_call_id": "r_a", "content": big_body("mod_a") },
+            { "role": "tool", "tool_call_id": "r_b", "content": big_body("mod_b") },
+            { "role": "tool", "tool_call_id": "r_d", "content": big_body("mod_d") },
+            { "role": "tool", "tool_call_id": "r_e", "content": big_body("mod_e") },
+            { "role": "tool", "tool_call_id": "e_a", "content": "edited src/a.rs ok" }
+        ]
+    });
+
+    let outcome = gw
+        .prune_chat_request_session(&mut body, proj, Some("continue"), None)
+        .await
+        .unwrap();
+
+    let folded_paths: Vec<&str> = outcome.folded.iter().map(|r| r.path.as_str()).collect();
+    assert!(
+        folded_paths.contains(&"src/e.rs"),
+        "disconnected file E must be evicted first: {folded_paths:?}"
+    );
+    assert!(
+        folded_paths.contains(&"src/d.rs"),
+        "d_AST=3 file D must be evicted before A/B: {folded_paths:?}"
+    );
+    assert!(
+        !folded_paths.contains(&"src/a.rs") && !folded_paths.contains(&"src/b.rs"),
+        "Active Frontier A (d=0) and neighbor B (d=1) must remain inline: {folded_paths:?}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn soft_page_fault_end_to_end_via_mcp_and_http_recall_expands_l_work(pool: PgPool) {
+    let proj = "page-fault-proj";
+    let mut cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        upstream_max_ctx: Some(65_536),
+        ..Config::default()
+    };
+    cfg.refold.keep_recent = 1;
+    cfg.refold.stride = 1;
+    cfg.refold.max_inline_chars = 120;
+    cfg.refold.query_guard = false;
+    cfg.refold.activate_pct = 0.0;
+    cfg.refold.target_low_pct = 0.25;
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let sess = gw.ensure_session(proj, "qwen4").await.unwrap();
+
+    let big_read = |tag: &str| {
+        format!(
+            "// {tag}\n{}",
+            (0..25)
+                .map(|i| format!("pub fn {tag}_line_{i}() -> i32 {{ {i} }}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    let msgs_turn1 = serde_json::json!([
+        { "role": "user", "content": "Inspect alpha and beta" },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                { "id": "c1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\": \"src/alpha.rs\"}" } },
+                { "id": "c2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\": \"src/beta.rs\"}" } }
+            ]
+        },
+        { "role": "tool", "tool_call_id": "c1", "content": big_read("alpha") },
+        { "role": "tool", "tool_call_id": "c2", "content": big_read("beta") }
+    ]);
+
+    let mut body1 = serde_json::json!({ "model": "qwen4", "messages": msgs_turn1 });
+    let outcome1 = gw
+        .prune_chat_request_session(&mut body1, proj, Some("next"), Some(&sess))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome1.folded.len(),
+        1,
+        "expected 1 folded block on turn 1"
+    );
+    let folded_mem_id = outcome1.folded[0].mem_id.clone();
+    let base_l_work = outcome1.effective_l_work;
+    assert!(base_l_work > 0, "expected positive baseline l_work");
+
+    // Zero soft page-faults before any recall.
+    let faults_0 = sfoltire_gateway::db::session_events::count_recent_soft_page_faults(
+        &pool,
+        proj,
+        sess.id,
+        std::slice::from_ref(&folded_mem_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(faults_0, 0);
+
+    // Trigger soft page-fault #1 via HTTP `GET /v1/memory/{mem_id}`.
+    let base_url = spawn_router(gw.clone()).await;
+    let http = reqwest::Client::new();
+    let res = http
+        .get(format!("{base_url}/v1/memory/{folded_mem_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    let faults_1 = sfoltire_gateway::db::session_events::count_recent_soft_page_faults(
+        &pool,
+        proj,
+        sess.id,
+        std::slice::from_ref(&folded_mem_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        faults_1, 1,
+        "GET /v1/memory/{{mem_id}} must record mcp_recall and count as soft page-fault"
+    );
+
+    // Trigger soft page-fault #2 via MCP recall with `session_id = None` (DeLoop case).
+    sfoltire_gateway::db::session_events::record_event(
+        &pool,
+        &sfoltire_gateway::db::session_events::NewSessionEvent {
+            project: proj,
+            session_id: None,
+            turn_idx: None,
+            block_id: &folded_mem_id,
+            event_kind: "mcp_recall",
+            tool_name: "recall_memory",
+            target_ref: "src/alpha.rs",
+            error_sig: "",
+            outcome: "ok",
+        },
+    )
+    .await
+    .unwrap();
+
+    let faults_2 = sfoltire_gateway::db::session_events::count_recent_soft_page_faults(
+        &pool,
+        proj,
+        sess.id,
+        std::slice::from_ref(&folded_mem_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(faults_2, 2);
+
+    // Reload session (now has `folded_mem_ids` populated) and run Turn 2.
+    let sess_turn2 = store::get_session(&pool, sess.id).await.unwrap().unwrap();
+    let mut body2 = serde_json::json!({ "model": "qwen4", "messages": msgs_turn1 });
+    let outcome2 = gw
+        .prune_chat_request_session(&mut body2, proj, Some("continue"), Some(&sess_turn2))
+        .await
+        .unwrap();
+    assert!(
+        outcome2.effective_l_work > base_l_work,
+        "2 soft page-faults must expand l_work ({} -> {})",
+        base_l_work,
+        outcome2.effective_l_work
+    );
+    assert_eq!(
+        outcome2.folded[0].reason, "FoldedMonotonic",
+        "elevated keep_recent must never unfold already-committed blocks"
+    );
 }

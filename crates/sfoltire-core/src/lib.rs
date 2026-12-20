@@ -5,6 +5,7 @@
 //! crate composes these pieces around PostgreSQL and the local model services.
 
 pub mod adapters;
+pub mod ast_eviction;
 pub mod canonical;
 pub mod contracts;
 pub mod epoch;
@@ -20,6 +21,10 @@ pub mod semantic;
 pub mod types;
 
 pub use adapters::{ReasoningAdapter, ReasoningStyle};
+pub use ast_eviction::{
+    analyze_subtasks, compute_l_work_with_page_faults, detect_subtask_boundary,
+    format_subtask_tombstone, AstDistanceMap, SubtaskAnalysis, SubtaskBoundary,
+};
 pub use canonical::{
     canonicalize_terminal, sanitize_json_nuls, strip_hanzi, strip_nul, summarize_json_array,
     truncate_chars, CanonicalOptions,
