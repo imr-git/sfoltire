@@ -178,6 +178,7 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/diagnostics", get(diagnostics).post(diagnostics))
         .route("/v1/search", post(search))
         .route("/v1/count", post(count_exact))
+        .route("/v1/count/semantic", post(count_semantic))
         .route("/v1/inspect", post(inspect_code))
         .route("/v1/memory/{mem_id}", get(recall))
         .route("/v1/truth", get(truth_get).post(truth_report))
@@ -2205,6 +2206,7 @@ async fn stream_supervised(
                         &tx,
                         &mut telemetry,
                         cfg.loop_break_max_tokens,
+                        clock.estimated_prompt_tokens,
                     )
                     .await
                     {
@@ -2245,8 +2247,16 @@ async fn stream_supervised(
             telemetry.clear_finish_for_continuation();
             gw.activity.record_rescue();
             let rescue_budget = cfg.length_rescue_max_tokens.max(1_200);
-            match continue_after_loop(&gw, &request, &plan, &tx, &mut telemetry, rescue_budget)
-                .await
+            match continue_after_loop(
+                &gw,
+                &request,
+                &plan,
+                &tx,
+                &mut telemetry,
+                rescue_budget,
+                clock.estimated_prompt_tokens,
+            )
+            .await
             {
                 Ok(()) if telemetry.saw_done() => {}
                 Ok(()) => {
@@ -2338,6 +2348,38 @@ async fn distill_triggered(
     (!text.trim().is_empty()).then_some(text)
 }
 
+/// Preserve a larger client `max_tokens` / `max_completion_tokens` budget
+/// during loop-break / rescue continuation so large tool calls (e.g. `write`)
+/// are not truncated to `1_600` tokens, while staying safely below
+/// `upstream_max_ctx` when known.
+fn resolve_continuation_max_tokens(
+    request: &Value,
+    floor_max_tokens: u32,
+    upstream_max_ctx: Option<usize>,
+    estimated_prompt_tokens: usize,
+    plan_chars: usize,
+) -> u32 {
+    let client_max = ["max_completion_tokens", "max_tokens"]
+        .into_iter()
+        .filter_map(|k| request.get(k).and_then(Value::as_u64))
+        .max()
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+        .unwrap_or(0);
+    let mut budget = client_max.max(floor_max_tokens);
+    if let Some(max_ctx) = upstream_max_ctx.filter(|&c| c > 0) {
+        let est_next_prompt = estimated_prompt_tokens
+            .saturating_add(plan_chars / 3)
+            .saturating_add(128);
+        let safe_room = max_ctx.saturating_sub(est_next_prompt);
+        if safe_room > 0 {
+            budget = budget.min(safe_room.min(u32::MAX as usize) as u32);
+        } else {
+            budget = budget.min(floor_max_tokens);
+        }
+    }
+    budget
+}
+
 /// Ask for the conclusion with thinking disabled, prefixed by the distilled
 /// plan, and forward that stream to the same client.
 async fn continue_after_loop(
@@ -2347,11 +2389,23 @@ async fn continue_after_loop(
     tx: &tokio::sync::mpsc::Sender<bytes::Bytes>,
     telemetry: &mut SseTelemetry,
     max_tokens: u32,
+    estimated_prompt_tokens: usize,
 ) -> Result<(), GatewayError> {
     let mut next = request.clone();
     next["stream"] = json!(true);
     crate::proxy::thinking::apply_thinking_off(&gw.config(), &mut next);
-    next["max_tokens"] = json!(max_tokens);
+    let upstream_max_ctx = gw.upstream_max_ctx().await;
+    let effective_max_tokens = resolve_continuation_max_tokens(
+        request,
+        max_tokens,
+        upstream_max_ctx,
+        estimated_prompt_tokens,
+        plan.len(),
+    );
+    next["max_tokens"] = json!(effective_max_tokens);
+    if next.get("max_completion_tokens").is_some() {
+        next["max_completion_tokens"] = json!(effective_max_tokens);
+    }
     if let Some(messages) = next.get_mut("messages").and_then(|m| m.as_array_mut()) {
         messages.push(json!({ "role": "assistant", "content": plan }));
         messages.push(json!({
@@ -2550,6 +2604,19 @@ async fn count_exact(
         req.project = Some(p);
     }
     let resp = gw.count_exact(req).await?;
+    Ok(Json(resp).into_response())
+}
+
+async fn count_semantic(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
+    Json(mut req): Json<crate::count_semantic::CountSemanticRequest>,
+) -> Result<Response, GatewayError> {
+    if let Some(p) = explicit_route_project(&headers, scoped.as_ref())? {
+        req.project = Some(p);
+    }
+    let resp = gw.count_semantic(req).await?;
     Ok(Json(resp).into_response())
 }
 

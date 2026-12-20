@@ -345,7 +345,7 @@ pub struct CountExactInput {
     pub project: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Scope: canonical_corpus (default, anti-double-count) or session_blocks"
+        description = "Scope: canonical_corpus | session_blocks (literal/regex) or ast_symbols | code_edges | indexed_files (mode=symbols)"
     )]
     pub scope: Option<String>,
     #[serde(default)]
@@ -366,6 +366,29 @@ pub struct CountExactInput {
     #[serde(default)]
     #[schemars(description = "Case-sensitive matching in literal mode (default false)")]
     pub case_sensitive: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CountSemanticInput {
+    #[schemars(description = "Semantic predicate to verify across corpus chunks")]
+    pub predicate: String,
+    #[serde(default)]
+    #[schemars(description = "KB slug or \"*\" (defaults to active KB)")]
+    pub project: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Path prefix filter")]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Filter kinds: read, bash, think, prose, tool")]
+    pub source_kinds: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(
+        description = "CSLS score floor below which chunks are discarded with 0 LLM calls (default 0.20)"
+    )]
+    pub tau_low: Option<f64>,
+    #[serde(default)]
+    #[schemars(description = "Max LLM micro-batch calls (default 16, hard cap 16)")]
+    pub max_llm_calls: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -460,7 +483,11 @@ pub struct BlackboardInput {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct McpDocInput {
-    pub title: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional title (derived from path basename or 'untitled' if omitted)"
+    )]
+    pub title: Option<String>,
     pub content: String,
     #[serde(default)]
     pub path: Option<String>,
@@ -488,6 +515,9 @@ pub struct UpsertProjectMcpInput {
     #[serde(default)]
     #[schemars(description = "Inline docs to chunk, graph-link, and embed")]
     pub documents: Option<Vec<McpDocInput>>,
+    #[serde(default)]
+    #[schemars(description = "Run embeddings asynchronously in background (optional override)")]
+    pub async_embed: Option<bool>,
     #[serde(default)]
     #[schemars(
         description = "Default false (avoids hijacking parallel sessions). Set true only to switch the global default KB for proxy + MCP."
@@ -1125,10 +1155,28 @@ impl SfoltireMcp {
             .documents
             .unwrap_or_default()
             .into_iter()
-            .map(|d| crate::service::UpsertDocumentInput {
-                title: d.title,
-                content: d.content,
-                path: d.path,
+            .map(|d| {
+                let title = d
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        d.path
+                            .as_deref()
+                            .map(str::trim)
+                            .and_then(|p| std::path::Path::new(p).file_name())
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("untitled")
+                            .to_string()
+                    });
+                crate::service::UpsertDocumentInput {
+                    title,
+                    content: d.content,
+                    path: d.path,
+                }
             })
             .collect();
         let req = crate::service::UpsertProjectInput {
@@ -1140,7 +1188,7 @@ impl SfoltireMcp {
             index_root: input.index_root.unwrap_or(false),
             documents: docs,
             embed: true,
-            async_embed: None,
+            async_embed: input.async_embed,
             activate: input.activate.unwrap_or(false),
         };
         let outcome = self
@@ -1187,6 +1235,34 @@ impl SfoltireMcp {
                 since: input.since,
                 event_kind: input.event_kind,
                 case_sensitive: input.case_sensitive,
+            })
+            .await
+            .map_err(internal)?;
+        json_result(&resp)
+    }
+
+    #[tool(
+        description = "Bounded LOTUS-style semantic predicate count (`SEMANTIC_ESTIMATE`): CSLS vector pre-filter + persistent map cache + micro-batched LLM verification (<=16 calls, AST anti-double-count). Never writes VERIFIED_TRUE.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn count_semantic(
+        &self,
+        Parameters(input): Parameters<CountSemanticInput>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let resp = self
+            .gateway
+            .count_semantic(crate::count_semantic::CountSemanticRequest {
+                project: input.project,
+                predicate: input.predicate,
+                path_prefix: input.path_prefix,
+                source_kinds: input.source_kinds,
+                tau_low: input.tau_low,
+                max_llm_calls: input.max_llm_calls,
             })
             .await
             .map_err(internal)?;
@@ -1327,7 +1403,11 @@ mod tests {
     #[test]
     fn every_mcp_tool_declares_all_annotation_hints() {
         let router = SfoltireMcp::tool_router();
-        assert!(!router.map.is_empty(), "tools/list must expose tools");
+        assert_eq!(
+            router.map.len(),
+            10,
+            "tools/list must expose 10 compact tools"
+        );
         for (name, route) in &router.map {
             let tool = serde_json::to_value(&route.attr).expect("tool metadata serializes");
             let annotations = tool

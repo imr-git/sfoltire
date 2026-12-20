@@ -1604,7 +1604,7 @@ pub async fn delete_project_cascade(pool: &PgPool, project: &str) -> Result<bool
 
 pub async fn reset_all_tables(pool: &PgPool) -> Result<(), GatewayError> {
     sqlx::query(
-        "TRUNCATE TABLE session_events, failed_attempts, truth_facts, code_edges, indexed_files, memory_block_chunks, embed_query_bank, memory_blocks, messages, sessions, projects CASCADE",
+        "TRUNCATE TABLE semantic_map_cache, session_events, failed_attempts, truth_facts, code_edges, indexed_files, memory_block_chunks, embed_query_bank, memory_blocks, messages, sessions, projects CASCADE",
     )
     .execute(pool)
     .await?;

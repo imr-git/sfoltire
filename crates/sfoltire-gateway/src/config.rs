@@ -63,6 +63,14 @@ pub struct Config {
     /// Optional explicit upstream context ceiling override (`n_ctx` / `max_seq_len`).
     /// When `None`, the gateway probes the upstream (`/v1/model`, `/props`, `/v1/models`).
     pub upstream_max_ctx: Option<usize>,
+    /// Optional dedicated OpenAI-compatible upstream URL (including `/v1`) for
+    /// `count_semantic` map micro-batches (`SFOLTIRE_MAP_UPSTREAM`). When unset
+    /// or equal to `upstream_url`, `count_semantic` runs strictly sequentially
+    /// (`concurrency = 1`) to protect the main GPU KV cache.
+    pub map_upstream_url: Option<String>,
+    /// Optional explicit model name for `count_semantic` map micro-batches
+    /// (`SFOLTIRE_MAP_MODEL`).
+    pub map_model: Option<String>,
     /// Embedding service base URL *including* `/v1`.
     pub embed_url: String,
     pub embed_model: String,
@@ -170,6 +178,8 @@ impl Default for Config {
             thinking_toggle_mode: ThinkingToggleMode::Auto,
             upstream_url: "http://127.0.0.1:8080/v1".to_string(),
             upstream_max_ctx: None,
+            map_upstream_url: None,
+            map_model: None,
             embed_url: "http://127.0.0.1:8082/v1".to_string(),
             embed_model: "microsoft/harrier-oss-v1-0.6b".to_string(),
             embed_dim: 1024,
@@ -202,7 +212,7 @@ impl Default for Config {
             loop_break_lambda: 0.7,
             loop_break_keep: 6,
             loop_break_max_tokens: 1_600,
-            loop_max_reasoning_chars: 32_000,
+            loop_max_reasoning_chars: 96_000,
             stream_idle_timeout_secs: 120,
             sse_keepalive_ms: 15_000,
             embed_defer_secs: 60,
@@ -256,6 +266,18 @@ impl Config {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 cfg.upstream_max_ctx = Some(parse_env("SFOLTIRE_UPSTREAM_MAX_CTX", trimmed)?);
+            }
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_MAP_UPSTREAM") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.map_upstream_url = Some(normalize_v1_base_url(trimmed));
+            }
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_MAP_MODEL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.map_model = Some(trimmed.to_string());
             }
         }
         if let Ok(v) = std::env::var("SFOLTIRE_EMBED_URL") {
@@ -466,6 +488,35 @@ impl Config {
 
     pub fn chat_completions_url(&self) -> String {
         format!("{}/chat/completions", self.upstream_url)
+    }
+
+    pub fn map_chat_completions_url(&self) -> String {
+        let base = self
+            .map_upstream_url
+            .as_deref()
+            .unwrap_or(&self.upstream_url);
+        format!("{}/chat/completions", base.trim_end_matches('/'))
+    }
+
+    /// True only when `SFOLTIRE_MAP_UPSTREAM` points to an endpoint distinct
+    /// from the primary chat `upstream_url`.
+    pub fn map_uses_dedicated_upstream(&self) -> bool {
+        match self.map_upstream_url.as_deref() {
+            Some(dedicated) => !dedicated
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(self.upstream_url.trim_end_matches('/')),
+            None => false,
+        }
+    }
+
+    /// Config view whose `upstream_url` matches the map endpoint so
+    /// `ThinkingToggleMode::Auto` resolves against the map server's port.
+    pub fn map_thinking_config(&self) -> Config {
+        let mut cloned = self.clone();
+        if let Some(ref dedicated) = self.map_upstream_url {
+            cloned.upstream_url = dedicated.clone();
+        }
+        cloned
     }
 
     /// Base URL without the trailing `/v1`, for llama.cpp's root-level

@@ -96,7 +96,7 @@
     - **Prioridad de evicción y Sub-Task Boundary FSM:** detectar transiciones `edit -> test/build exit 0`, `git commit`/`git checkout`/`git switch` y ramas exploratorias muertas (`d_AST >= 3`); emitir tombstones lógicos append-only (`<= 48` tok) entre barridos y priorizar el plegado físico de bloques `d_AST >= 3` / subtareas cerradas únicamente durante **Epoch Sweeps** (respetando `committed_mem_ids` y `preserve_prefix_below_watermark`).
     - **Controlador de *soft page-fault*:** consultar `session_events` (`event_kind = 'mcp_recall'`) sobre bloques plegados en la época inmediata anterior (compatible con `stdio` MCP y `codemode`) para elevar dinámicamente `l_work_tokens` dentro de los topes de `EpochPolicy` (con decaimiento gradual tras épocas sin fallos de página).
 
-13. - [ ] **Commit 12** — **`count_semantic` (Cascada estilo LOTUS acotada con caché persistente)**
+13. - [x] **Commit 12** — **`count_semantic` (Cascada estilo LOTUS acotada con caché persistente)**
     - Migración aditiva `migrations/007_semantic_map_cache.sql`: caché `(chunk_sha256, predicate_sha256, map_model) -> matched BOOLEAN, reason_short TEXT, created_at` (limpiada en `reset_all_tables`).
     - MCP tool `count_semantic` (con las 4 `ToolAnnotations` booleanas; total MCP `10` tools ultracompactas) + REST `POST /v1/count/semantic`:
       - Filtro vectorial/CSLS sobre `memory_block_chunks` deduplicando sub-chunks de símbolos AST hijos frente a archivos completos: `csls_score < tau_low` → descarte determinista (`0` llamadas GPU).

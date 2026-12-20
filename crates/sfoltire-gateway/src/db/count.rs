@@ -105,18 +105,32 @@ pub async fn execute_count_exact(
         )));
     }
 
-    let scope = match req
+    let raw_scope = req
         .scope
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        None | Some("canonical_corpus") => "canonical_corpus",
-        Some("session_blocks") => "session_blocks",
-        Some(other) => {
-            return Err(GatewayError::bad_request(format!(
-                "invalid scope '{other}'; expected 'canonical_corpus' or 'session_blocks'"
-            )));
+        .filter(|s| !s.is_empty());
+
+    let scope = if mode == "symbols" {
+        match raw_scope {
+            None | Some("ast_symbols") => "ast_symbols",
+            Some("code_edges") => "code_edges",
+            Some("indexed_files") => "indexed_files",
+            Some(other) => {
+                return Err(GatewayError::bad_request(format!(
+                    "invalid symbols scope '{other}'; expected 'ast_symbols', 'code_edges', or 'indexed_files'"
+                )));
+            }
+        }
+    } else {
+        match raw_scope {
+            None | Some("canonical_corpus") => "canonical_corpus",
+            Some("session_blocks") => "session_blocks",
+            Some(other) => {
+                return Err(GatewayError::bad_request(format!(
+                    "invalid scope '{other}'; expected 'canonical_corpus' or 'session_blocks'"
+                )));
+            }
         }
     };
 
@@ -154,7 +168,16 @@ pub async fn execute_count_exact(
             .await?
         }
         "events" => count_session_events(&mut tx, project, req, since_ts).await?,
-        "symbols" => count_ast_symbols(&mut tx, project, req, prefix.as_deref(), since_ts).await?,
+        "symbols" => match scope {
+            "ast_symbols" => {
+                count_ast_symbols(&mut tx, project, req, prefix.as_deref(), since_ts).await?
+            }
+            "code_edges" => count_code_edges(&mut tx, project, req, prefix.as_deref()).await?,
+            "indexed_files" => {
+                count_indexed_files(&mut tx, project, req, prefix.as_deref(), since_ts).await?
+            }
+            _ => unreachable!(),
+        },
         _ => unreachable!(),
     };
 
@@ -620,6 +643,200 @@ async fn count_ast_symbols(
         matched_blocks: exact_count,
         source: "VERIFIED_TRUE".to_string(),
         distribution,
+        sample_evidence,
+    })
+}
+
+async fn count_code_edges(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project: &str,
+    req: &CountExactRequest,
+    prefix: Option<&str>,
+) -> Result<CountExactResponse, GatewayError> {
+    let pattern = req
+        .pattern
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let buckets: Vec<(String, i64)> = sqlx::query_as(
+        r#"
+        SELECT e.edge_kind, COUNT(*)::bigint AS cnt
+        FROM code_edges e
+        JOIN memory_blocks src ON src.mem_id = e.src_mem_id
+        JOIN memory_blocks dst ON dst.mem_id = e.dst_mem_id
+        WHERE ($1 = '*' OR e.project = $1)
+          AND ($2::text IS NULL OR src.path LIKE $2 || '%' ESCAPE '\' OR dst.path LIKE $2 || '%' ESCAPE '\')
+          AND ($3::text IS NULL OR strpos(lower(e.edge_kind || ' ' || src.path || ' ' || src.symbol || ' ' || dst.path || ' ' || dst.symbol), lower($3)) > 0)
+        GROUP BY e.edge_kind
+        ORDER BY cnt DESC, e.edge_kind ASC
+        "#,
+    )
+    .bind(project)
+    .bind(prefix)
+    .bind(pattern)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let exact_count: i64 = buckets.iter().map(|(_, c)| *c).sum();
+
+    let matched_blocks: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(DISTINCT e.src_mem_id)::bigint
+        FROM code_edges e
+        JOIN memory_blocks src ON src.mem_id = e.src_mem_id
+        JOIN memory_blocks dst ON dst.mem_id = e.dst_mem_id
+        WHERE ($1 = '*' OR e.project = $1)
+          AND ($2::text IS NULL OR src.path LIKE $2 || '%' ESCAPE '\' OR dst.path LIKE $2 || '%' ESCAPE '\')
+          AND ($3::text IS NULL OR strpos(lower(e.edge_kind || ' ' || src.path || ' ' || src.symbol || ' ' || dst.path || ' ' || dst.symbol), lower($3)) > 0)
+        "#,
+    )
+    .bind(project)
+    .bind(prefix)
+    .bind(pattern)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let samples: Vec<(String, String, i32, String, String, String, String)> = sqlx::query_as(
+        r#"
+        SELECT e.src_mem_id, src.path, src.line_start, e.edge_kind, src.symbol, dst.path, dst.symbol
+        FROM code_edges e
+        JOIN memory_blocks src ON src.mem_id = e.src_mem_id
+        JOIN memory_blocks dst ON dst.mem_id = e.dst_mem_id
+        WHERE ($1 = '*' OR e.project = $1)
+          AND ($2::text IS NULL OR src.path LIKE $2 || '%' ESCAPE '\' OR dst.path LIKE $2 || '%' ESCAPE '\')
+          AND ($3::text IS NULL OR strpos(lower(e.edge_kind || ' ' || src.path || ' ' || src.symbol || ' ' || dst.path || ' ' || dst.symbol), lower($3)) > 0)
+        ORDER BY e.edge_kind ASC, src.path ASC, e.id ASC
+        LIMIT $4
+        "#,
+    )
+    .bind(project)
+    .bind(prefix)
+    .bind(pattern)
+    .bind(MAX_SAMPLE_EVIDENCE as i64)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let distribution = buckets
+        .into_iter()
+        .take(MAX_DISTRIBUTION_BUCKETS)
+        .map(|(key, count)| CountBucket { key, count })
+        .collect();
+
+    let sample_evidence = samples
+        .into_iter()
+        .map(
+            |(src_mem_id, src_path, src_line, edge_kind, src_sym, dst_path, dst_sym)| {
+                let src_label = if src_sym.is_empty() {
+                    src_path.as_str()
+                } else {
+                    src_sym.as_str()
+                };
+                let dst_label = if dst_sym.is_empty() {
+                    dst_path.as_str()
+                } else {
+                    dst_sym.as_str()
+                };
+                let raw_snip = format!("[{edge_kind}] {src_label} -> {dst_label}");
+                CountEvidence {
+                    mem_id: src_mem_id,
+                    path: src_path,
+                    line: src_line,
+                    snippet: sfoltire_core::truncate_chars(&raw_snip, 160).to_string(),
+                }
+            },
+        )
+        .collect();
+
+    Ok(CountExactResponse {
+        project: project.to_string(),
+        mode: "symbols".to_string(),
+        counted_scope: "code_edges".to_string(),
+        exact_count,
+        matched_blocks,
+        source: "VERIFIED_TRUE".to_string(),
+        distribution,
+        sample_evidence,
+    })
+}
+
+fn lang_from_indexed_path(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    if let Some(lang) = crate::treesitter::Language::from_path(p) {
+        return lang.as_str().to_string();
+    }
+    match p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("md" | "markdown") => "markdown".to_string(),
+        Some("yml" | "yaml") => "yaml".to_string(),
+        Some("sh" | "bash") => "shell".to_string(),
+        Some("ps1") => "powershell".to_string(),
+        Some(ext) if !ext.is_empty() => ext.to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+async fn count_indexed_files(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project: &str,
+    req: &CountExactRequest,
+    prefix: Option<&str>,
+    since_ts: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<CountExactResponse, GatewayError> {
+    let pattern = req
+        .pattern
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let rows: Vec<(String, i32)> = sqlx::query_as(
+        r#"
+        SELECT path, line_count
+        FROM indexed_files
+        WHERE ($1 = '*' OR project = $1)
+          AND ($2::text IS NULL OR path LIKE $2 || '%' ESCAPE '\')
+          AND ($3::timestamptz IS NULL OR indexed_at >= $3)
+          AND ($4::text IS NULL OR strpos(lower(path), lower($4)) > 0)
+        ORDER BY path ASC
+        "#,
+    )
+    .bind(project)
+    .bind(prefix)
+    .bind(since_ts)
+    .bind(pattern)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let exact_count = rows.len() as i64;
+    let mut dist: HashMap<String, i64> = HashMap::new();
+    let mut sample_evidence = Vec::with_capacity(MAX_SAMPLE_EVIDENCE);
+
+    for (path, line_count) in rows {
+        let lang = lang_from_indexed_path(&path);
+        *dist.entry(lang.clone()).or_insert(0) += 1;
+        if sample_evidence.len() < MAX_SAMPLE_EVIDENCE {
+            let raw_snip = format!("{lang} ({line_count} lines)");
+            sample_evidence.push(CountEvidence {
+                mem_id: format!("indexed:{path}"),
+                path,
+                line: line_count,
+                snippet: sfoltire_core::truncate_chars(&raw_snip, 160).to_string(),
+            });
+        }
+    }
+
+    Ok(CountExactResponse {
+        project: project.to_string(),
+        mode: "symbols".to_string(),
+        counted_scope: "indexed_files".to_string(),
+        exact_count,
+        matched_blocks: exact_count,
+        source: "VERIFIED_TRUE".to_string(),
+        distribution: sorted_distribution(dist),
         sample_evidence,
     })
 }

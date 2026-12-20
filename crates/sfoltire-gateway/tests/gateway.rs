@@ -9340,3 +9340,626 @@ async fn soft_page_fault_end_to_end_via_mcp_and_http_recall_expands_l_work(pool:
         "elevated keep_recent must never unfold already-committed blocks"
     );
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn count_exact_symbols_supports_ast_symbols_code_edges_and_indexed_files(pool: PgPool) {
+    let gw = Gateway::for_tests(Config::default(), pool.clone());
+    let proj = "count-symbols-scopes";
+    sqlx::query("INSERT INTO projects (project, title) VALUES ($1, $1) ON CONFLICT DO NOTHING")
+        .bind(proj)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Seed full-file blocks + AST child symbol blocks.
+    let blocks = vec![
+        NewMemoryBlock {
+            mem_id: "code:count-symbols-scopes:src_auth_rs".to_string(),
+            project: proj.to_string(),
+            session_id: None,
+            source_kind: "read".to_string(),
+            path: "src/auth.rs".to_string(),
+            symbol: String::new(),
+            line_start: 1,
+            line_end: 40,
+            raw_content: "pub fn verify() {}\npub fn sign() {}\n".to_string(),
+            folded_summary: String::new(),
+            content_sha256: vec![1u8; 32],
+            embedding: None,
+            priority: 1.0,
+        },
+        NewMemoryBlock {
+            mem_id: "code:count-symbols-scopes:src_auth_rs:sym:verify".to_string(),
+            project: proj.to_string(),
+            session_id: None,
+            source_kind: "read".to_string(),
+            path: "src/auth.rs".to_string(),
+            symbol: "verify".to_string(),
+            line_start: 1,
+            line_end: 10,
+            raw_content: "pub fn verify() {}".to_string(),
+            folded_summary: String::new(),
+            content_sha256: vec![2u8; 32],
+            embedding: None,
+            priority: 1.0,
+        },
+        NewMemoryBlock {
+            mem_id: "code:count-symbols-scopes:src_auth_rs:sym:sign".to_string(),
+            project: proj.to_string(),
+            session_id: None,
+            source_kind: "read".to_string(),
+            path: "src/auth.rs".to_string(),
+            symbol: "sign".to_string(),
+            line_start: 12,
+            line_end: 20,
+            raw_content: "pub fn sign() {}".to_string(),
+            folded_summary: String::new(),
+            content_sha256: vec![2u8; 32],
+            embedding: None,
+            priority: 1.0,
+        },
+        NewMemoryBlock {
+            mem_id: "code:count-symbols-scopes:scripts_run_py:sym:main".to_string(),
+            project: proj.to_string(),
+            session_id: None,
+            source_kind: "read".to_string(),
+            path: "scripts/run.py".to_string(),
+            symbol: "main".to_string(),
+            line_start: 1,
+            line_end: 8,
+            raw_content: "def main(): pass".to_string(),
+            folded_summary: String::new(),
+            content_sha256: vec![3u8; 32],
+            embedding: None,
+            priority: 1.0,
+        },
+    ];
+    store::upsert_memory_blocks(&pool, &blocks).await.unwrap();
+
+    // Seed code_edges.
+    store::insert_edges(
+        &pool,
+        &[
+            NewCodeEdge {
+                project: proj.to_string(),
+                src_mem_id: "code:count-symbols-scopes:src_auth_rs:sym:verify".to_string(),
+                dst_mem_id: "code:count-symbols-scopes:src_auth_rs:sym:sign".to_string(),
+                edge_kind: "call".to_string(),
+                weight: 1.0,
+            },
+            NewCodeEdge {
+                project: proj.to_string(),
+                src_mem_id: "code:count-symbols-scopes:src_auth_rs".to_string(),
+                dst_mem_id: "code:count-symbols-scopes:src_auth_rs:sym:verify".to_string(),
+                edge_kind: "define".to_string(),
+                weight: 1.0,
+            },
+            NewCodeEdge {
+                project: proj.to_string(),
+                src_mem_id: "code:count-symbols-scopes:src_auth_rs".to_string(),
+                dst_mem_id: "code:count-symbols-scopes:src_auth_rs:sym:sign".to_string(),
+                edge_kind: "define".to_string(),
+                weight: 1.0,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Seed indexed_files (.rs, .py, .md).
+    for (p, lines) in [
+        ("src/auth.rs", 40i32),
+        ("src/lib.rs", 120i32),
+        ("scripts/run.py", 18i32),
+        ("docs/guide.md", 55i32),
+    ] {
+        sqlx::query(
+            r#"
+            INSERT INTO indexed_files (project, path, content_sha256, mtime_ns, size_bytes, line_count)
+            VALUES ($1, $2, '\x01'::bytea, 1000, 100, $3)
+            "#,
+        )
+        .bind(proj)
+        .bind(p)
+        .bind(lines)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // 1) Default scope (None -> ast_symbols)
+    let ast_resp = gw
+        .count_exact(sfoltire_gateway::db::count::CountExactRequest {
+            project: Some(proj.to_string()),
+            mode: "symbols".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ast_resp.counted_scope, "ast_symbols");
+    assert_eq!(ast_resp.source, "VERIFIED_TRUE");
+    assert_eq!(ast_resp.exact_count, 3);
+    assert!(ast_resp.sample_evidence.len() <= 5);
+
+    // 2) scope = "code_edges" (full + pattern filter)
+    let edges_resp = gw
+        .count_exact(sfoltire_gateway::db::count::CountExactRequest {
+            project: Some(proj.to_string()),
+            mode: "symbols".to_string(),
+            scope: Some("code_edges".to_string()),
+            path_prefix: Some("src/".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(edges_resp.counted_scope, "code_edges");
+    assert_eq!(edges_resp.source, "VERIFIED_TRUE");
+    assert_eq!(edges_resp.exact_count, 3);
+    assert!(edges_resp.sample_evidence.len() <= 5);
+    assert_eq!(edges_resp.distribution[0].key, "define");
+    assert_eq!(edges_resp.distribution[0].count, 2);
+    assert_eq!(edges_resp.distribution[1].key, "call");
+    assert_eq!(edges_resp.distribution[1].count, 1);
+
+    let edges_call_only = gw
+        .count_exact(sfoltire_gateway::db::count::CountExactRequest {
+            project: Some(proj.to_string()),
+            mode: "symbols".to_string(),
+            scope: Some("code_edges".to_string()),
+            pattern: Some("call".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(edges_call_only.exact_count, 1);
+
+    // 3) scope = "indexed_files" (full + path_prefix + pattern + since)
+    let files_resp = gw
+        .count_exact(sfoltire_gateway::db::count::CountExactRequest {
+            project: Some(proj.to_string()),
+            mode: "symbols".to_string(),
+            scope: Some("indexed_files".to_string()),
+            since: Some("2020-01-01".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(files_resp.counted_scope, "indexed_files");
+    assert_eq!(files_resp.source, "VERIFIED_TRUE");
+    assert_eq!(files_resp.exact_count, 4);
+    assert!(files_resp.sample_evidence.len() <= 5);
+    assert_eq!(files_resp.distribution[0].key, "rust");
+    assert_eq!(files_resp.distribution[0].count, 2);
+    assert!(files_resp
+        .distribution
+        .iter()
+        .any(|b| b.key == "python" && b.count == 1));
+    assert!(files_resp
+        .distribution
+        .iter()
+        .any(|b| b.key == "markdown" && b.count == 1));
+
+    let files_filtered = gw
+        .count_exact(sfoltire_gateway::db::count::CountExactRequest {
+            project: Some(proj.to_string()),
+            mode: "symbols".to_string(),
+            scope: Some("indexed_files".to_string()),
+            path_prefix: Some("src/".to_string()),
+            pattern: Some("auth".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(files_filtered.exact_count, 1);
+}
+
+struct SemanticMapMock {
+    calls: Arc<AtomicUsize>,
+}
+
+impl wiremock::Respond for SemanticMapMock {
+    fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        // Verify apply_thinking_off + deterministic temperature=0.0.
+        assert_eq!(body["enable_thinking"], false);
+        assert_eq!(body["temperature"], 0.0);
+        let user_msg = body["messages"][1]["content"].as_str().unwrap_or("");
+
+        // Parse each `[idx]` chunk section from the user prompt.
+        let mut matches = Vec::new();
+        for section in user_msg.split("\n[").skip(1) {
+            if let Some(close) = section.find(']') {
+                if let Ok(idx) = section[..close].parse::<usize>() {
+                    let lower = section.to_ascii_lowercase();
+                    let is_negated = lower.contains("does not perform encryption")
+                        || lower.contains("never encrypts");
+                    let is_positive = !is_negated && lower.contains("encrypt");
+                    let reason = if is_negated {
+                        "explicit negation"
+                    } else if is_positive {
+                        "performs encryption"
+                    } else {
+                        "unrelated"
+                    };
+                    matches.push(serde_json::json!({
+                        "idx": idx,
+                        "matched": is_positive,
+                        "reason": reason
+                    }));
+                }
+            }
+        }
+        let content = serde_json::json!({ "matches": matches }).to_string();
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-map",
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": content },
+                "finish_reason": "stop"
+            }]
+        }))
+    }
+}
+
+struct FixedQueryEmbedMock;
+
+impl wiremock::Respond for FixedQueryEmbedMock {
+    fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        let count = body["input"].as_array().map(|a| a.len()).unwrap_or(1);
+        let mut vec = vec![0.0f32; 1024];
+        vec[0] = 1.0; // Query aligned with axis 0.
+        let data: Vec<serde_json::Value> = (0..count)
+            .map(|i| serde_json::json!({ "index": i, "embedding": vec }))
+            .collect();
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "list",
+            "data": data,
+            "model": "mock-embed"
+        }))
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn count_semantic_cascade_dedups_ast_rejects_negation_caches_and_caps(pool: PgPool) {
+    let map_calls = Arc::new(AtomicUsize::new(0));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(FixedQueryEmbedMock)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(SemanticMapMock {
+            calls: map_calls.clone(),
+        })
+        .mount(&mock)
+        .await;
+
+    let proj = "count-semantic-test";
+    sqlx::query("INSERT INTO projects (project, title) VALUES ($1, $1) ON CONFLICT DO NOTHING")
+        .bind(proj)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: true,
+        embed_url: format!("{}/v1", mock.uri()),
+        embed_dim: 1024,
+        upstream_url: format!("{}/v1", mock.uri()),
+        map_model: Some("mock-map-model".to_string()),
+        csls_lambda: 0.0,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    let mut high_vec = vec![0.0f32; 1024];
+    high_vec[0] = 1.0; // cos = 1.0 with query
+    let high_hv = sfoltire_gateway::embed::to_storage_halfvec(&high_vec).0;
+
+    let mut low_vec = vec![0.0f32; 1024];
+    low_vec[1] = 1.0; // cos = 0.0 < tau_low
+    let low_hv = sfoltire_gateway::embed::to_storage_halfvec(&low_vec).0;
+
+    // Seed 5 blocks:
+    // 1. Full-file positive code block (`symbol = ''`) -> counted
+    // 2. Child AST symbol block (`code:...`, `source_kind = 'read'`, `symbol = 'encrypt_payload'`) -> MUST be excluded (anti-double-count)
+    // 3. High-CSLS negation block (`does NOT perform encryption`) -> evaluated by LLM, MUST be rejected
+    // 4. High-CSLS second positive doc block -> counted
+    // 5. Low-CSLS block (`< tau_low`) -> discarded deterministically (0 LLM calls)
+    let seed = vec![
+        (
+            "code:count-semantic-test:src_crypto_rs",
+            "read",
+            "src/crypto.rs",
+            "",
+            "pub fn encrypt_payload(data: &[u8]) { /* AES-256-GCM encryption */ }",
+            &high_hv,
+        ),
+        (
+            "code:count-semantic-test:src_crypto_rs:sym:encrypt_payload",
+            "read",
+            "src/crypto.rs",
+            "encrypt_payload",
+            "pub fn encrypt_payload(data: &[u8]) { /* AES-256-GCM encryption */ }",
+            &high_hv,
+        ),
+        (
+            "code:count-semantic-test:src_plain_rs",
+            "read",
+            "src/plain.rs",
+            "",
+            "// Note: this module does NOT perform encryption; it only logs metrics.",
+            &high_hv,
+        ),
+        (
+            "code:count-semantic-test:docs_sec_md",
+            "prose",
+            "docs/security.md",
+            "",
+            "All backups are encrypted with ChaCha20-Poly1305 before upload.",
+            &high_hv,
+        ),
+        (
+            "code:count-semantic-test:src_math_rs",
+            "read",
+            "src/math.rs",
+            "",
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }",
+            &low_hv,
+        ),
+    ];
+
+    for (mem_id, kind, p, sym, content, hv) in &seed {
+        store::upsert_memory_blocks(
+            &pool,
+            &[NewMemoryBlock {
+                mem_id: (*mem_id).to_string(),
+                project: proj.to_string(),
+                session_id: None,
+                source_kind: (*kind).to_string(),
+                path: (*p).to_string(),
+                symbol: (*sym).to_string(),
+                line_start: 1,
+                line_end: 1,
+                raw_content: (*content).to_string(),
+                folded_summary: String::new(),
+                content_sha256: hex::decode(FoldedBlock::content_hash(content)).unwrap_or_default(),
+                embedding: None,
+                priority: 1.0,
+            }],
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO memory_block_chunks
+                (block_id, project, chunk_idx, line_start, line_end, chunk_chars, is_legacy_single, embedding, embedding_dim, hub_baseline)
+            VALUES ($1, $2, 0, 1, 1, $3, FALSE, $4, 1024, 0.0)
+            "#,
+        )
+        .bind(mem_id)
+        .bind(proj)
+        .bind(content.len() as i32)
+        .bind(*hv)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Exercise REST endpoint `POST /v1/count/semantic`.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gw_server = gw.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw_server))
+            .await
+            .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let run1: sfoltire_gateway::count_semantic::CountSemanticResponse = client
+        .post(format!("http://{addr}/v1/count/semantic"))
+        .json(&serde_json::json!({
+            "project": proj,
+            "predicate": "performs data encryption",
+            "tau_low": 0.25,
+            "max_llm_calls": 4
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(run1.source, "SEMANTIC_ESTIMATE");
+    assert_eq!(
+        run1.candidate_chunks, 3,
+        "AST child block and <tau_low block must be excluded"
+    );
+    assert_eq!(run1.evaluated_chunks, 3);
+    assert_eq!(
+        run1.estimated_count, 2,
+        "negation chunk must be rejected by LLM"
+    );
+    assert_eq!(run1.llm_calls, 1);
+    assert_eq!(run1.cache_hits, 0);
+    assert_eq!(run1.unverified_above_cap, 0);
+    assert!(!run1
+        .matched_evidence
+        .iter()
+        .any(|e| e.path == "src/plain.rs"));
+    assert_eq!(map_calls.load(Ordering::SeqCst), 1);
+
+    // 2nd identical run -> 100% cache hit, 0 LLM calls.
+    let run2: sfoltire_gateway::count_semantic::CountSemanticResponse = client
+        .post(format!("http://{addr}/v1/count/semantic"))
+        .json(&serde_json::json!({
+            "project": proj,
+            "predicate": "performs data encryption",
+            "tau_low": 0.25,
+            "max_llm_calls": 4
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(run2.source, "SEMANTIC_ESTIMATE");
+    assert_eq!(run2.llm_calls, 0);
+    assert_eq!(run2.cache_hits, 3);
+    assert_eq!(run2.evaluated_chunks, 3);
+    assert_eq!(run2.estimated_count, 2);
+    assert_eq!(map_calls.load(Ordering::SeqCst), 1);
+
+    // Add 6 more uncached high-CSLS chunks and call with `max_llm_calls = 1`
+    // (1 micro-batch evaluates 5 misses -> 1 remains in `unverified_above_cap`).
+    for i in 0..6 {
+        let mem_id = format!("code:{proj}:extra_{i}_rs");
+        let path = format!("src/extra_{i}.rs");
+        let content = format!("pub fn extra_{i}() {{ /* encrypt stream {i} */ }}");
+        store::upsert_memory_blocks(
+            &pool,
+            &[NewMemoryBlock {
+                mem_id: mem_id.clone(),
+                project: proj.to_string(),
+                session_id: None,
+                source_kind: "read".to_string(),
+                path,
+                symbol: String::new(),
+                line_start: 1,
+                line_end: 1,
+                raw_content: content.clone(),
+                folded_summary: String::new(),
+                content_sha256: hex::decode(FoldedBlock::content_hash(&content))
+                    .unwrap_or_default(),
+                embedding: None,
+                priority: 1.0,
+            }],
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO memory_block_chunks
+                (block_id, project, chunk_idx, line_start, line_end, chunk_chars, is_legacy_single, embedding, embedding_dim, hub_baseline)
+            VALUES ($1, $2, 0, 1, 1, $3, FALSE, $4, 1024, 0.0)
+            "#,
+        )
+        .bind(&mem_id)
+        .bind(proj)
+        .bind(content.len() as i32)
+        .bind(&high_hv)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let run3: sfoltire_gateway::count_semantic::CountSemanticResponse = client
+        .post(format!("http://{addr}/v1/count/semantic"))
+        .json(&serde_json::json!({
+            "project": proj,
+            "predicate": "performs data encryption",
+            "tau_low": 0.25,
+            "max_llm_calls": 1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(run3.source, "SEMANTIC_ESTIMATE");
+    assert_eq!(run3.candidate_chunks, 9);
+    assert_eq!(run3.cache_hits, 3);
+    assert_eq!(run3.llm_calls, 1);
+    assert_eq!(run3.evaluated_chunks, 8);
+    assert_eq!(run3.unverified_above_cap, 1);
+
+    // Verify reset_all_tables clears semantic_map_cache as well.
+    store::reset_all_tables(&pool).await.unwrap();
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM semantic_map_cache")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn streaming_loop_break_preserves_high_client_max_tokens(pool: PgPool) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(LoopingUpstream {
+            calls: calls.clone(),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(LoopEmbeddings)
+        .mount(&mock)
+        .await;
+
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: true,
+        embed_url: format!("{}/v1", mock.uri()),
+        embed_dim: 4,
+        upstream_url: format!("{}/v1", mock.uri()),
+        upstream_max_ctx: Some(131_072),
+        loop_break: true,
+        loop_break_cosine: 0.90,
+        loop_break_min_tokens: 1,
+        loop_break_keep: 2,
+        loop_break_max_tokens: 1_600,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "qwen4",
+            "stream": true,
+            "max_tokens": 32768,
+            "messages": [{ "role": "user", "content": "why is the schema stale?" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let _ = response.text().await.unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let requests = mock.received_requests().await.expect("requests");
+    let chat: Vec<serde_json::Value> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    let continuation = chat.last().unwrap();
+    assert_eq!(continuation["enable_thinking"], false);
+    assert_eq!(
+        continuation["max_tokens"], 32768,
+        "loop_break must preserve client max_tokens (32768) instead of clamping to 1600"
+    );
+}

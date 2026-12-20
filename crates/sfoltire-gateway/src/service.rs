@@ -996,6 +996,32 @@ impl Gateway {
         crate::db::count::execute_count_exact(&self.pool, &project, &req).await
     }
 
+    pub async fn count_semantic(
+        &self,
+        req: crate::count_semantic::CountSemanticRequest,
+    ) -> Result<crate::count_semantic::CountSemanticResponse, GatewayError> {
+        let project = match req
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            Some(p) => p.to_string(),
+            None => self.active_default_project().await,
+        };
+        let cfg = self.config();
+        let embed = self.embed_client();
+        crate::count_semantic::execute_count_semantic(
+            &self.pool,
+            &self.http,
+            &cfg,
+            embed.as_ref(),
+            &project,
+            &req,
+        )
+        .await
+    }
+
     pub async fn truth(
         &self,
         project: Option<String>,
