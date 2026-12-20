@@ -1058,6 +1058,25 @@ impl Gateway {
         truth::report_fact(&self.pool, fact).await
     }
 
+    pub async fn report_fact_mcp(
+        &self,
+        fact: NewFact,
+    ) -> Result<truth::McpReportOutcome, GatewayError> {
+        truth::report_fact_mcp(&self.pool, fact).await
+    }
+
+    pub async fn truth_adjudicate(
+        &self,
+        req: truth::TruthAdjudicateRequest,
+    ) -> Result<truth::TruthAdjudicateResponse, GatewayError> {
+        let project = match req.project.clone() {
+            Some(p) if !p.trim().is_empty() => p,
+            _ => self.active_default_project().await,
+        };
+        let embed = self.embed_slot.read().ok().and_then(|g| g.clone());
+        truth::truth_adjudicate(&self.pool, embed.as_ref(), &project, req).await
+    }
+
     pub async fn blackboard_stats(
         &self,
         project: Option<String>,

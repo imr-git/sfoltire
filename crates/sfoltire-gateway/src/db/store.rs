@@ -1258,10 +1258,16 @@ pub async fn delete_memory_block(pool: &PgPool, mem_id: &str) -> Result<bool, Ga
 }
 
 pub async fn delete_truth_fact(pool: &PgPool, id: i64) -> Result<bool, GatewayError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE truth_facts SET supersedes_id = NULL WHERE supersedes_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     let result = sqlx::query("DELETE FROM truth_facts WHERE id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -1496,6 +1502,22 @@ pub async fn project_paths(pool: &PgPool, project: &str) -> Result<Vec<String>, 
 
 pub async fn clear_project(pool: &PgPool, project: &str) -> Result<(), GatewayError> {
     let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM truth_adjudications WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM truth_witnesses WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM truth_edges WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM truth_topic_clusters WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM session_events WHERE project = $1")
         .bind(project)
         .execute(&mut *tx)
@@ -1553,7 +1575,31 @@ pub async fn upsert_project(
 pub async fn delete_project_cascade(pool: &PgPool, project: &str) -> Result<bool, GatewayError> {
     let mut tx = pool.begin().await?;
     let mut affected = 0u64;
+    affected += sqlx::query("DELETE FROM truth_adjudications WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    affected += sqlx::query("DELETE FROM truth_witnesses WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    affected += sqlx::query("DELETE FROM truth_edges WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    sqlx::query("UPDATE truth_facts SET supersedes_id = NULL WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?;
     affected += sqlx::query("DELETE FROM truth_facts WHERE project = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    affected += sqlx::query("DELETE FROM truth_topic_clusters WHERE project = $1")
         .bind(project)
         .execute(&mut *tx)
         .await?
@@ -1604,7 +1650,7 @@ pub async fn delete_project_cascade(pool: &PgPool, project: &str) -> Result<bool
 
 pub async fn reset_all_tables(pool: &PgPool) -> Result<(), GatewayError> {
     sqlx::query(
-        "TRUNCATE TABLE semantic_map_cache, session_events, failed_attempts, truth_facts, code_edges, indexed_files, memory_block_chunks, embed_query_bank, memory_blocks, messages, sessions, projects CASCADE",
+        "TRUNCATE TABLE semantic_map_cache, truth_adjudications, truth_witnesses, truth_edges, truth_facts, truth_topic_clusters, session_events, failed_attempts, code_edges, indexed_files, memory_block_chunks, embed_query_bank, memory_blocks, messages, sessions, projects CASCADE",
     )
     .execute(pool)
     .await?;
@@ -1709,6 +1755,16 @@ pub async fn sync_embed_space_signature(
                     .bind(sig)
                     .execute(&mut *tx)
                     .await?;
+                sqlx::query(
+                    "UPDATE truth_topic_clusters SET centroid = NULL, csls_rk = 0.0 WHERE centroid IS NOT NULL",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE truth_facts SET embedding = NULL, negation_embedding = NULL, csls_rk = 0.0 WHERE embedding IS NOT NULL OR negation_embedding IS NOT NULL",
+                )
+                .execute(&mut *tx)
+                .await?;
                 let res = sqlx::query(
                     "UPDATE memory_blocks SET embedding = NULL, embedding_dim = NULL WHERE embedding IS NOT NULL",
                 )

@@ -10914,7 +10914,7 @@ async fn mcp_streamable_http_full_lifecycle_and_protocol(pool: PgPool) {
     let tools = list_json["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 10, "expected 10 compact MCP tools");
+    assert_eq!(tools.len(), 11, "expected 11 compact MCP tools");
     for tool in tools {
         let ann = tool["annotations"]
             .as_object()
@@ -11371,4 +11371,681 @@ async fn mcp_tool_calls_emit_live_activity_telemetry_without_leaking_running_job
         }),
         "recent_jobs must contain failed mcp:recall_memory for proj_tel: {recent:?}"
     );
+}
+
+// ── Truth Ledger v2 (Commit 16) — Mini-Suite B8 ─────────────────────────────
+
+async fn call_mcp_tool(
+    http: &reqwest::Client,
+    url: &str,
+    id: i64,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let resp: serde_json::Value = http
+        .post(url)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        resp.get("error").is_none(),
+        "MCP tool {tool_name} returned JSON-RPC error: {resp}"
+    );
+    let text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("MCP text content");
+    serde_json::from_str(text).expect("MCP tool JSON body")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn truth_v2_b8_1_key_drift_clustering_and_contested_visibility(pool: PgPool) {
+    let proj = "b8-1-drift";
+    let cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::new();
+
+    // IA A (qwen4) proposes using key (hnsw_query, iterative_mode)
+    let prop_a: serde_json::Value = http
+        .post(format!("http://{addr}/v1/truth/adjudicate"))
+        .json(&serde_json::json!({
+            "op": "propose",
+            "project": proj,
+            "subject": "hnsw_query",
+            "predicate": "iterative_mode",
+            "proposition": "db/search.rs enables hnsw.iterative_scan with relaxed_order during filtered lookup",
+            "polarity": "AFFIRMS",
+            "author_agent": "opencode",
+            "author_model": "local/qwen4-35b"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cluster_a = prop_a["topic_cluster_id"].as_i64().unwrap();
+    assert_eq!(prop_a["fact"]["adjudication_state"], "CLAIMED");
+
+    // IA B (claude-sonnet-4) refutes the same mechanism using drifted key (pgvector_search, scan_strategy)
+    let prop_b: serde_json::Value = http
+        .post(format!("http://{addr}/v1/truth/adjudicate"))
+        .json(&serde_json::json!({
+            "op": "propose",
+            "project": proj,
+            "subject": "pgvector_search",
+            "predicate": "scan_strategy",
+            "proposition": "db/search.rs does not enable hnsw.iterative_scan with relaxed_order during filtered lookup",
+            "polarity": "DENIES",
+            "author_agent": "claude-code",
+            "author_model": "anthropic/claude-sonnet-4"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cluster_b = prop_b["topic_cluster_id"].as_i64().unwrap();
+    assert_eq!(
+        cluster_a, cluster_b,
+        "drifted (subject, predicate) propositions about the same mechanism must share topic_cluster_id"
+    );
+    assert_eq!(prop_b["fact"]["adjudication_state"], "CONTESTED");
+    assert_eq!(prop_b["fact"]["truth_status"], "CLAIMED");
+
+    // Verify GET /v1/truth?status=CONTESTED surfaces both contested facts
+    let rest_contested: serde_json::Value = http
+        .get(format!(
+            "http://{addr}/v1/truth?project={proj}&status=CONTESTED"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rest_facts = rest_contested["facts"].as_array().unwrap();
+    assert_eq!(
+        rest_facts.len(),
+        2,
+        "expected 2 CONTESTED facts via REST: {rest_contested}"
+    );
+    assert!(rest_facts
+        .iter()
+        .all(|f| f["adjudication_state"] == "CONTESTED"));
+
+    // Verify MCP truth_query({ status: "CONTESTED" }) surfaces both contested facts
+    let mcp_url = format!("http://{addr}/p/{proj}/mcp");
+    let mcp_contested = call_mcp_tool(
+        &http,
+        &mcp_url,
+        1,
+        "truth_query",
+        serde_json::json!({ "status": "CONTESTED" }),
+    )
+    .await;
+    assert_eq!(
+        mcp_contested["contested"].as_array().map(|a| a.len()),
+        Some(2),
+        "MCP truth_query must expose contested claims: {mcp_contested}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn truth_v2_b8_2_witness_gating_mcp_report_fact_and_minority_truth_3_vs_1(pool: PgPool) {
+    let proj = "b8-2-witness";
+    sqlx::query("INSERT INTO projects (project, title) VALUES ($1, $1) ON CONFLICT DO NOTHING")
+        .bind(proj)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Seed a real memory block to serve as a verifiable AST/span + count_exact witness
+    let witness_code = "pub fn configure_hnsw() {\n    // SET LOCAL hnsw.iterative_scan = relaxed_order\n    let sentinel = \"relaxed_order_verified_token\";\n}\n";
+    store::upsert_memory_blocks(
+        &pool,
+        &[NewMemoryBlock {
+            mem_id: "mem:b8_2_src".to_string(),
+            project: proj.to_string(),
+            session_id: None,
+            source_kind: "read".to_string(),
+            path: "src/db/search.rs".to_string(),
+            symbol: String::new(),
+            line_start: 1,
+            line_end: 4,
+            raw_content: witness_code.to_string(),
+            folded_summary: "configure_hnsw".to_string(),
+            content_sha256: hex::decode(FoldedBlock::content_hash(witness_code))
+                .unwrap_or_default(),
+            embedding: None,
+            priority: 1.0,
+        }],
+    )
+    .await
+    .unwrap();
+
+    let cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let mcp_url = format!("http://{addr}/p/{proj}/mcp");
+
+    // 1. Unverified VERIFIED_TRUE via MCP report_fact must downgrade to CLAIMED
+    let downgraded = call_mcp_tool(
+        &http,
+        &mcp_url,
+        1,
+        "report_fact",
+        serde_json::json!({
+            "subject": "gateway",
+            "predicate": "bind_port",
+            "value": 9999,
+            "truth_status": "VERIFIED_TRUE",
+            "author_model": "qwen4"
+        }),
+    )
+    .await;
+    assert_eq!(downgraded["downgraded_to_claimed"], true);
+    assert!(downgraded["downgrade_note"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert_eq!(downgraded["fact"]["truth_status"], "CLAIMED");
+    assert_eq!(downgraded["fact"]["adjudication_state"], "CLAIMED");
+
+    // 2. pin:* continues to allow direct VERIFIED_TRUE
+    let pinned = call_mcp_tool(
+        &http,
+        &mcp_url,
+        2,
+        "report_fact",
+        serde_json::json!({
+            "subject": "pin:live_watchdog",
+            "predicate": "pin",
+            "value": "healthy",
+            "truth_status": "VERIFIED_TRUE"
+        }),
+    )
+    .await;
+    assert!(pinned.get("downgraded_to_claimed").is_none());
+    assert_eq!(pinned["fact"]["truth_status"], "VERIFIED_TRUE");
+
+    // 3. Minority Truth (3 vs 1): 3 LLM assertions (DENIES) vs 1 minority claim (AFFIRMS)
+    let mut majority_ids = Vec::new();
+    for (idx, model) in ["qwen4-35b", "claude-sonnet-4", "deepseek-v3"]
+        .iter()
+        .enumerate()
+    {
+        let p = call_mcp_tool(
+            &http,
+            &mcp_url,
+            10 + idx as i64,
+            "truth_adjudicate",
+            serde_json::json!({
+                "op": "propose",
+                "subject": format!("majority_{idx}"),
+                "predicate": "hnsw_relaxed",
+                "proposition": "configure_hnsw in src/db/search.rs lacks relaxed_order_verified_token",
+                "polarity": "DENIES",
+                "author_model": model
+            }),
+        )
+        .await;
+        majority_ids.push(p["fact"]["id"].as_i64().unwrap());
+    }
+
+    let minority = call_mcp_tool(
+        &http,
+        &mcp_url,
+        20,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "propose",
+            "subject": "minority_truth",
+            "predicate": "hnsw_relaxed",
+            "proposition": "configure_hnsw in src/db/search.rs defines relaxed_order_verified_token",
+            "polarity": "AFFIRMS",
+            "author_model": "gemini-2.5-pro"
+        }),
+    )
+    .await;
+    let minority_id = minority["fact"]["id"].as_i64().unwrap();
+    assert_eq!(minority["fact"]["adjudication_state"], "CONTESTED");
+
+    // Attach real Rust-verified witness (`mem:b8_2_src`) -> Tier 3 VERIFIED_TRUE, defeats all 3 majority claims to FALSIFIED
+    let witnessed = call_mcp_tool(
+        &http,
+        &mcp_url,
+        21,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "witness",
+            "fact_id": minority_id,
+            "witness_ref": "mem:b8_2_src#L1-L4"
+        }),
+    )
+    .await;
+    assert_eq!(witnessed["fact"]["adjudication_state"], "VERIFIED_TRUE");
+    assert_eq!(witnessed["fact"]["evidence_tier"], 3);
+    assert_eq!(witnessed["witness"]["witness_kind"], "AST_SPAN_SHA256");
+    assert_eq!(witnessed["witness"]["verified_by_rust"], true);
+    for mid in &majority_ids {
+        assert_eq!(
+            witnessed["updated_states"][mid.to_string()],
+            "FALSIFIED",
+            "Tier 0 majority claim #{mid} must be FALSIFIED by Tier 3 witness"
+        );
+    }
+
+    // Also verify count_exact deterministic witness (`QUERY_EXACT`)
+    let count_claim = call_mcp_tool(
+        &http,
+        &mcp_url,
+        22,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "propose",
+            "subject": "corpus_count",
+            "predicate": "sentinel_occurrences",
+            "proposition": "relaxed_order_verified_token appears exactly once in corpus",
+            "polarity": "AFFIRMS",
+            "author_model": "qwen4"
+        }),
+    )
+    .await;
+    let count_id = count_claim["fact"]["id"].as_i64().unwrap();
+    let count_witness = call_mcp_tool(
+        &http,
+        &mcp_url,
+        23,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "witness",
+            "fact_id": count_id,
+            "witness_ref": "count_exact:literal:relaxed_order_verified_token:1"
+        }),
+    )
+    .await;
+    assert_eq!(count_witness["fact"]["adjudication_state"], "VERIFIED_TRUE");
+    assert_eq!(count_witness["witness"]["witness_kind"], "QUERY_EXACT");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn truth_v2_b8_3_blind_dual_pass_swap_e2e_via_mcp(pool: PgPool) {
+    let proj = "b8-3-blind";
+    sqlx::query("INSERT INTO projects (project, title) VALUES ($1, $1) ON CONFLICT DO NOTHING")
+        .bind(proj)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let quoted_code =
+        "// Verified correct code by senior architect\npub const EPOCH_STRIDE: usize = 256;\n";
+    store::upsert_memory_blocks(
+        &pool,
+        &[NewMemoryBlock {
+            mem_id: "mem:b8_3_quote".to_string(),
+            project: proj.to_string(),
+            session_id: None,
+            source_kind: "read".to_string(),
+            path: "src/epoch.rs".to_string(),
+            symbol: String::new(),
+            line_start: 1,
+            line_end: 2,
+            raw_content: quoted_code.to_string(),
+            folded_summary: "epoch".to_string(),
+            content_sha256: hex::decode(FoldedBlock::content_hash(quoted_code)).unwrap_or_default(),
+            embedding: None,
+            priority: 1.0,
+        }],
+    )
+    .await
+    .unwrap();
+
+    let cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let mcp_url = format!("http://{addr}/p/{proj}/mcp");
+
+    // 1. propose (qwen)
+    let p1 = call_mcp_tool(
+        &http,
+        &mcp_url,
+        1,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "propose",
+            "subject": "epoch_policy",
+            "predicate": "stride",
+            "proposition": "EPOCH_STRIDE in src/epoch.rs is 256 tokens for local backend",
+            "polarity": "AFFIRMS",
+            "citations": ["mem:b8_3_quote#L1-L2"],
+            "author_agent": "pi",
+            "author_model": "local/qwen4-35b"
+        }),
+    )
+    .await;
+    let fact_a_id = p1["fact"]["id"].as_i64().unwrap();
+
+    // 2. challenge (claude)
+    let p2 = call_mcp_tool(
+        &http,
+        &mcp_url,
+        2,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "challenge",
+            "fact_id": fact_a_id,
+            "stance": "REFUTES",
+            "proposition": "EPOCH_STRIDE in src/epoch.rs is 1024 tokens for local backend",
+            "author_agent": "claude-code",
+            "author_model": "anthropic/claude-sonnet-4"
+        }),
+    )
+    .await;
+    assert_eq!(p2["fact"]["adjudication_state"], "CONTESTED");
+    assert_eq!(p2["target_fact"]["adjudication_state"], "CONTESTED");
+
+    // 3. dossier -> assert zero leakage of "qwen", "claude", or misleading code comments
+    let dos_resp = call_mcp_tool(
+        &http,
+        &mcp_url,
+        3,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "dossier",
+            "fact_id": fact_a_id
+        }),
+    )
+    .await;
+    let dossier_json_str = serde_json::to_string(&dos_resp["blind_dossier"]).unwrap();
+    let lower_dos = dossier_json_str.to_ascii_lowercase();
+    assert!(
+        !lower_dos.contains("qwen"),
+        "blind dossier leaked author model 'qwen': {dossier_json_str}"
+    );
+    assert!(
+        !lower_dos.contains("claude"),
+        "blind dossier leaked author model 'claude': {dossier_json_str}"
+    );
+    assert!(
+        !lower_dos.contains("verified correct code"),
+        "blind dossier leaked code comment: {dossier_json_str}"
+    );
+    assert_eq!(
+        dos_resp["blind_dossier"]["pass1"]["slot_1"]["proposition"],
+        dos_resp["blind_dossier"]["pass2"]["slot_2"]["proposition"],
+        "pass2 must invert pass1 slots"
+    );
+    let token = dos_resp["blind_dossier"]["dossier_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 4a. Inconsistent verdict (position bias: SLOT_1 in both passes) -> rejected
+    let biased = call_mcp_tool(
+        &http,
+        &mcp_url,
+        4,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "verdict",
+            "dossier_token": token,
+            "pass1_choice": "SLOT_1",
+            "pass2_choice": "SLOT_1",
+            "judge_model": "google/gemini-2.5-pro"
+        }),
+    )
+    .await;
+    assert_eq!(biased["verdict"]["outcome"], "REJECTED_POSITION_BIAS");
+    assert!(biased.get("fact").is_none());
+
+    // 4b. Same-family judge -> rejected
+    let same_fam = call_mcp_tool(
+        &http,
+        &mcp_url,
+        5,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "verdict",
+            "dossier_token": token,
+            "pass1_choice": "SLOT_1",
+            "pass2_choice": "SLOT_2",
+            "judge_model": "claude-opus-4"
+        }),
+    )
+    .await;
+    assert_eq!(same_fam["verdict"]["outcome"], "REJECTED_SAME_FAMILY");
+
+    // 4c. Consistent third-family judge (gemini-2.5-pro) -> CONSENSUS_SUPPORTED (Tier 1, never VERIFIED_TRUE)
+    let consistent = call_mcp_tool(
+        &http,
+        &mcp_url,
+        6,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "verdict",
+            "dossier_token": token,
+            "pass1_choice": "SLOT_1",
+            "pass2_choice": "SLOT_2",
+            "judge_model": "google/gemini-2.5-pro"
+        }),
+    )
+    .await;
+    assert_eq!(consistent["verdict"]["outcome"], "CONSENSUS_WINNER");
+    assert_eq!(consistent["verdict"]["swap_consistent"], true);
+    assert_eq!(
+        consistent["fact"]["adjudication_state"],
+        "CONSENSUS_SUPPORTED"
+    );
+    assert_eq!(consistent["fact"]["evidence_tier"], 1);
+    assert_eq!(
+        consistent["fact"]["truth_status"], "CLAIMED",
+        "Tier 1 consensus must never overwrite v1 VERIFIED_TRUE"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn truth_v2_b8_4_fk_integrity_and_cleanup_cascades(pool: PgPool) {
+    let proj = "b8-4-fk";
+    sqlx::query("INSERT INTO projects (project, title) VALUES ($1, $1) ON CONFLICT DO NOTHING")
+        .bind(proj)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let src = "fn fk_check() {}";
+    store::upsert_memory_blocks(
+        &pool,
+        &[NewMemoryBlock {
+            mem_id: "mem:b8_4_blk".to_string(),
+            project: proj.to_string(),
+            session_id: None,
+            source_kind: "read".to_string(),
+            path: "src/fk.rs".to_string(),
+            symbol: String::new(),
+            line_start: 1,
+            line_end: 1,
+            raw_content: src.to_string(),
+            folded_summary: "fk".to_string(),
+            content_sha256: hex::decode(FoldedBlock::content_hash(src)).unwrap_or_default(),
+            embedding: None,
+            priority: 1.0,
+        }],
+    )
+    .await
+    .unwrap();
+
+    let cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gw_srv = gw.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw_srv))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::new();
+
+    // Create 2 facts in a cluster + attack edge + dossier + witness
+    let p1 = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "propose".to_string(),
+            project: Some(proj.to_string()),
+            proposition: Some("fk_check in src/fk.rs runs safely".to_string()),
+            polarity: Some("AFFIRMS".to_string()),
+            author_model: Some("qwen4".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let f1_id = p1.fact.unwrap().id;
+
+    let p2 = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "challenge".to_string(),
+            project: Some(proj.to_string()),
+            fact_id: Some(f1_id),
+            stance: Some("REFUTES".to_string()),
+            proposition: Some("fk_check in src/fk.rs panics".to_string()),
+            author_model: Some("claude-sonnet-4".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let f2_id = p2.fact.unwrap().id;
+
+    let _dos = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "dossier".to_string(),
+            project: Some(proj.to_string()),
+            fact_id: Some(f1_id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let _wit = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "witness".to_string(),
+            project: Some(proj.to_string()),
+            fact_id: Some(f1_id),
+            witness_ref: Some("mem:b8_4_blk".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. DELETE /v1/truth/{id} must succeed cleanly without FK 23503
+    let del_resp = http
+        .delete(format!("http://{addr}/v1/truth/{f1_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 200);
+    let del_resp2 = http
+        .delete(format!("http://{addr}/v1/truth/{f2_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp2.status(), 200);
+
+    // 2. Re-seed and test clear_project
+    let _ = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "propose".to_string(),
+            project: Some(proj.to_string()),
+            proposition: Some("cleanup test claim A".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store::clear_project(&pool, proj).await.unwrap();
+    let cluster_cnt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM truth_topic_clusters WHERE project = $1")
+            .bind(proj)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(cluster_cnt, 0);
+
+    // 3. Re-seed and test delete_project_cascade
+    let _ = gw
+        .truth_adjudicate(sfoltire_gateway::db::truth::TruthAdjudicateRequest {
+            op: "propose".to_string(),
+            project: Some(proj.to_string()),
+            proposition: Some("cleanup test claim B".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(store::delete_project_cascade(&pool, proj).await.unwrap());
+
+    // 4. Test reset_all_tables
+    store::reset_all_tables(&pool).await.unwrap();
+    for table in [
+        "truth_adjudications",
+        "truth_witnesses",
+        "truth_edges",
+        "truth_facts",
+        "truth_topic_clusters",
+    ] {
+        let cnt: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*)::bigint FROM {table}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cnt, 0, "{table} must be empty after reset_all_tables");
+    }
 }

@@ -228,10 +228,51 @@ pub struct TruthFact {
     #[sqlx(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_tag: Option<String>,
+    /// Truth Ledger v2 adjudication state (`VERIFIED_TRUE`, `FALSIFIED`,
+    /// `SUPERSEDED`, `CLAIMED`, `STALE`, `CONTESTED`, `CONSENSUS_SUPPORTED`).
+    #[sqlx(default)]
+    #[serde(default = "default_adjudication_state")]
+    pub adjudication_state: String,
+    /// Evidence lattice tier (`0` = LLM assertion .. `3` = deterministic witness).
+    #[sqlx(default)]
+    #[serde(default)]
+    pub evidence_tier: i16,
+    /// Bounded ATMS conditional scope JSON object.
+    #[sqlx(default)]
+    #[serde(
+        default = "default_scope_json",
+        skip_serializing_if = "is_empty_scope_json"
+    )]
+    pub scope_json: serde_json::Value,
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_cluster_id: Option<i64>,
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposition_text: Option<String>,
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polarity: Option<String>,
 }
 
 fn default_confidence() -> f32 {
     1.0
+}
+
+fn default_adjudication_state() -> String {
+    "CLAIMED".to_string()
+}
+
+fn default_scope_json() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+pub fn is_empty_scope_json(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::Object(m) => m.is_empty(),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +333,8 @@ pub struct TruthAnswer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_fact: Option<TruthFact>,
     pub history: Vec<TruthFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contested: Vec<TruthFact>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

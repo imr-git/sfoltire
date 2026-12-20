@@ -23,14 +23,19 @@ description: Use sfoltire MCP for folded-context surgical/batch recall (`mem:id`
 - For semantic/meaning-based counts over chunks, call `count_semantic({ predicate, project, path_prefix, source_kinds, tau_low, max_llm_calls })` (CSLS pre-filter + cached micro-batch verification; always tagged `SEMANTIC_ESTIMATE`).
 - Hits marked `STALE`, `SUPERSEDED`, or `FALSIFIED` are outdated; rely on `truth_facts` returned alongside hits or re-verify on disk.
 
-## 3. Multi-Agent Blackboard (`truth_query`, `report_fact`, `blackboard_stats`)
-- **Read first:** Call `truth_query({ project, status: "VERIFIED_TRUE" })` (or `{ subject: "entity_or_path" }`; pass `full: true` only when full large JSON values are needed in list mode) before assuming ports, flags, schemas, or invariants.
+## 3. Multi-Agent Blackboard & Truth Ledger v2 (`truth_query`, `report_fact`, `truth_adjudicate`, `blackboard_stats`)
+- **Read first:** Call `truth_query({ project, status: "VERIFIED_TRUE" })` (or `status: "CONTESTED"` / `{ subject: "entity_or_path" }`; pass `full: true` only when full large JSON values are needed in list mode) before assuming ports, flags, schemas, or invariants.
   - Tail `[truth_ledger (...)]` notes override older turns.
   - If `current` is absent and `stale_fact` exists, a dependent file changed on disk: re-verify.
 - **Write discipline (`report_fact`):**
-  - Untested hypothesis/edit -> `truth_status: "CLAIMED"`, `author_agent` (`"pi"`, `"opencode"`, `"hermes"`), `author_model`, `depends_on_paths`.
-  - Proven (`exit 0` test/build/probe) -> `"VERIFIED_TRUE"` (supersedes prior truth) or `"FALSIFIED"`, with `evidence_ref`.
-  - Live tail pin / watchdog datum -> `predicate: "pin"` or `"live_<name>"` with `"VERIFIED_TRUE"` (0% prefix-cache invalidation).
+  - Defaults to `truth_status: "CLAIMED"` (`Tier 0`). Requesting `"VERIFIED_TRUE"` without a Rust-verified `evidence_ref` (`mem:<id>`, `event:<id>`, `count_exact:...`, or verified `fact:<id>`) is automatically downgraded to `CLAIMED` (except `subject: "pin:*"`).
+  - Live tail pin / watchdog datum -> `subject: "pin:<key>"`, `predicate: "pin"` or `"live_<name>"` with `"VERIFIED_TRUE"` (0% prefix-cache invalidation).
+- **Multi-AI Epistemic Adjudication (`truth_adjudicate`):**
+  - `op: "propose"` -> cluster proposition (`polarity`, `scope`, `citations`, `falsifier`, `crux_cmd`), auto-detecting `CONTESTED` clashes.
+  - `op: "challenge"` -> `REFUTES` | `QUALIFIES_SCOPE` | `SUPPORTS` against `fact_id`.
+  - `op: "dossier"` -> emits anonymized dual-pass swap `blind_dossier` (zero author metadata).
+  - `op: "verdict"` -> independent cross-family judge submits `pass1_choice` + `pass2_choice` (`swap_consistent` -> `CONSENSUS_SUPPORTED`, Tier 1).
+  - `op: "witness"` -> attaches Rust-verified `mem:<id>` / `event:<id>` / `count_exact:...` (`Tier 3` -> `VERIFIED_TRUE`, falsifying incompatible lower-tier claims).
 - **Audit parallel work:** `blackboard_stats({ project })`.
 
 ## 4. OpenCode Code Mode (plain objects)

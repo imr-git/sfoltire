@@ -404,6 +404,13 @@ impl SfoltireMcp {
                     None,
                 )),
             },
+            "truth_adjudicate" => match serde_json::from_value::<TruthAdjudicateInput>(args) {
+                Ok(input) => self.truth_adjudicate(Parameters(input)).await,
+                Err(e) => Err(ErrorData::invalid_params(
+                    format!("invalid arguments for truth_adjudicate: {e}"),
+                    None,
+                )),
+            },
             "list_projects" => self.list_projects().await,
             "blackboard_stats" => match serde_json::from_value::<BlackboardInput>(args) {
                 Ok(input) => self.blackboard_stats(Parameters(input)).await,
@@ -803,7 +810,7 @@ pub struct TruthQueryInput {
     pub predicate: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Filter status: VERIFIED_TRUE, CLAIMED, STALE, FALSIFIED, SUPERSEDED, or \"*\""
+        description = "Filter status: VERIFIED_TRUE, CLAIMED, CONTESTED, CONSENSUS_SUPPORTED, STALE, FALSIFIED, SUPERSEDED, or \"*\""
     )]
     pub status: Option<String>,
     #[serde(default)]
@@ -829,7 +836,9 @@ pub struct ReportFactInput {
     #[schemars(description = "JSON value asserted")]
     pub value: Value,
     #[serde(default)]
-    #[schemars(description = "CLAIMED, VERIFIED_TRUE (default), or FALSIFIED")]
+    #[schemars(
+        description = "CLAIMED (default), VERIFIED_TRUE (requires Rust-verified witness unless pin:*), or FALSIFIED"
+    )]
     pub truth_status: Option<String>,
     #[serde(default)]
     #[schemars(description = "Files anchoring this fact; edits mark it STALE")]
@@ -848,6 +857,66 @@ pub struct ReportFactInput {
     pub confidence: Option<f32>,
     #[serde(default)]
     pub project: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TruthAdjudicateInput {
+    #[schemars(description = "Operation: propose | challenge | dossier | verdict | witness")]
+    pub op: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub fact_id: Option<i64>,
+    #[serde(default)]
+    pub topic_cluster_id: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Atomic proposition text (<=600 chars)")]
+    pub proposition: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub predicate: Option<String>,
+    #[serde(default)]
+    pub value: Option<Value>,
+    #[serde(default)]
+    #[schemars(description = "AFFIRMS or DENIES")]
+    pub polarity: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Bounded conditional scope map (<=8 keys)")]
+    pub scope: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    #[schemars(description = "For challenge: REFUTES | QUALIFIES_SCOPE | SUPPORTS")]
+    pub stance: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Verified mem:<id>[#Lx-Ly] citations (<=6)")]
+    pub citations: Option<Vec<String>>,
+    #[serde(default)]
+    pub falsifier: Option<String>,
+    #[serde(default)]
+    pub crux_cmd: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "For witness: mem:<id>, code:<id>, file:<path>, event:<id>, or count_exact:<mode>:<pattern>:<expected>"
+    )]
+    pub witness_ref: Option<String>,
+    #[serde(default, alias = "dossier_id")]
+    pub dossier_token: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "For verdict pass 1: SLOT_1 | SLOT_2 | SCOPE_SPLIT | INSUFFICIENT")]
+    pub pass1_choice: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "For verdict pass 2 (swapped): SLOT_1 | SLOT_2 | SCOPE_SPLIT | INSUFFICIENT"
+    )]
+    pub pass2_choice: Option<String>,
+    #[serde(default)]
+    pub judge_model: Option<String>,
+    #[serde(default)]
+    pub author_agent: Option<String>,
+    #[serde(default)]
+    pub author_model: Option<String>,
+    #[serde(default)]
+    pub depends_on_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1065,6 +1134,18 @@ pub struct Fact {
     pub invalidated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoked_tag: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub adjudication_state: String,
+    #[serde(skip_serializing_if = "is_zero_i16")]
+    pub evidence_tier: i16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_cluster_id: Option<i64>,
+}
+
+fn is_zero_i16(v: &i16) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -1077,11 +1158,17 @@ pub struct TruthOutput {
     pub stale_fact: Option<Fact>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Fact>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub contested: Vec<Fact>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ReportOutput {
     pub fact: Fact,
+    #[serde(skip_serializing_if = "is_false")]
+    pub downgraded_to_claimed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downgrade_note: Option<String>,
 }
 
 impl From<SearchHit> for Hit {
@@ -1145,6 +1232,14 @@ impl From<TruthFact> for Fact {
                 .invalidated_at
                 .map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true)),
             revoked_tag: f.revoked_tag,
+            adjudication_state: f.adjudication_state,
+            evidence_tier: f.evidence_tier,
+            scope: if crate::db::models::is_empty_scope_json(&f.scope_json) {
+                None
+            } else {
+                Some(f.scope_json)
+            },
+            topic_cluster_id: f.topic_cluster_id,
         }
     }
 }
@@ -1421,6 +1516,8 @@ impl SfoltireMcp {
                     None => Some(vec![
                         "VERIFIED_TRUE".to_string(),
                         "CLAIMED".to_string(),
+                        "CONTESTED".to_string(),
+                        "CONSENSUS_SUPPORTED".to_string(),
                         "STALE".to_string(),
                         "FALSIFIED".to_string(),
                     ]),
@@ -1448,12 +1545,39 @@ impl SfoltireMcp {
                         fact
                     })
                     .collect();
+                let contested: Vec<Fact> = filtered
+                    .iter()
+                    .filter(|f| f.adjudication_state.eq_ignore_ascii_case("CONTESTED"))
+                    .map(|f| Fact {
+                        id: f.id,
+                        subject: f.subject.clone(),
+                        predicate: f.predicate.clone(),
+                        value: f.value.clone(),
+                        truth_status: f.truth_status.clone(),
+                        supersedes_id: f.supersedes_id,
+                        superseded_by: f.superseded_by,
+                        depends_on_paths: f.depends_on_paths.clone(),
+                        evidence_type: f.evidence_type.clone(),
+                        evidence_ref: f.evidence_ref.clone(),
+                        author_agent: f.author_agent.clone(),
+                        author_model: f.author_model.clone(),
+                        confidence: f.confidence,
+                        valid_from: f.valid_from.clone(),
+                        invalidated_at: f.invalidated_at.clone(),
+                        revoked_tag: f.revoked_tag.clone(),
+                        adjudication_state: f.adjudication_state.clone(),
+                        evidence_tier: f.evidence_tier,
+                        scope: f.scope.clone(),
+                        topic_cluster_id: f.topic_cluster_id,
+                    })
+                    .collect();
                 return json_result(&TruthOutput {
                     project,
                     subject: "*".to_string(),
                     current: None,
                     stale_fact: None,
                     history: filtered,
+                    contested,
                 });
             }
 
@@ -1470,7 +1594,10 @@ impl SfoltireMcp {
             let matches_status = |f: &TruthFact| -> bool {
                 match status_norm.as_deref() {
                     None | Some("*") | Some("ALL") => true,
-                    Some(st) => f.truth_status.eq_ignore_ascii_case(st),
+                    Some(st) => {
+                        f.adjudication_state.eq_ignore_ascii_case(st)
+                            || f.truth_status.eq_ignore_ascii_case(st)
+                    }
                 }
             };
             json_result(&TruthOutput {
@@ -1480,6 +1607,12 @@ impl SfoltireMcp {
                 stale_fact: answer.stale_fact.filter(matches_status).map(Fact::from),
                 history: answer
                     .history
+                    .into_iter()
+                    .filter(matches_status)
+                    .map(Fact::from)
+                    .collect(),
+                contested: answer
+                    .contested
                     .into_iter()
                     .filter(matches_status)
                     .map(Fact::from)
@@ -1510,9 +1643,7 @@ impl SfoltireMcp {
                 subject: input.subject,
                 predicate: input.predicate,
                 value_json: input.value,
-                truth_status: input
-                    .truth_status
-                    .unwrap_or_else(|| "VERIFIED_TRUE".to_string()),
+                truth_status: input.truth_status.unwrap_or_else(|| "CLAIMED".to_string()),
                 depends_on_paths: input.depends_on_paths.unwrap_or_default(),
                 evidence_type: input.evidence_type.unwrap_or_else(|| "mcp".to_string()),
                 evidence_ref: input.evidence_ref.unwrap_or_default(),
@@ -1521,10 +1652,61 @@ impl SfoltireMcp {
                 session_id: None,
                 confidence: input.confidence.unwrap_or(1.0),
             };
-            let stored = self.gateway.report_fact(fact).await.map_err(internal)?;
+            let outcome = self.gateway.report_fact_mcp(fact).await.map_err(internal)?;
             json_result(&ReportOutput {
-                fact: Fact::from(stored),
+                fact: Fact::from(outcome.fact),
+                downgraded_to_claimed: outcome.downgraded_to_claimed,
+                downgrade_note: outcome.downgrade_note,
             })
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Epistemic Truth Ledger v2 adjudication: propose|challenge|dossier|verdict|witness. Never self-verifies without a Rust-verified witness.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn truth_adjudicate(
+        &self,
+        Parameters(input): Parameters<TruthAdjudicateInput>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let project = self.resolve_project_opt(input.project);
+        let proj_ref = project.clone();
+        self.run_instrumented("truth_adjudicate", proj_ref.as_deref(), async move {
+            let out = self
+                .gateway
+                .truth_adjudicate(crate::db::truth::TruthAdjudicateRequest {
+                    op: input.op,
+                    project,
+                    fact_id: input.fact_id,
+                    topic_cluster_id: input.topic_cluster_id,
+                    proposition: input.proposition,
+                    subject: input.subject,
+                    predicate: input.predicate,
+                    value: input.value,
+                    polarity: input.polarity,
+                    scope: input.scope,
+                    stance: input.stance,
+                    citations: input.citations,
+                    falsifier: input.falsifier,
+                    crux_cmd: input.crux_cmd,
+                    witness_ref: input.witness_ref,
+                    dossier_token: input.dossier_token,
+                    pass1_choice: input.pass1_choice,
+                    pass2_choice: input.pass2_choice,
+                    judge_model: input.judge_model,
+                    author_agent: input.author_agent,
+                    author_model: input.author_model,
+                    depends_on_paths: input.depends_on_paths,
+                })
+                .await
+                .map_err(internal)?;
+            json_result(&out)
         })
         .await
     }
@@ -1846,8 +2028,8 @@ mod tests {
         let router = SfoltireMcp::tool_router();
         assert_eq!(
             router.map.len(),
-            10,
-            "tools/list must expose 10 compact tools"
+            11,
+            "tools/list must expose 11 compact tools"
         );
         for (name, route) in &router.map {
             let tool = serde_json::to_value(&route.attr).expect("tool metadata serializes");

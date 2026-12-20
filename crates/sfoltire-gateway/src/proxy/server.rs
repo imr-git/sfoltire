@@ -359,6 +359,7 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/inspect", post(inspect_code))
         .route("/v1/memory/{mem_id}", get(recall))
         .route("/v1/truth", get(truth_get).post(truth_report))
+        .route("/v1/truth/adjudicate", post(truth_adjudicate))
         .route("/v1/truth/{id}", delete(truth_delete))
         .route("/v1/blackboard", get(blackboard_get))
         .route("/v1/index", post(index_project))
@@ -2965,13 +2966,15 @@ async fn truth_get(
             .await?;
         if let Some(ref st_list) = statuses {
             let matches_st = |f: &crate::db::models::TruthFact| {
-                st_list
-                    .iter()
-                    .any(|s| f.truth_status.eq_ignore_ascii_case(s))
+                st_list.iter().any(|s| {
+                    f.adjudication_state.eq_ignore_ascii_case(s)
+                        || f.truth_status.eq_ignore_ascii_case(s)
+                })
             };
             answer.current = answer.current.filter(matches_st);
             answer.stale_fact = answer.stale_fact.filter(matches_st);
             answer.history.retain(matches_st);
+            answer.contested.retain(matches_st);
         }
         return Ok(Json(answer).into_response());
     }
@@ -3038,6 +3041,25 @@ async fn truth_report(
     };
     let stored = gw.report_fact(fact).await?;
     Ok((StatusCode::CREATED, Json(stored)).into_response())
+}
+
+async fn truth_adjudicate(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
+    Json(mut body): Json<crate::db::truth::TruthAdjudicateRequest>,
+) -> Result<Response, GatewayError> {
+    if let Some(route_proj) = explicit_route_project(&headers, scoped.as_ref())? {
+        body.project = Some(route_proj);
+    }
+    if body.author_agent.as_deref().unwrap_or("").is_empty() {
+        body.author_agent = header(&headers, "x-sfoltire-agent");
+    }
+    if body.author_model.as_deref().unwrap_or("").is_empty() {
+        body.author_model = header(&headers, "x-sfoltire-model");
+    }
+    let resp = gw.truth_adjudicate(body).await?;
+    Ok(Json(resp).into_response())
 }
 
 async fn truth_delete(

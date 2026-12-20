@@ -346,11 +346,13 @@ pub async fn list_truth_with_options(
         SELECT id, project, subject, predicate, value_json, truth_status,
                supersedes_id, depends_on_paths, evidence_type, evidence_ref,
                author_agent, author_model, session_id, confidence,
-               valid_from, invalidated_at, created_at
+               valid_from, invalidated_at, created_at,
+               adjudication_state, evidence_tier, scope_json,
+               topic_cluster_id, proposition_text, polarity
         FROM truth_facts
         WHERE project = $1
           AND ($2::text IS NULL OR subject = $2)
-          AND ($3::text[] IS NULL OR truth_status = ANY($3))
+          AND ($3::text[] IS NULL OR adjudication_state = ANY($3) OR truth_status = ANY($3))
           AND ($5::bool OR invalidated_at IS NULL)
         ORDER BY (invalidated_at IS NULL) DESC, created_at DESC, id DESC
         LIMIT $4

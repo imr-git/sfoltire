@@ -18,6 +18,7 @@ pub mod regex_guard;
 pub mod rollup;
 pub mod selroute;
 pub mod semantic;
+pub mod truth_adjudication;
 pub mod types;
 
 pub use adapters::{ReasoningAdapter, ReasoningStyle};
@@ -41,4 +42,12 @@ pub use refold::{
     RefoldInput,
 };
 pub use semantic::{cosine, estimate_tokens, mmr_select, LexicalLoop, Segmenter, SemanticLoop};
+pub use truth_adjudication::{
+    adjudicate_cluster_graph, build_blind_dossier, detect_contradiction,
+    evaluate_dual_pass_verdict, extract_trgm_tokens, infer_model_family, normalize_scope_map,
+    scope_hash_prefix, scope_map_from_json, scope_map_to_json, scopes_compatible,
+    AdjudicationState, BlindCandidateInput, BlindDossier, BlindPassView, BlindQuote, BlindSlot,
+    BuiltBlindDossier, ContradictionMatch, DualPassVerdict, EvidenceTier, FactNode, Polarity,
+    PropositionSnapshot, SlotMapping, TruthEdgeKind, TruthGraphEdge, VerifiedQuoteInput,
+};
 pub use types::{BlockKind, FoldedBlock};
