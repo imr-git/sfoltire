@@ -104,7 +104,7 @@
       - Protección de KV cache en 1 GPU: `concurrency = 1` por defecto cuando comparte `upstream_url` con el chat principal (evitando expulsar páginas KV de `131K`), habilitando `concurrency = 2..4` solo cuando `SFOLTIRE_MAP_UPSTREAM` apunta a un endpoint dedicado.
       - Respuesta siempre etiquetada **`source: "SEMANTIC_ESTIMATE"`** con `estimated_count`, `evaluated_chunks`, `cache_hits` y `unverified_above_cap` (jamás sobrescribe `VERIFIED_TRUE`).
 
-14. - [ ] **Commit 13** — **Gate Falsable de Hito 2**
+14. - [x] **Commit 13** — **Gate Falsable de Hito 2**
     - Backup previo fuera del repo (`pg_dump -Fc`) → compilación `--release` → aplicar migraciones pendientes (`005_failed_attempts`, `006_session_events`, `007_semantic_map_cache`) en la instancia viva y verificar `0` errores.
     - Corridas falsables aisladas vía `/p/<bench_slug>/v1` (`activate: false`, espera `legacy_pending == 0 && null_pending == 0`, cleanup verificado al cierre):
       1. `test4-needle v1` (chat puro `> 140K` tokens crudos en ventana `131K`): `0` HTTP 400, primer turno pinneado + cola reciente intactos, aguja histórica recuperable desde bloques `episode/turns-*`.
