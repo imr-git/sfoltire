@@ -20,7 +20,7 @@ use sqlx::PgPool;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::config::{Config, ThinkingToggleMode};
+use crate::config::{Config, ResolvedUpstream, ThinkingToggleMode};
 use crate::db::models::*;
 use crate::db::{search, store, truth};
 use crate::embed::{spawn_embed_worker, EmbedClient, EmbedJob};
@@ -206,8 +206,8 @@ pub struct UsageReport {
     pub estimated: bool,
 }
 
-type UpstreamModelCache = Arc<std::sync::Mutex<Option<(Instant, Option<String>)>>>;
-type UpstreamCtxCache = Arc<std::sync::Mutex<Option<(Instant, Option<usize>)>>>;
+type UpstreamModelCache = Arc<std::sync::Mutex<HashMap<String, (Instant, Option<String>)>>>;
+type UpstreamCtxCache = Arc<std::sync::Mutex<HashMap<String, (Instant, Option<usize>)>>>;
 type EmbedPingCache = Arc<std::sync::Mutex<Option<(Instant, bool)>>>;
 type EmbedTelemetryCache =
     Arc<std::sync::Mutex<Option<(Instant, crate::embed::EmbedderTelemetry)>>>;
@@ -304,8 +304,8 @@ impl Gateway {
             adapter: Arc::from(adapter),
             embed_tx,
             watch_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
-            upstream_model_cache: Arc::new(std::sync::Mutex::new(None)),
-            upstream_ctx_cache: Arc::new(std::sync::Mutex::new(None)),
+            upstream_model_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            upstream_ctx_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             embed_ping_cache: Arc::new(std::sync::Mutex::new(None)),
             embed_telemetry_cache: Arc::new(std::sync::Mutex::new(None)),
             shared_project_cache: Arc::new(std::sync::Mutex::new(None)),
@@ -395,10 +395,10 @@ impl Gateway {
         *self.embed_slot.write().unwrap_or_else(|p| p.into_inner()) = embed;
         *self.runtime.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(new_cfg);
         if let Ok(mut g) = self.upstream_model_cache.lock() {
-            *g = None;
+            g.clear();
         }
         if let Ok(mut g) = self.upstream_ctx_cache.lock() {
-            *g = None;
+            g.clear();
         }
         if let Ok(mut g) = self.embed_ping_cache.lock() {
             *g = None;
@@ -864,19 +864,26 @@ impl Gateway {
     /// cached with a 60s TTL for a detected window and a short 3s negative TTL
     /// for a missed probe. Explicit `SFOLTIRE_UPSTREAM_MAX_CTX` overrides probing.
     pub async fn upstream_max_ctx(&self) -> Option<usize> {
-        if let Some(configured) = self.config().upstream_max_ctx {
+        let default_upstream = ResolvedUpstream::default_from_config(&self.config());
+        self.upstream_max_ctx_for(&default_upstream).await
+    }
+
+    /// Detect the context ceiling (`max_seq_len` / `n_ctx` / `context_length`)
+    /// for a specific resolved upstream, cached independently per upstream alias.
+    pub async fn upstream_max_ctx_for(&self, upstream: &ResolvedUpstream) -> Option<usize> {
+        if let Some(configured) = upstream.max_ctx {
             return (configured > 0).then_some(configured);
         }
         if let Ok(guard) = self.upstream_ctx_cache.lock() {
-            if let Some((at, value)) = guard.as_ref() {
+            if let Some((at, value)) = guard.get(&upstream.alias) {
                 if at.elapsed() < upstream_ctx_cache_ttl(value) {
                     return *value;
                 }
             }
         }
-        let value = fetch_upstream_max_ctx(self).await;
+        let value = fetch_upstream_max_ctx_for(self, upstream).await;
         if let Ok(mut guard) = self.upstream_ctx_cache.lock() {
-            *guard = Some((Instant::now(), value));
+            guard.insert(upstream.alias.clone(), (Instant::now(), value));
         }
         value
     }
@@ -1215,6 +1222,22 @@ impl Gateway {
         query: Option<&str>,
         session: Option<&Session>,
     ) -> Result<PruneOutcome, GatewayError> {
+        self.prune_chat_request_session_for_upstream(body, project, query, session, None, None)
+            .await
+    }
+
+    /// Upstream-aware ReFold planner: resolves `max_ctx`, `BackendKind` quantum,
+    /// and telemetry compatibility against the selected `ResolvedUpstream` and
+    /// effective `(upstream_alias, model)` key.
+    pub async fn prune_chat_request_session_for_upstream(
+        &self,
+        body: &mut Value,
+        project: &str,
+        query: Option<&str>,
+        session: Option<&Session>,
+        upstream: Option<&ResolvedUpstream>,
+        effective_model: Option<&str>,
+    ) -> Result<PruneOutcome, GatewayError> {
         let reserve_output_tokens = body
             .get("max_tokens")
             .or_else(|| body.get("max_completion_tokens"))
@@ -1245,12 +1268,24 @@ impl Gateway {
 
         let active_cfg = self.config();
         let mut refold_cfg = active_cfg.refold_for_project(project);
-        refold_cfg.max_ctx_tokens = self.upstream_max_ctx().await.unwrap_or(0);
+        let effective_upstream_url = upstream
+            .map(|u| u.base_url.clone())
+            .unwrap_or_else(|| active_cfg.upstream_url.clone());
+        let effective_thinking_mode = upstream
+            .map(|u| u.thinking_mode)
+            .unwrap_or_else(|| active_cfg.thinking_mode());
+        refold_cfg.max_ctx_tokens = match upstream {
+            Some(u) => self.upstream_max_ctx_for(u).await.unwrap_or(0),
+            None => self.upstream_max_ctx().await.unwrap_or(0),
+        };
 
         let ctx = PruneContext {
             project,
             query_text: query.unwrap_or("").trim(),
             session,
+            effective_model,
+            effective_upstream_url,
+            effective_thinking_mode,
             active_cfg,
             refold_cfg,
             reserve_output_tokens,
@@ -2392,6 +2427,9 @@ struct PruneContext<'a> {
     project: &'a str,
     query_text: &'a str,
     session: Option<&'a Session>,
+    effective_model: Option<&'a str>,
+    effective_upstream_url: String,
+    effective_thinking_mode: ThinkingToggleMode,
     active_cfg: Arc<Config>,
     refold_cfg: sfoltire_core::RefoldConfig,
     reserve_output_tokens: usize,
@@ -2973,25 +3011,41 @@ fn plan_text_refold(
         .saturating_sub(total_input_chars)
         + ctx.tools_chars;
 
-    let chars_per_token_x100 = ctx
-        .session
-        .and_then(|s| {
-            if s.last_prompt_chars > 400 && s.last_prompt_tokens > 100 {
-                Some(
-                    ((s.last_prompt_chars as usize).saturating_mul(100)
-                        / (s.last_prompt_tokens as usize))
-                        .clamp(140, 550),
-                )
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
-    let cold_cache = ctx.session.is_some_and(|s| {
-        s.last_prompt_tokens > 4_096
-            && s.last_cached_tokens == 0
-            && (chrono::Utc::now() - s.updated_at).num_seconds() > 300
+    let telemetry_compatible = ctx.session.is_some_and(|s| {
+        ctx.effective_model
+            .map(|m| {
+                if s.model == m {
+                    return true;
+                }
+                let base_a = s.model.split(':').next().unwrap_or(&s.model);
+                let base_b = m.split(':').next().unwrap_or(m);
+                base_a == base_b
+            })
+            .unwrap_or(true)
     });
+    let chars_per_token_x100 = if telemetry_compatible {
+        ctx.session
+            .and_then(|s| {
+                if s.last_prompt_chars > 400 && s.last_prompt_tokens > 100 {
+                    Some(
+                        ((s.last_prompt_chars as usize).saturating_mul(100)
+                            / (s.last_prompt_tokens as usize))
+                            .clamp(140, 550),
+                    )
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let cold_cache = telemetry_compatible
+        && ctx.session.is_some_and(|s| {
+            s.last_prompt_tokens > 4_096
+                && s.last_cached_tokens == 0
+                && (chrono::Utc::now() - s.updated_at).num_seconds() > 300
+        });
     let session_opts = RefoldSessionOptions {
         query: (!ctx.query_text.is_empty()).then_some(ctx.query_text),
         links,
@@ -3337,8 +3391,8 @@ fn plan_text_refold(
     let post_refold_tokens = (post_refold_chars.saturating_mul(100)) / cpt;
 
     let backend = sfoltire_core::BackendKind::infer_from_upstream(
-        &ctx.active_cfg.upstream_url,
-        &format!("{:?}", ctx.active_cfg.thinking_mode()),
+        &ctx.effective_upstream_url,
+        &format!("{:?}", ctx.effective_thinking_mode),
     );
     let base_l_work = sfoltire_core::compute_watermark_tokens(
         effective_refold_cfg.max_ctx_tokens,
@@ -4367,12 +4421,12 @@ pub(crate) fn extract_relevant_snippet_with_span(
     out
 }
 
-async fn fetch_upstream_max_ctx(gw: &Gateway) -> Option<usize> {
+async fn fetch_upstream_max_ctx_for(gw: &Gateway, upstream: &ResolvedUpstream) -> Option<usize> {
     let timeout = Duration::from_millis(1500);
+    let root = upstream.upstream_root();
     // 1. TabbyAPI `/v1/model` -> `parameters.max_seq_len`
-    if let Ok(resp) = gw
-        .http
-        .get(format!("{}/model", gw.config().upstream_url))
+    if let Ok(resp) = upstream
+        .apply_auth(gw.http.get(format!("{}/model", upstream.base_url)))
         .timeout(timeout)
         .send()
         .await
@@ -4386,9 +4440,8 @@ async fn fetch_upstream_max_ctx(gw: &Gateway) -> Option<usize> {
         }
     }
     // 2. llama.cpp `/props` -> `default_generation_settings.n_ctx`
-    if let Ok(resp) = gw
-        .http
-        .get(format!("{}/props", gw.config().upstream_root()))
+    if let Ok(resp) = upstream
+        .apply_auth(gw.http.get(format!("{root}/props")))
         .timeout(timeout)
         .send()
         .await
@@ -4404,9 +4457,8 @@ async fn fetch_upstream_max_ctx(gw: &Gateway) -> Option<usize> {
     // 3. LM Studio `/api/v0/models` (`loaded_context_length`). Ollama's OpenAI
     //    facade never reports the runtime window, so `/api/ps` is handled after
     //    the `/v1/models` scan below.
-    if let Ok(resp) = gw
-        .http
-        .get(format!("{}/api/v0/models", gw.config().upstream_root()))
+    if let Ok(resp) = upstream
+        .apply_auth(gw.http.get(format!("{root}/api/v0/models")))
         .timeout(timeout)
         .send()
         .await
@@ -4429,9 +4481,8 @@ async fn fetch_upstream_max_ctx(gw: &Gateway) -> Option<usize> {
     //    before ever falling back to `meta.n_ctx_train` (which can be 1M on unloaded models).
     let mut model_name: Option<String> = None;
     let mut train_fallback: Option<usize> = None;
-    if let Ok(resp) = gw
-        .http
-        .get(format!("{}/models", gw.config().upstream_url))
+    if let Ok(resp) = upstream
+        .apply_auth(gw.http.get(upstream.models_url()))
         .timeout(timeout)
         .send()
         .await
@@ -4465,15 +4516,16 @@ async fn fetch_upstream_max_ctx(gw: &Gateway) -> Option<usize> {
     // 5. Ollama `/api/ps` — loaded runtime window (`context_length`). Only runs
     //    when `/v1/models` above did not expose a max_context/n_ctx and no
     //    explicit override is configured (`upstream_max_ctx` returns early).
-    let active_model = gw
-        .upstream_model_cache
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().and_then(|(_, model)| model.clone()));
+    let active_model = gw.upstream_model_cache.lock().ok().and_then(|guard| {
+        guard
+            .get(&upstream.alias)
+            .and_then(|(_, model)| model.clone())
+    });
     if let Some(ctx) = fetch_ollama_ps_context(
         &gw.http,
-        &gw.config().upstream_root(),
+        &root,
         active_model.as_deref(),
+        upstream.auth_header.as_deref(),
     )
     .await
     {
@@ -4481,9 +4533,8 @@ async fn fetch_upstream_max_ctx(gw: &Gateway) -> Option<usize> {
     }
     // 6. Ollama `/api/show`
     if let Some(name) = model_name {
-        if let Ok(resp) = gw
-            .http
-            .post(format!("{}/api/show", gw.config().upstream_root()))
+        if let Ok(resp) = upstream
+            .apply_auth(gw.http.post(format!("{root}/api/show")))
             .json(&serde_json::json!({ "name": name }))
             .timeout(timeout)
             .send()
@@ -4539,13 +4590,15 @@ async fn fetch_ollama_ps_context(
     http: &reqwest::Client,
     origin: &str,
     active_model: Option<&str>,
+    auth_header: Option<&str>,
 ) -> Option<usize> {
-    let resp = http
+    let mut req = http
         .get(format!("{origin}/api/ps"))
-        .timeout(Duration::from_millis(1500))
-        .send()
-        .await
-        .ok()?;
+        .timeout(Duration::from_millis(1500));
+    if let Some(auth) = auth_header {
+        req = req.header(reqwest::header::AUTHORIZATION, auth);
+    }
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -4839,11 +4892,11 @@ mod tests {
 
         let http = reqwest::Client::new();
         assert_eq!(
-            super::fetch_ollama_ps_context(&http, &server.uri(), Some("qwen3.5:4b")).await,
+            super::fetch_ollama_ps_context(&http, &server.uri(), Some("qwen3.5:4b"), None).await,
             Some(32768)
         );
         assert_eq!(
-            super::fetch_ollama_ps_context(&http, &server.uri(), None).await,
+            super::fetch_ollama_ps_context(&http, &server.uri(), None, None).await,
             Some(32768),
             "without an active model the first non-embedding entry must win"
         );
@@ -4871,12 +4924,12 @@ mod tests {
 
         let http = reqwest::Client::new();
         assert_eq!(
-            super::fetch_ollama_ps_context(&http, &server.uri(), Some("qwen3.5:4b")).await,
+            super::fetch_ollama_ps_context(&http, &server.uri(), Some("qwen3.5:4b"), None).await,
             None,
             "an embedding-only /api/ps must not re-admit nomic-embed-text as the chat window"
         );
         assert_eq!(
-            super::fetch_ollama_ps_context(&http, &server.uri(), None).await,
+            super::fetch_ollama_ps_context(&http, &server.uri(), None, None).await,
             None
         );
     }

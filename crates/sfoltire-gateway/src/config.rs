@@ -1,7 +1,11 @@
+use std::collections::BTreeMap;
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sfoltire_core::RefoldConfig;
 
 use crate::error::GatewayError;
@@ -38,6 +42,274 @@ impl ThinkingToggleMode {
             _ => None,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Tabby => "tabby",
+            Self::LlamaCpp => "llamacpp",
+            Self::OpenAiEffort => "openai_effort",
+            Self::Ollama => "ollama",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Validate an upstream alias carried in `/u/<alias>/v1/...`, `X-Sfoltire-Upstream`,
+/// `SFOLTIRE_UPSTREAMS`, or `POST /v1/settings`.
+/// Operates on raw bytes before percent-decoding so `%2e%2e`, `%2f`, `*`, etc.
+/// are rejected outright. Returns the lowercase-normalized alias.
+pub fn validate_upstream_alias(alias: &str) -> Result<String, &'static str> {
+    if alias.is_empty() || alias.len() > 64 {
+        return Err("upstream alias must be between 1 and 64 ASCII characters");
+    }
+    if alias == "." || alias == ".." || alias.contains("..") {
+        return Err("upstream alias must not be '.' or contain '..'");
+    }
+    if !alias
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("upstream alias may only contain [A-Za-z0-9._-]");
+    }
+    Ok(alias.to_ascii_lowercase())
+}
+
+/// Convert a validated upstream alias into its env-var suffix
+/// (e.g. `"my-cloud.v1"` -> `"MY_CLOUD_V1"`).
+pub fn upstream_alias_env_key(alias: &str) -> String {
+    alias
+        .chars()
+        .map(|c| match c {
+            '-' | '.' => '_',
+            other => other.to_ascii_uppercase(),
+        })
+        .collect()
+}
+
+/// Environment variables that must NEVER be referenced as an upstream API key
+/// (prevents exfiltrating gateway auth tokens or DB credentials).
+pub fn is_forbidden_api_key_env(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "SFOLTIRE_API_TOKEN"
+            | "SFOLTIRE_API_KEY"
+            | "DATABASE_URL"
+            | "POSTGRES_PASSWORD"
+            | "PGPASSWORD"
+    )
+}
+
+/// Strict allowlist for `api_key_env` submitted via HTTP `POST /v1/settings`:
+/// must be `SFOLTIRE_UPSTREAM_<ALIAS>_API_KEY` so callers cannot probe or
+/// exfiltrate arbitrary host environment variables.
+pub fn validate_settings_api_key_env(name: &str) -> Result<(), &'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("api_key_env must be 1..=128 ASCII characters");
+    }
+    if is_forbidden_api_key_env(trimmed) {
+        return Err("api_key_env references a forbidden gateway/database secret");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err("api_key_env may only contain [A-Z0-9_]");
+    }
+    let Some(mid) = trimmed
+        .strip_prefix("SFOLTIRE_UPSTREAM_")
+        .and_then(|s| s.strip_suffix("_API_KEY"))
+    else {
+        return Err("api_key_env in settings must match SFOLTIRE_UPSTREAM_<ALIAS>_API_KEY");
+    };
+    if mid.is_empty() {
+        return Err("api_key_env in settings must match SFOLTIRE_UPSTREAM_<ALIAS>_API_KEY");
+    }
+    Ok(())
+}
+
+/// Whether two URLs share the exact same normalized `(scheme, host, port)` origin.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    fn origin(url: &str) -> Option<(String, String, u16)> {
+        let parsed = reqwest::Url::parse(url.trim()).ok()?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        let port = parsed.port_or_known_default()?;
+        Some((scheme, host, port))
+    }
+    match (origin(a), origin(b)) {
+        (Some(l), Some(r)) => l == r,
+        _ => false,
+    }
+}
+
+/// Named upstream server profile (local Ollama/llama.cpp/vLLM or cloud
+/// DeepSeek/OpenRouter/OpenAI/Anthropic).
+///
+/// `api_key` is kept strictly in memory, redacted in `Debug`, and never
+/// serialized or persisted to PostgreSQL.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UpstreamProfile {
+    pub alias: String,
+    pub base_url: String,
+    pub api_key_env: Option<String>,
+    pub api_key: Option<String>,
+    pub max_ctx: Option<usize>,
+    pub thinking_toggle_mode: Option<ThinkingToggleMode>,
+    pub default_model: Option<String>,
+}
+
+impl fmt::Debug for UpstreamProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamProfile")
+            .field("alias", &self.alias)
+            .field("base_url", &self.base_url)
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("max_ctx", &self.max_ctx)
+            .field("thinking_toggle_mode", &self.thinking_toggle_mode)
+            .field("default_model", &self.default_model)
+            .finish()
+    }
+}
+
+impl UpstreamProfile {
+    /// Resolve the upstream API key in memory: explicit in-memory `api_key`,
+    /// then custom `api_key_env`, then `SFOLTIRE_UPSTREAM_<ALIAS_UPPER>_API_KEY`.
+    pub fn resolve_api_key(&self) -> Option<String> {
+        if let Some(ref key) = self.api_key {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some(ref env_name) = self.api_key_env {
+            let trimmed_name = env_name.trim();
+            if !trimmed_name.is_empty() && !is_forbidden_api_key_env(trimmed_name) {
+                if let Ok(val) = std::env::var(trimmed_name) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        let default_env = format!(
+            "SFOLTIRE_UPSTREAM_{}_API_KEY",
+            upstream_alias_env_key(&self.alias)
+        );
+        if let Ok(val) = std::env::var(&default_env) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
+
+    pub fn to_public(&self) -> UpstreamProfilePublic {
+        UpstreamProfilePublic {
+            alias: self.alias.clone(),
+            base_url: self.base_url.clone(),
+            max_ctx: self.max_ctx,
+            thinking_toggle_mode: self.thinking_toggle_mode.map(|m| m.as_str().to_string()),
+            default_model: self.default_model.clone(),
+            api_key_env: self.api_key_env.clone(),
+            has_api_key: self.resolve_api_key().is_some(),
+        }
+    }
+}
+
+/// Safe, non-secret projection of `UpstreamProfile` for HTTP APIs and
+/// `gateway_settings` persistence. Never contains raw API keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamProfilePublic {
+    pub alias: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ctx: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_toggle_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub has_api_key: bool,
+}
+
+/// Effective upstream target resolved for a single HTTP request.
+///
+/// `auth_header` is kept strictly in memory and redacted in `Debug`.
+#[derive(Clone)]
+pub struct ResolvedUpstream {
+    pub alias: String,
+    pub base_url: String,
+    pub max_ctx: Option<usize>,
+    pub thinking_mode: ThinkingToggleMode,
+    pub default_model: Option<String>,
+    pub auth_header: Option<String>,
+}
+
+impl fmt::Debug for ResolvedUpstream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedUpstream")
+            .field("alias", &self.alias)
+            .field("base_url", &self.base_url)
+            .field("max_ctx", &self.max_ctx)
+            .field("thinking_mode", &self.thinking_mode)
+            .field("default_model", &self.default_model)
+            .field(
+                "auth_header",
+                &self.auth_header.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl ResolvedUpstream {
+    pub fn default_from_config(cfg: &Config) -> Self {
+        let default_key = std::env::var("SFOLTIRE_UPSTREAM_DEFAULT_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            alias: "default".to_string(),
+            base_url: cfg.upstream_url.clone(),
+            max_ctx: cfg.upstream_max_ctx,
+            thinking_mode: cfg.thinking_mode(),
+            default_model: None,
+            auth_header: default_key.map(|k| format!("Bearer {k}")),
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.alias == "default"
+    }
+
+    pub fn chat_completions_url(&self) -> String {
+        format!("{}/chat/completions", self.base_url)
+    }
+
+    pub fn models_url(&self) -> String {
+        format!("{}/models", self.base_url)
+    }
+
+    pub fn upstream_root(&self) -> String {
+        self.base_url
+            .strip_suffix("/v1")
+            .unwrap_or(&self.base_url)
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    pub fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.auth_header {
+            Some(auth) => req.header(reqwest::header::AUTHORIZATION, auth),
+            None => req,
+        }
+    }
 }
 
 /// Runtime configuration, sourced from the environment only.
@@ -63,6 +335,9 @@ pub struct Config {
     /// Optional explicit upstream context ceiling override (`n_ctx` / `max_seq_len`).
     /// When `None`, the gateway probes the upstream (`/v1/model`, `/props`, `/v1/models`).
     pub upstream_max_ctx: Option<usize>,
+    /// Named secondary upstreams addressed via `/u/<alias>/v1` or `X-Sfoltire-Upstream`.
+    /// Alias `"default"` always resolves to `upstream_url`.
+    pub upstreams: BTreeMap<String, UpstreamProfile>,
     /// Optional dedicated OpenAI-compatible upstream URL (including `/v1`) for
     /// `count_semantic` map micro-batches (`SFOLTIRE_MAP_UPSTREAM`). When unset
     /// or equal to `upstream_url`, `count_semantic` runs strictly sequentially
@@ -178,6 +453,7 @@ impl Default for Config {
             thinking_toggle_mode: ThinkingToggleMode::Auto,
             upstream_url: "http://127.0.0.1:8080/v1".to_string(),
             upstream_max_ctx: None,
+            upstreams: BTreeMap::new(),
             map_upstream_url: None,
             map_model: None,
             embed_url: "http://127.0.0.1:8082/v1".to_string(),
@@ -267,6 +543,11 @@ impl Config {
             if !trimmed.is_empty() {
                 cfg.upstream_max_ctx = Some(parse_env("SFOLTIRE_UPSTREAM_MAX_CTX", trimmed)?);
             }
+        }
+        {
+            let env_pairs: Vec<(String, String)> = std::env::vars().collect();
+            let json_raw = std::env::var("SFOLTIRE_UPSTREAMS").ok();
+            cfg.upstreams = load_upstreams_from_env_pairs(json_raw.as_deref(), &env_pairs)?;
         }
         if let Ok(v) = std::env::var("SFOLTIRE_MAP_UPSTREAM") {
             let trimmed = v.trim();
@@ -471,19 +752,47 @@ impl Config {
         r
     }
 
-    /// Resolve `auto` from the upstream port; explicit modes pass through.
-    pub fn thinking_mode(&self) -> ThinkingToggleMode {
-        match self.thinking_toggle_mode {
-            ThinkingToggleMode::Auto => match reqwest::Url::parse(&self.upstream_url)
-                .ok()
-                .and_then(|url| url.port_or_known_default())
-            {
-                Some(11434) => ThinkingToggleMode::Ollama,
-                Some(1234) => ThinkingToggleMode::OpenAiEffort,
-                _ => ThinkingToggleMode::Tabby,
-            },
-            mode => mode,
+    /// Resolve `auto` from the given upstream URL; explicit modes pass through.
+    pub fn thinking_mode_for_url(
+        mode: ThinkingToggleMode,
+        upstream_url: &str,
+    ) -> ThinkingToggleMode {
+        match mode {
+            ThinkingToggleMode::Auto => {
+                let parsed = reqwest::Url::parse(upstream_url).ok();
+                let port = parsed.as_ref().and_then(|url| url.port_or_known_default());
+                let host = parsed
+                    .as_ref()
+                    .and_then(|url| url.host_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                match port {
+                    Some(11434) => ThinkingToggleMode::Ollama,
+                    Some(1234) => ThinkingToggleMode::OpenAiEffort,
+                    _ if host.contains("openai.com") || host.contains("openrouter.ai") => {
+                        ThinkingToggleMode::OpenAiEffort
+                    }
+                    _ if host.contains("deepseek.com") || host.contains("anthropic.com") => {
+                        ThinkingToggleMode::None
+                    }
+                    _ => ThinkingToggleMode::Tabby,
+                }
+            }
+            explicit => explicit,
         }
+    }
+
+    /// Resolve `auto` from the primary upstream URL; explicit modes pass through.
+    pub fn thinking_mode(&self) -> ThinkingToggleMode {
+        Self::thinking_mode_for_url(self.thinking_toggle_mode, &self.upstream_url)
+    }
+
+    /// Public, non-secret views of all configured named upstreams.
+    pub fn upstream_public_views(&self) -> Vec<UpstreamProfilePublic> {
+        self.upstreams
+            .values()
+            .map(UpstreamProfile::to_public)
+            .collect()
     }
 
     pub fn chat_completions_url(&self) -> String {
@@ -649,6 +958,227 @@ pub fn split_allowlist_paths(raw: &str) -> Vec<PathBuf> {
     out
 }
 
+#[derive(Debug, Deserialize)]
+struct RawUpstreamJson {
+    #[serde(default)]
+    alias: Option<String>,
+    base_url: String,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    max_ctx: Option<usize>,
+    #[serde(default)]
+    thinking_toggle_mode: Option<String>,
+    #[serde(default)]
+    default_model: Option<String>,
+}
+
+/// Parse named upstream profiles from `SFOLTIRE_UPSTREAMS` (JSON map or array)
+/// plus auto-discovered `SFOLTIRE_UPSTREAM_<ALIAS>_URL` (+ optional `_API_KEY`,
+/// `_MAX_CTX`, `_THINKING_MODE`, `_MODEL`) environment variables.
+pub fn load_upstreams_from_env_pairs(
+    json_raw: Option<&str>,
+    vars: &[(String, String)],
+) -> Result<BTreeMap<String, UpstreamProfile>, GatewayError> {
+    let env_map: BTreeMap<&str, &str> =
+        vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut profiles: BTreeMap<String, UpstreamProfile> = BTreeMap::new();
+
+    if let Some(raw) = json_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let val: Value = serde_json::from_str(raw)
+            .map_err(|e| GatewayError::Config(format!("SFOLTIRE_UPSTREAMS invalid JSON: {e}")))?;
+        let mut entries: Vec<(String, RawUpstreamJson)> = Vec::new();
+        match val {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let item: RawUpstreamJson = serde_json::from_value(v).map_err(|e| {
+                        GatewayError::Config(format!(
+                            "SFOLTIRE_UPSTREAMS[{k:?}] invalid profile: {e}"
+                        ))
+                    })?;
+                    let alias = item.alias.clone().unwrap_or(k);
+                    entries.push((alias, item));
+                }
+            }
+            Value::Array(arr) => {
+                for (idx, v) in arr.into_iter().enumerate() {
+                    let item: RawUpstreamJson = serde_json::from_value(v).map_err(|e| {
+                        GatewayError::Config(format!(
+                            "SFOLTIRE_UPSTREAMS[{idx}] invalid profile: {e}"
+                        ))
+                    })?;
+                    let alias = item.alias.clone().ok_or_else(|| {
+                        GatewayError::Config(format!(
+                            "SFOLTIRE_UPSTREAMS[{idx}] missing required field `alias`"
+                        ))
+                    })?;
+                    entries.push((alias, item));
+                }
+            }
+            _ => {
+                return Err(GatewayError::Config(
+                    "SFOLTIRE_UPSTREAMS must be a JSON object map or array".to_string(),
+                ));
+            }
+        }
+        for (raw_alias, item) in entries {
+            let alias = validate_upstream_alias(&raw_alias).map_err(|e| {
+                GatewayError::Config(format!("SFOLTIRE_UPSTREAMS alias {raw_alias:?}: {e}"))
+            })?;
+            if alias == "default" {
+                return Err(GatewayError::Config(
+                    "upstream alias 'default' is reserved for SFOLTIRE_UPSTREAM".to_string(),
+                ));
+            }
+            let base_url = item.base_url.trim();
+            if base_url.is_empty() {
+                return Err(GatewayError::Config(format!(
+                    "SFOLTIRE_UPSTREAMS[{alias:?}] base_url must not be empty"
+                )));
+            }
+            let thinking_toggle_mode = match item.thinking_toggle_mode.as_deref() {
+                Some(m) if !m.trim().is_empty() => {
+                    Some(ThinkingToggleMode::parse(m).ok_or_else(|| {
+                        GatewayError::Config(format!(
+                            "SFOLTIRE_UPSTREAMS[{alias:?}] invalid thinking_toggle_mode {m:?}"
+                        ))
+                    })?)
+                }
+                _ => None,
+            };
+            let api_key_env = item
+                .api_key_env
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(ref env_name) = api_key_env {
+                if is_forbidden_api_key_env(env_name) {
+                    return Err(GatewayError::Config(format!(
+                        "SFOLTIRE_UPSTREAMS[{alias:?}] api_key_env {env_name:?} is forbidden"
+                    )));
+                }
+            }
+            let mut api_key = item
+                .api_key
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if api_key.is_none() {
+                if let Some(ref env_name) = api_key_env {
+                    api_key = env_map
+                        .get(env_name.as_str())
+                        .map(|v| v.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+            }
+            profiles.insert(
+                alias.clone(),
+                UpstreamProfile {
+                    alias,
+                    base_url: normalize_v1_base_url(base_url),
+                    api_key_env,
+                    api_key,
+                    max_ctx: item.max_ctx.filter(|&c| c > 0),
+                    thinking_toggle_mode,
+                    default_model: item
+                        .default_model
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                },
+            );
+        }
+    }
+
+    // Map env_key -> existing alias (so `SFOLTIRE_UPSTREAM_MY_CLOUD_*` augments `my-cloud`).
+    let mut env_key_to_alias: BTreeMap<String, String> = profiles
+        .keys()
+        .map(|a| (upstream_alias_env_key(a), a.clone()))
+        .collect();
+
+    // Auto-discover `SFOLTIRE_UPSTREAM_<KEY>_URL`.
+    const PREFIX: &str = "SFOLTIRE_UPSTREAM_";
+    const URL_SUFFIX: &str = "_URL";
+    for (k, v) in vars {
+        if let Some(rest) = k.strip_prefix(PREFIX) {
+            if let Some(raw_key) = rest.strip_suffix(URL_SUFFIX) {
+                if raw_key.is_empty() || raw_key.eq_ignore_ascii_case("DEFAULT") {
+                    continue;
+                }
+                let trimmed_url = v.trim();
+                if trimmed_url.is_empty() {
+                    continue;
+                }
+                let env_key = raw_key.to_ascii_uppercase();
+                let alias = if let Some(existing) = env_key_to_alias.get(&env_key) {
+                    existing.clone()
+                } else {
+                    let a = validate_upstream_alias(raw_key)
+                        .map_err(|e| GatewayError::Config(format!("{k} alias {raw_key:?}: {e}")))?;
+                    env_key_to_alias.insert(env_key.clone(), a.clone());
+                    a
+                };
+                let entry = profiles
+                    .entry(alias.clone())
+                    .or_insert_with(|| UpstreamProfile {
+                        alias: alias.clone(),
+                        base_url: normalize_v1_base_url(trimmed_url),
+                        api_key_env: None,
+                        api_key: None,
+                        max_ctx: None,
+                        thinking_toggle_mode: None,
+                        default_model: None,
+                    });
+                entry.base_url = normalize_v1_base_url(trimmed_url);
+            }
+        }
+    }
+
+    // Apply per-alias env overrides (`_API_KEY`, `_MAX_CTX`, `_THINKING_MODE`, `_MODEL`).
+    for profile in profiles.values_mut() {
+        let env_key = upstream_alias_env_key(&profile.alias);
+        let key_var = format!("{PREFIX}{env_key}_API_KEY");
+        if let Some(val) = env_map
+            .get(key_var.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            profile.api_key = Some(val.to_string());
+        }
+        let ctx_var = format!("{PREFIX}{env_key}_MAX_CTX");
+        if let Some(val) = env_map
+            .get(ctx_var.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let parsed: usize = parse_env(&ctx_var, val)?;
+            profile.max_ctx = (parsed > 0).then_some(parsed);
+        }
+        let mode_var = format!("{PREFIX}{env_key}_THINKING_MODE");
+        if let Some(val) = env_map
+            .get(mode_var.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            profile.thinking_toggle_mode =
+                Some(ThinkingToggleMode::parse(val).ok_or_else(|| {
+                    GatewayError::Config(format!(
+                    "{mode_var}={val:?}: expected auto|tabby|llamacpp|openai_effort|ollama|none"
+                ))
+                })?);
+        }
+        let model_var = format!("{PREFIX}{env_key}_MODEL");
+        if let Some(val) = env_map
+            .get(model_var.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            profile.default_model = Some(val.to_string());
+        }
+    }
+
+    Ok(profiles)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,5 +1227,98 @@ mod tests {
             "http://127.0.0.1:11434/v1"
         ));
         assert!(!same_host_port("not a url", "http://127.0.0.1:11434/v1"));
+    }
+
+    #[test]
+    fn upstream_alias_validation_normalizes_and_rejects_traversal() {
+        assert_eq!(
+            validate_upstream_alias("DeepSeek-V3").unwrap(),
+            "deepseek-v3"
+        );
+        assert_eq!(validate_upstream_alias("my.cloud_1").unwrap(), "my.cloud_1");
+        assert!(validate_upstream_alias("").is_err());
+        assert!(validate_upstream_alias(".").is_err());
+        assert!(validate_upstream_alias("..").is_err());
+        assert!(validate_upstream_alias("a..b").is_err());
+        assert!(validate_upstream_alias("foo/bar").is_err());
+        assert!(validate_upstream_alias("foo%2fbar").is_err());
+        assert!(validate_upstream_alias(&"a".repeat(65)).is_err());
+        assert_eq!(upstream_alias_env_key("my-cloud.v1"), "MY_CLOUD_V1");
+    }
+
+    #[test]
+    fn load_upstreams_supports_json_map_array_and_env_autodiscovery_and_redacts_debug() {
+        let json_map = r#"{
+            "ollama": {"base_url": "http://127.0.0.1:11434", "max_ctx": 32768},
+            "my-cloud": {"base_url": "https://api.deepseek.com/v1", "api_key_env": "CUSTOM_DS_KEY"}
+        }"#;
+        let vars = vec![
+            (
+                "CUSTOM_DS_KEY".to_string(),
+                "sk-custom-secret-1".to_string(),
+            ),
+            (
+                "SFOLTIRE_UPSTREAM_OPENROUTER_URL".to_string(),
+                "https://openrouter.ai/api/v1".to_string(),
+            ),
+            (
+                "SFOLTIRE_UPSTREAM_OPENROUTER_API_KEY".to_string(),
+                "sk-or-secret-2".to_string(),
+            ),
+            (
+                "SFOLTIRE_UPSTREAM_OPENROUTER_MAX_CTX".to_string(),
+                "128000".to_string(),
+            ),
+            (
+                "SFOLTIRE_UPSTREAM_OPENROUTER_THINKING_MODE".to_string(),
+                "openai_effort".to_string(),
+            ),
+            (
+                "SFOLTIRE_UPSTREAM_OPENROUTER_MODEL".to_string(),
+                "anthropic/claude-sonnet-4".to_string(),
+            ),
+            (
+                "SFOLTIRE_UPSTREAM_MY_CLOUD_MAX_CTX".to_string(),
+                "65536".to_string(),
+            ),
+        ];
+        let map = load_upstreams_from_env_pairs(Some(json_map), &vars).unwrap();
+        assert_eq!(map.len(), 3);
+        assert_eq!(map["ollama"].base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(map["ollama"].max_ctx, Some(32768));
+        assert_eq!(map["my-cloud"].max_ctx, Some(65536));
+        assert_eq!(
+            map["my-cloud"].resolve_api_key().as_deref(),
+            Some("sk-custom-secret-1")
+        );
+        assert_eq!(map["openrouter"].base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(
+            map["openrouter"].resolve_api_key().as_deref(),
+            Some("sk-or-secret-2")
+        );
+        assert_eq!(
+            map["openrouter"].thinking_toggle_mode,
+            Some(ThinkingToggleMode::OpenAiEffort)
+        );
+        assert_eq!(
+            map["openrouter"].default_model.as_deref(),
+            Some("anthropic/claude-sonnet-4")
+        );
+
+        // Debug and public view must never leak the raw secret.
+        let dbg = format!("{:?}", map["openrouter"]);
+        assert!(!dbg.contains("sk-or-secret-2"));
+        assert!(dbg.contains("[REDACTED]"));
+        let pub_json = serde_json::to_string(&map["openrouter"].to_public()).unwrap();
+        assert!(!pub_json.contains("sk-or-secret-2"));
+        assert!(pub_json.contains(r#""has_api_key":true"#));
+
+        // Array format + reserved "default" rejection.
+        let arr_json = r#"[{"alias":"vllm","base_url":"http://127.0.0.1:8000"}]"#;
+        let arr_map = load_upstreams_from_env_pairs(Some(arr_json), &[]).unwrap();
+        assert_eq!(arr_map["vllm"].base_url, "http://127.0.0.1:8000/v1");
+
+        let bad_default = r#"{"default":{"base_url":"http://127.0.0.1:9999"}}"#;
+        assert!(load_upstreams_from_env_pairs(Some(bad_default), &[]).is_err());
     }
 }

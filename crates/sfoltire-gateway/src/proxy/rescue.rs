@@ -11,6 +11,7 @@
 
 use serde_json::{json, Value};
 
+use crate::config::ResolvedUpstream;
 use crate::error::GatewayError;
 use crate::Gateway;
 
@@ -39,8 +40,19 @@ pub fn blank_length_reasoning(data: &Value) -> Option<&str> {
     (!reasoning.trim().is_empty()).then_some(reasoning)
 }
 
-/// Repair `data` in place. Returns `true` when content was recovered.
+/// Repair `data` in place using the default upstream. Returns `true` when content was recovered.
 pub async fn rescue_blank_length(gw: &Gateway, body: &Value, data: &mut Value) -> bool {
+    let default_upstream = ResolvedUpstream::default_from_config(&gw.config());
+    rescue_blank_length_for_upstream(gw, &default_upstream, body, data).await
+}
+
+/// Repair `data` in place against a specific resolved upstream. Returns `true` when content was recovered.
+pub async fn rescue_blank_length_for_upstream(
+    gw: &Gateway,
+    upstream: &ResolvedUpstream,
+    body: &Value,
+    data: &mut Value,
+) -> bool {
     let Some(partial) = blank_length_reasoning(data) else {
         return false;
     };
@@ -51,7 +63,7 @@ pub async fn rescue_blank_length(gw: &Gateway, body: &Value, data: &mut Value) -
         .unwrap_or("")
         .to_string();
 
-    let plan = match plan_from_reasoning(gw, &model, &partial).await {
+    let plan = match plan_from_reasoning(gw, upstream, &model, &partial).await {
         Ok(plan) if !plan.is_empty() => plan,
         Ok(_) => return false,
         Err(error) => {
@@ -63,8 +75,8 @@ pub async fn rescue_blank_length(gw: &Gateway, body: &Value, data: &mut Value) -
 
     // Tier 1 (TabbyAPI) and tier 2 (llama.cpp): rebuild the prompt prefix with
     // whichever tokenizer the server exposes, then prefill a completion.
-    let recovered = match prompt_prefix(gw, &messages).await {
-        Ok(prefix) => completion_prefill(gw, &model, &prefix, &plan).await,
+    let recovered = match prompt_prefix(gw, upstream, &messages).await {
+        Ok(prefix) => completion_prefill(gw, upstream, &model, &prefix, &plan).await,
         Err(error) => {
             tracing::debug!(%error, "length rescue: no tokenizer endpoint, using chat");
             None
@@ -75,7 +87,7 @@ pub async fn rescue_blank_length(gw: &Gateway, body: &Value, data: &mut Value) -
     // other OpenAI-compatible server get rescue without tokenizer endpoints.
     let recovered = match recovered {
         Some(text) => Some(text),
-        None => chat_fallback(gw, &model, &messages, &plan).await,
+        None => chat_fallback(gw, upstream, &model, &messages, &plan).await,
     };
     let Some((text, extra_tokens)) = recovered else {
         return false;
@@ -109,15 +121,15 @@ fn install_recovered(data: &mut Value, text: &str, extra_tokens: i64) {
 /// Prefill a `/completions` request from the rebuilt prefix plus the plan.
 async fn completion_prefill(
     gw: &Gateway,
+    upstream: &ResolvedUpstream,
     model: &str,
     prefix: &str,
     plan: &str,
 ) -> Option<(String, i64)> {
     let cfg = gw.config();
     let prompt = format!("{prefix}{plan}\n\n");
-    let response = gw
-        .http
-        .post(format!("{}/completions", cfg.upstream_url))
+    let response = upstream
+        .apply_auth(gw.http.post(format!("{}/completions", upstream.base_url)))
         .json(&json!({
             "model": model,
             "prompt": prompt,
@@ -155,6 +167,7 @@ async fn completion_prefill(
 /// Studio, vLLM without `/tokenize`): a normal chat turn that carries the plan.
 async fn chat_fallback(
     gw: &Gateway,
+    upstream: &ResolvedUpstream,
     model: &str,
     messages: &Value,
     plan: &str,
@@ -177,10 +190,9 @@ async fn chat_fallback(
         "temperature": 0.4,
         "top_p": 0.9,
     });
-    crate::proxy::thinking::apply_thinking_off(&cfg, &mut body);
-    let response = gw
-        .http
-        .post(cfg.chat_completions_url())
+    crate::proxy::thinking::apply_thinking_off_mode(upstream.thinking_mode, &mut body);
+    let response = upstream
+        .apply_auth(gw.http.post(upstream.chat_completions_url()))
         .json(&body)
         .send()
         .await
@@ -209,8 +221,13 @@ async fn chat_fallback(
 /// Compress partial reasoning for streaming `length_rescue`, falling back to
 /// the trailing tail of `partial` if upstream summarization fails so the client
 /// still receives a continuation answer.
-pub async fn compress_reasoning_for_stream(gw: &Gateway, model: &str, partial: &str) -> String {
-    match plan_from_reasoning(gw, model, partial).await {
+pub async fn compress_reasoning_for_stream(
+    gw: &Gateway,
+    upstream: &ResolvedUpstream,
+    model: &str,
+    partial: &str,
+) -> String {
+    match plan_from_reasoning(gw, upstream, model, partial).await {
         Ok(plan) if !plan.trim().is_empty() => plan,
         _ => {
             let total = partial.chars().count();
@@ -223,6 +240,7 @@ pub async fn compress_reasoning_for_stream(gw: &Gateway, model: &str, partial: &
 
 async fn plan_from_reasoning(
     gw: &Gateway,
+    upstream: &ResolvedUpstream,
     model: &str,
     partial: &str,
 ) -> Result<String, GatewayError> {
@@ -239,11 +257,9 @@ async fn plan_from_reasoning(
         "max_tokens": 160,
         "temperature": 0.2,
     });
-    let cfg = gw.config();
-    crate::proxy::thinking::apply_thinking_off(&cfg, &mut body);
-    let response = gw
-        .http
-        .post(cfg.chat_completions_url())
+    crate::proxy::thinking::apply_thinking_off_mode(upstream.thinking_mode, &mut body);
+    let response = upstream
+        .apply_auth(gw.http.post(upstream.chat_completions_url()))
         .json(&body)
         .send()
         .await?;
@@ -268,18 +284,24 @@ async fn plan_from_reasoning(
 /// tier 2 is llama.cpp (`/tokenize` + `/detokenize` at the server root,
 /// `content` field). Both round-trip the messages through the tokenizer so the
 /// prefill matches the model's byte-level handling.
-async fn prompt_prefix(gw: &Gateway, messages: &Value) -> Result<String, GatewayError> {
-    if let Ok(prefix) = tabby_prefix(gw, messages).await {
+async fn prompt_prefix(
+    gw: &Gateway,
+    upstream: &ResolvedUpstream,
+    messages: &Value,
+) -> Result<String, GatewayError> {
+    if let Ok(prefix) = tabby_prefix(gw, upstream, messages).await {
         return Ok(prefix);
     }
-    llama_prefix(gw, messages).await
+    llama_prefix(gw, upstream, messages).await
 }
 
-async fn tabby_prefix(gw: &Gateway, messages: &Value) -> Result<String, GatewayError> {
-    let cfg = gw.config();
-    let encoded = gw
-        .http
-        .post(format!("{}/token/encode", cfg.upstream_url))
+async fn tabby_prefix(
+    gw: &Gateway,
+    upstream: &ResolvedUpstream,
+    messages: &Value,
+) -> Result<String, GatewayError> {
+    let encoded = upstream
+        .apply_auth(gw.http.post(format!("{}/token/encode", upstream.base_url)))
         .json(&json!({
             "text": messages,
             "add_bos_token": true,
@@ -302,9 +324,8 @@ async fn tabby_prefix(gw: &Gateway, messages: &Value) -> Result<String, GatewayE
             status: 200,
             body: "token/encode response has no tokens".to_string(),
         })?;
-    let decoded = gw
-        .http
-        .post(format!("{}/token/decode", cfg.upstream_url))
+    let decoded = upstream
+        .apply_auth(gw.http.post(format!("{}/token/decode", upstream.base_url)))
         .json(&json!({ "tokens": tokens, "decode_special_tokens": true }))
         .send()
         .await?;
@@ -324,14 +345,17 @@ async fn tabby_prefix(gw: &Gateway, messages: &Value) -> Result<String, GatewayE
     Ok(ensure_assistant_header(text))
 }
 
-async fn llama_prefix(gw: &Gateway, messages: &Value) -> Result<String, GatewayError> {
-    let root = gw.config().upstream_root();
+async fn llama_prefix(
+    gw: &Gateway,
+    upstream: &ResolvedUpstream,
+    messages: &Value,
+) -> Result<String, GatewayError> {
+    let root = upstream.upstream_root();
     // `/tokenize` takes a plain string, not a message array: apply the model's
     // chat template first, then round-trip that exact prompt through the
     // tokenizer so the prefill matches the server's byte-level handling.
-    let templated = gw
-        .http
-        .post(format!("{root}/apply-template"))
+    let templated = upstream
+        .apply_auth(gw.http.post(format!("{root}/apply-template")))
         .json(&json!({ "messages": messages }))
         .send()
         .await?;
@@ -354,9 +378,8 @@ async fn llama_prefix(gw: &Gateway, messages: &Value) -> Result<String, GatewayE
             body: "/apply-template response has no prompt".to_string(),
         });
     }
-    let encoded = gw
-        .http
-        .post(format!("{root}/tokenize"))
+    let encoded = upstream
+        .apply_auth(gw.http.post(format!("{root}/tokenize")))
         .json(&json!({ "content": prompt, "add_special": true }))
         .send()
         .await?;
@@ -375,9 +398,8 @@ async fn llama_prefix(gw: &Gateway, messages: &Value) -> Result<String, GatewayE
             status: 200,
             body: "/tokenize response has no tokens".to_string(),
         })?;
-    let decoded = gw
-        .http
-        .post(format!("{root}/detokenize"))
+    let decoded = upstream
+        .apply_auth(gw.http.post(format!("{root}/detokenize")))
         .json(&json!({ "tokens": tokens }))
         .send()
         .await?;

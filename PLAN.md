@@ -116,7 +116,7 @@
 
 ## Hito 3 — Multi-Upstream, MCP Streamable HTTP, `Truth Ledger v2` (Adjudicación Multi-IA) y Traductores de Protocolo (Commits 14–18)
 
-15. - [ ] **Commit 14** — **Multi-Upstream Routing (`/u/<alias>/v1` composable con `/p/<slug>/v1`) y Passthrough Cloud/Local**
+15. - [x] **Commit 14** — **Multi-Upstream Routing (`/u/<alias>/v1` composable con `/p/<slug>/v1`) y Passthrough Cloud/Local**
     - Tabla de upstreams nombrados (`SFOLTIRE_UPSTREAMS` / settings JSON) + ruteo composable `/u/<alias>/v1`, `/p/<slug>/u/<alias>/v1` y header `X-Sfoltire-Upstream: <alias>` para operar modelos locales (`Qwen4`, `Gemma 4`, `Ollama`) y APIs cloud (`DeepSeek`, `OpenRouter`, `OpenAI`, `Anthropic`) en paralelo sobre la misma base PostgreSQL.
     - Passthrough seguro de `Authorization` / `SFOLTIRE_UPSTREAM_<ALIAS>_API_KEY` (jamás persistido en `messages`, `sessions` ni logs) y aislamiento de telemetría de sesión (`EpochPolicy`, `last_prompt_tokens`, `last_cached_tokens`) al cambiar `(upstream_alias, model)`.
 

@@ -381,6 +381,8 @@ async fn fetch_candidate_chunks(
         ));
     }
 
+    let mut candidates = dedup_nested_ast_candidates(candidates);
+
     candidates.sort_by(|a, b| {
         b.0.csls_score
             .total_cmp(&a.0.csls_score)
@@ -389,6 +391,36 @@ async fn fetch_candidate_chunks(
     });
 
     Ok(candidates.into_iter().map(|(c, _)| c).collect())
+}
+
+/// Drop redundant outer AST container chunks (e.g. `impl Foo`, `class Bar`,
+/// `mod tests`) when a more specific nested candidate span from a distinct
+/// `mem_id` on the same non-empty `path` already passed `tau_low`.
+fn dedup_nested_ast_candidates(
+    candidates: Vec<(PreparedCandidate, i16)>,
+) -> Vec<(PreparedCandidate, i16)> {
+    let keep: Vec<bool> = (0..candidates.len())
+        .map(|i| {
+            let a = &candidates[i].0;
+            if a.path.is_empty() {
+                return true;
+            }
+            let is_redundant_container = candidates.iter().enumerate().any(|(j, (b, _))| {
+                if i == j || b.path != a.path || b.mem_id == a.mem_id {
+                    return false;
+                }
+                let covers = a.line_start <= b.line_start && a.line_end >= b.line_end;
+                let strictly_wider = a.line_start < b.line_start || a.line_end > b.line_end;
+                covers && strictly_wider
+            });
+            !is_redundant_container
+        })
+        .collect();
+    candidates
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(c, k)| k.then_some(c))
+        .collect()
 }
 
 async fn lookup_semantic_cache(

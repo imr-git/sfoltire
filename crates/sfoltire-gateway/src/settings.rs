@@ -7,7 +7,10 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::{normalize_v1_base_url, Config};
+use crate::config::{
+    normalize_v1_base_url, same_origin, validate_settings_api_key_env, validate_upstream_alias,
+    Config, ThinkingToggleMode, UpstreamProfile,
+};
 use crate::db::store;
 use crate::error::GatewayError;
 use crate::Gateway;
@@ -73,6 +76,26 @@ pub struct SettingsPatch {
     pub max_video_tokens: Option<usize>,
     #[serde(default)]
     pub max_image_edge: Option<u32>,
+    /// Named upstream profiles (non-secret fields only; raw API keys are never accepted or persisted).
+    #[serde(default)]
+    pub upstreams: Option<Vec<UpstreamProfilePatch>>,
+}
+
+/// Non-secret upstream profile entry accepted by `POST /v1/settings` and stored
+/// in `gateway_settings`. Intentionally omits `api_key` so secrets are never
+/// written to PostgreSQL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamProfilePatch {
+    pub alias: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ctx: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_toggle_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
 }
 
 impl SettingsPatch {
@@ -186,6 +209,105 @@ impl SettingsPatch {
         if let Some(mie) = self.max_image_edge {
             cfg.max_image_edge = if mie == 0 { 0 } else { mie.clamp(256, 4096) };
         }
+        if let Some(list) = &self.upstreams {
+            let mut next_map = std::collections::BTreeMap::new();
+            for item in list {
+                let Ok(alias) = validate_upstream_alias(&item.alias) else {
+                    continue;
+                };
+                if alias == "default" {
+                    continue;
+                }
+                let trimmed_url = item.base_url.trim();
+                if trimmed_url.is_empty() {
+                    continue;
+                }
+                let next_base_url = normalize_v1_base_url(trimmed_url);
+                let next_api_key_env = item
+                    .api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .filter(|s| validate_settings_api_key_env(s).is_ok())
+                    .map(str::to_string);
+                // Preserve an in-memory API key only when neither the target
+                // origin nor `api_key_env` changed (prevents redirecting a
+                // provider's key to a different host or shadowing a new env var).
+                let existing_key = cfg.upstreams.get(&alias).and_then(|prev| {
+                    if same_origin(&prev.base_url, &next_base_url)
+                        && prev.api_key_env == next_api_key_env
+                    {
+                        prev.api_key.clone()
+                    } else {
+                        None
+                    }
+                });
+                let thinking_toggle_mode = item
+                    .thinking_toggle_mode
+                    .as_deref()
+                    .and_then(ThinkingToggleMode::parse);
+                next_map.insert(
+                    alias.clone(),
+                    UpstreamProfile {
+                        alias,
+                        base_url: next_base_url,
+                        api_key_env: next_api_key_env,
+                        api_key: existing_key,
+                        max_ctx: item.max_ctx.filter(|&c| c > 0),
+                        thinking_toggle_mode,
+                        default_model: item
+                            .default_model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    },
+                );
+            }
+            cfg.upstreams = next_map;
+        }
+    }
+
+    pub fn validate_upstreams(&self) -> Result<(), GatewayError> {
+        let Some(list) = &self.upstreams else {
+            return Ok(());
+        };
+        let mut seen = std::collections::HashSet::with_capacity(list.len());
+        for item in list {
+            let alias = validate_upstream_alias(&item.alias).map_err(|e| {
+                GatewayError::bad_request(format!("upstream alias {:?}: {e}", item.alias))
+            })?;
+            if alias == "default" {
+                return Err(GatewayError::bad_request(
+                    "upstream alias 'default' is reserved for upstream_url",
+                ));
+            }
+            if !seen.insert(alias.clone()) {
+                return Err(GatewayError::bad_request(format!(
+                    "duplicate upstream alias '{alias}'"
+                )));
+            }
+            if item.base_url.trim().is_empty() {
+                return Err(GatewayError::bad_request(format!(
+                    "upstream '{alias}' base_url must not be empty"
+                )));
+            }
+            if let Some(ref mode) = item.thinking_toggle_mode {
+                if !mode.trim().is_empty() && ThinkingToggleMode::parse(mode).is_none() {
+                    return Err(GatewayError::bad_request(format!(
+                        "upstream '{alias}' invalid thinking_toggle_mode {mode:?}"
+                    )));
+                }
+            }
+            if let Some(ref env_name) = item.api_key_env {
+                if !env_name.trim().is_empty() {
+                    validate_settings_api_key_env(env_name).map_err(|e| {
+                        GatewayError::bad_request(format!("upstream '{alias}' {e}"))
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -269,6 +391,7 @@ pub fn view_from_config(cfg: &Config, detected_max_ctx: Option<usize>) -> Value 
         "keep_recent_visuals": cfg.keep_recent_visuals,
         "max_video_tokens": cfg.max_video_tokens,
         "max_image_edge": cfg.max_image_edge,
+        "upstreams": cfg.upstream_public_views(),
     })
 }
 
@@ -288,6 +411,7 @@ pub fn validate_hysteresis(cfg: &Config) -> Result<(), GatewayError> {
 }
 
 pub async fn persist_and_apply(gw: &Gateway, patch: SettingsPatch) -> Result<Config, GatewayError> {
+    patch.validate_upstreams()?;
     let mut merged = store::load_gateway_settings(&gw.pool)
         .await
         .ok()

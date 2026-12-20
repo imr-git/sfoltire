@@ -32,11 +32,14 @@ use uuid::Uuid;
 
 use sfoltire_core::{strip_hanzi, LexicalLoop, SemanticLoop};
 
+use sha2::{Digest, Sha256};
+
+use crate::config::{validate_upstream_alias, Config, ResolvedUpstream, ThinkingToggleMode};
 use crate::db::introspect;
 use crate::db::models::{NewFact, TruthAnswer};
 use crate::error::GatewayError;
 use crate::proxy::loop_break::{distill, ReasoningTracker};
-use crate::proxy::rescue::rescue_blank_length;
+use crate::proxy::rescue::rescue_blank_length_for_upstream;
 use crate::proxy::sse::SseTelemetry;
 use crate::service::{SearchRequest, UsageReport};
 use crate::web;
@@ -44,6 +47,9 @@ use crate::Gateway;
 
 #[derive(Debug, Clone)]
 pub struct ScopedProject(pub String);
+
+#[derive(Debug, Clone)]
+pub struct ScopedUpstream(pub String);
 
 /// Validate a project slug carried in `/p/<slug>/v1/...` or `X-Sfoltire-Project`.
 /// Operates on raw bytes before percent-decoding so `%2e%2e`, `%2f`, `*`, etc.
@@ -77,33 +83,77 @@ fn bad_project_route_response(message: &str) -> Response {
         .into_response()
 }
 
-/// Pre-routing middleware that rewrites `/p/<slug>/v1...` to `/v1...` and stores
-/// the validated `<slug>` in request extensions (`ScopedProject`).
+/// Pre-routing middleware that parses composable `/p/<slug>` and `/u/<alias>`
+/// prefixes in any order before `/v1...` (without duplicating segments),
+/// rewrites the internal URI to `/v1...` preserving the query string, and
+/// stores `ScopedProject` / `ScopedUpstream` in request extensions.
 ///
 /// Wrapped *outside* the inner `Router` via `tower_layer::Layer::layer` because
 /// `Router::layer` runs after route matching in Axum 0.8.
 async fn rewrite_project_prefix(mut request: Request, next: Next) -> Response {
     let raw_path = request.uri().path();
-    if raw_path != "/p" && !raw_path.starts_with("/p/") {
+    let starts_scoped = raw_path == "/p"
+        || raw_path.starts_with("/p/")
+        || raw_path == "/u"
+        || raw_path.starts_with("/u/");
+    if !starts_scoped {
         return next.run(request).await;
     }
-    if raw_path == "/p" {
-        return bad_project_route_response("expected /p/<project>/v1/...");
+
+    let mut remaining = raw_path;
+    let mut scoped_project: Option<String> = None;
+    let mut scoped_upstream: Option<String> = None;
+
+    loop {
+        if remaining == "/p" || remaining.starts_with("/p/") {
+            if scoped_project.is_some() {
+                return bad_project_route_response("duplicate /p/<project> prefix");
+            }
+            if remaining == "/p" {
+                return bad_project_route_response("expected /p/<project>/v1/...");
+            }
+            let after_p = &remaining["/p/".len()..];
+            let Some((raw_slug, tail)) = after_p.split_once('/') else {
+                return bad_project_route_response("expected /p/<project>/v1/...");
+            };
+            if let Err(reason) = validate_project_slug(raw_slug) {
+                return bad_project_route_response(reason);
+            }
+            scoped_project = Some(raw_slug.to_string());
+            remaining = &remaining["/p/".len() + raw_slug.len()..];
+            let _ = tail;
+        } else if remaining == "/u" || remaining.starts_with("/u/") {
+            if scoped_upstream.is_some() {
+                return bad_project_route_response("duplicate /u/<alias> prefix");
+            }
+            if remaining == "/u" {
+                return bad_project_route_response("expected /u/<alias>/v1/...");
+            }
+            let after_u = &remaining["/u/".len()..];
+            let Some((raw_alias, tail)) = after_u.split_once('/') else {
+                return bad_project_route_response("expected /u/<alias>/v1/...");
+            };
+            let normalized = match validate_upstream_alias(raw_alias) {
+                Ok(a) => a,
+                Err(reason) => return bad_project_route_response(reason),
+            };
+            scoped_upstream = Some(normalized);
+            remaining = &remaining["/u/".len() + raw_alias.len()..];
+            let _ = tail;
+        } else {
+            break;
+        }
     }
-    let after_p = &raw_path["/p/".len()..];
-    let Some((raw_slug, tail)) = after_p.split_once('/') else {
-        return bad_project_route_response("expected /p/<project>/v1/...");
-    };
-    if let Err(reason) = validate_project_slug(raw_slug) {
-        return bad_project_route_response(reason);
+
+    if remaining != "/v1" && !remaining.starts_with("/v1/") {
+        return bad_project_route_response(
+            "scoped routes must target /p/<project>/v1/..., /u/<alias>/v1/..., or both",
+        );
     }
-    let rest = format!("/{tail}");
-    if rest != "/v1" && !rest.starts_with("/v1/") {
-        return bad_project_route_response("project-scoped routes must target /p/<project>/v1/...");
-    }
+
     let new_path_and_query = match request.uri().query() {
-        Some(q) => format!("{rest}?{q}"),
-        None => rest,
+        Some(q) => format!("{remaining}?{q}"),
+        None => remaining.to_string(),
     };
     let Ok(paq) = PathAndQuery::from_maybe_shared(new_path_and_query) else {
         return bad_project_route_response("invalid rewritten request URI");
@@ -113,9 +163,13 @@ async fn rewrite_project_prefix(mut request: Request, next: Next) -> Response {
     let Ok(new_uri) = Uri::from_parts(parts) else {
         return bad_project_route_response("invalid rewritten request URI");
     };
-    let slug = raw_slug.to_string();
     *request.uri_mut() = new_uri;
-    request.extensions_mut().insert(ScopedProject(slug));
+    if let Some(slug) = scoped_project {
+        request.extensions_mut().insert(ScopedProject(slug));
+    }
+    if let Some(alias) = scoped_upstream {
+        request.extensions_mut().insert(ScopedUpstream(alias));
+    }
     next.run(request).await
 }
 
@@ -131,6 +185,123 @@ fn explicit_route_project(
         return Ok(Some(slug.clone()));
     }
     Ok(None)
+}
+
+fn explicit_route_upstream(
+    headers: &HeaderMap,
+    scoped: Option<&Extension<ScopedUpstream>>,
+) -> Result<Option<String>, GatewayError> {
+    let from_path = scoped.map(|Extension(ScopedUpstream(a))| a.clone());
+    let from_header = match header(headers, "x-sfoltire-upstream") {
+        Some(h) => Some(validate_upstream_alias(&h).map_err(GatewayError::bad_request)?),
+        None => None,
+    };
+    match (from_path, from_header) {
+        (Some(p), Some(h)) if p != h => Err(GatewayError::bad_request(format!(
+            "conflicting upstream alias between URL prefix /u/{p} and X-Sfoltire-Upstream: {h}"
+        ))),
+        (Some(p), _) => Ok(Some(p)),
+        (None, Some(h)) => Ok(Some(h)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Resolve the target upstream for a request and compute its outbound
+/// `Authorization` header strictly in memory (never persisted or logged).
+///
+/// Security invariant: `SFOLTIRE_API_TOKEN` is NEVER forwarded to any upstream.
+fn resolve_upstream(
+    cfg: &Config,
+    requested_alias: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<ResolvedUpstream, GatewayError> {
+    let alias = requested_alias.unwrap_or("default");
+    let (base_url, max_ctx, thinking_mode, default_model, profile_api_key) = if alias == "default" {
+        let default_key = std::env::var("SFOLTIRE_UPSTREAM_DEFAULT_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        (
+            cfg.upstream_url.clone(),
+            cfg.upstream_max_ctx,
+            cfg.thinking_mode(),
+            None,
+            default_key,
+        )
+    } else if let Some(profile) = cfg.upstreams.get(alias) {
+        let mode = Config::thinking_mode_for_url(
+            profile
+                .thinking_toggle_mode
+                .unwrap_or(ThinkingToggleMode::Auto),
+            &profile.base_url,
+        );
+        (
+            profile.base_url.clone(),
+            profile.max_ctx,
+            mode,
+            profile.default_model.clone(),
+            profile.resolve_api_key(),
+        )
+    } else {
+        let mut available = vec!["default".to_string()];
+        available.extend(cfg.upstreams.keys().cloned());
+        return Err(GatewayError::NotFound(format!(
+            "unknown upstream alias '{alias}' (available: {})",
+            available.join(", ")
+        )));
+    };
+
+    let auth_header = if let Some(key) = profile_api_key {
+        Some(format!("Bearer {key}"))
+    } else if let Some(upstream_auth) = header(headers, "x-upstream-authorization") {
+        if upstream_auth.contains(' ') {
+            Some(upstream_auth)
+        } else {
+            Some(format!("Bearer {upstream_auth}"))
+        }
+    } else if cfg.api_token.is_none() {
+        header(headers, "authorization")
+            .filter(|v| v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer "))
+    } else {
+        // Gateway bearer token protects sfoltire itself; never forward it upstream.
+        None
+    };
+
+    Ok(ResolvedUpstream {
+        alias: alias.to_string(),
+        base_url,
+        max_ctx,
+        thinking_mode,
+        default_model,
+        auth_header,
+    })
+}
+
+/// Deterministically derive an isolated session UUID when a client reuses the
+/// same `x-session-id` / `x-sfoltire-session` across a non-default upstream.
+fn derive_upstream_session_id(client_id: Uuid, upstream_alias: &str) -> Uuid {
+    if upstream_alias == "default" {
+        return client_id;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"sfoltire:upstream-session:");
+    hasher.update(client_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(upstream_alias.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+fn qualify_session_model(upstream_alias: &str, model: &str) -> String {
+    if upstream_alias == "default" {
+        model.to_string()
+    } else {
+        format!("{upstream_alias}/{model}")
+    }
 }
 
 pub fn router(gateway: Gateway) -> Router {
@@ -604,7 +775,7 @@ const UPSTREAM_MODEL_TTL: Duration = Duration::from_secs(60);
 
 async fn cached_upstream_model(gw: &Gateway) -> Option<String> {
     if let Ok(guard) = gw.upstream_model_cache.lock() {
-        if let Some((at, value)) = guard.as_ref() {
+        if let Some((at, value)) = guard.get("default") {
             if at.elapsed() < UPSTREAM_MODEL_TTL {
                 return value.clone();
             }
@@ -612,7 +783,7 @@ async fn cached_upstream_model(gw: &Gateway) -> Option<String> {
     }
     let value = fetch_upstream_model(gw).await;
     if let Ok(mut guard) = gw.upstream_model_cache.lock() {
-        *guard = Some((Instant::now(), value.clone()));
+        guard.insert("default".to_string(), (Instant::now(), value.clone()));
     }
     value
 }
@@ -780,10 +951,16 @@ async fn search_diagnostics(gw: &Gateway) -> (bool, Value) {
     }
 }
 
-async fn list_models(State(gw): State<Gateway>) -> Result<Response, GatewayError> {
-    let response = gw
-        .http
-        .get(format!("{}/models", gw.config().upstream_url))
+async fn list_models(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped_upstream: Option<Extension<ScopedUpstream>>,
+) -> Result<Response, GatewayError> {
+    let cfg = gw.config();
+    let explicit_upstream = explicit_route_upstream(&headers, scoped_upstream.as_ref())?;
+    let upstream = resolve_upstream(&cfg, explicit_upstream.as_deref(), &headers)?;
+    let response = upstream
+        .apply_auth(gw.http.get(upstream.models_url()))
         .send()
         .await?;
     forward_json(response).await
@@ -1168,6 +1345,8 @@ async fn runtime_info(State(gw): State<Gateway>) -> Response {
         "in_docker": in_docker,
         "gateway_url": format!("http://127.0.0.1:{}/v1", cfg.bind.port()),
         "skill_url": "/skills/sfoltire/SKILL.md",
+        "default_upstream_url": cfg.upstream_url,
+        "upstreams": cfg.upstream_public_views(),
     }))
     .into_response()
 }
@@ -1367,12 +1546,17 @@ async fn chat_completions(
     State(gw): State<Gateway>,
     headers: HeaderMap,
     scoped: Option<Extension<ScopedProject>>,
+    scoped_upstream: Option<Extension<ScopedUpstream>>,
     Json(mut body): Json<Value>,
 ) -> Result<Response, GatewayError> {
     if body.get("messages").and_then(|m| m.as_array()).is_none() {
         return Err(GatewayError::bad_request("messages must be an array"));
     }
     let started = Instant::now();
+    let cfg = gw.config();
+    let explicit_upstream = explicit_route_upstream(&headers, scoped_upstream.as_ref())?;
+    let resolved_upstream = resolve_upstream(&cfg, explicit_upstream.as_deref(), &headers)?;
+
     let messages_slice = body
         .get("messages")
         .and_then(|m| m.as_array())
@@ -1388,11 +1572,24 @@ async fn chat_completions(
                 .map(Vec::as_slice),
         )
         .await;
-    let mut model = body
+    let raw_model = body
         .get("model")
         .and_then(|m| m.as_str())
-        .unwrap_or("qwen4")
-        .to_string();
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let mut model = match raw_model {
+        Some(m) => m.to_string(),
+        None => {
+            let fallback = resolved_upstream
+                .default_model
+                .clone()
+                .unwrap_or_else(|| "qwen4".to_string());
+            if resolved_upstream.default_model.is_some() {
+                body["model"] = json!(fallback);
+            }
+            fallback
+        }
+    };
 
     // `-clean` is a per-request alias, never a real upstream model: strip it
     // before the session and the forwarded body see it. With reasoning off the
@@ -1412,21 +1609,44 @@ async fn chat_completions(
         body["banned_tokens"] = json!(gw.config().hanzi_ban_ids);
     }
 
+    let session_model = qualify_session_model(&resolved_upstream.alias, &model);
     let mut session = if let Some(id) =
         header(&headers, "x-sfoltire-session").and_then(|s| Uuid::parse_str(&s).ok())
     {
-        gw.session(id)
+        let base = gw
+            .session(id)
             .await?
-            .ok_or_else(|| GatewayError::NotFound(format!("session {id}")))?
+            .ok_or_else(|| GatewayError::NotFound(format!("session {id}")))?;
+        if resolved_upstream.is_default()
+            || base
+                .model
+                .starts_with(&format!("{}/", resolved_upstream.alias))
+        {
+            base
+        } else {
+            let derived = derive_upstream_session_id(id, &resolved_upstream.alias);
+            gw.ensure_session_with_id(derived, &project, &session_model)
+                .await?
+        }
     } else if let Some(affinity_id) = header(&headers, "x-session-id")
         .or_else(|| header(&headers, "session-id"))
         .or_else(|| header(&headers, "session_id"))
         .and_then(|s| Uuid::parse_str(&s).ok())
     {
-        gw.ensure_session_with_id(affinity_id, &project, &model)
+        let effective_id = derive_upstream_session_id(affinity_id, &resolved_upstream.alias);
+        gw.ensure_session_with_id(effective_id, &project, &session_model)
             .await?
     } else {
-        gw.ensure_session_with_hash(&project, &model, system_hash.as_deref())
+        let effective_system_hash = if resolved_upstream.is_default() {
+            system_hash.clone()
+        } else {
+            Some(format!(
+                "u:{}:{}",
+                resolved_upstream.alias,
+                system_hash.as_deref().unwrap_or("none")
+            ))
+        };
+        gw.ensure_session_with_hash(&project, &session_model, effective_system_hash.as_deref())
             .await?
     };
     if session.project != project
@@ -1442,9 +1662,9 @@ async fn chat_completions(
         .get("stream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let req_guard = gw
-        .activity
-        .begin_request(&project, &model, session.id.to_string(), stream);
+    let req_guard =
+        gw.activity
+            .begin_request(&project, &session_model, session.id.to_string(), stream);
 
     let is_tool_continuation = body
         .get("messages")
@@ -1467,7 +1687,10 @@ async fn chat_completions(
     } else {
         gw.config().index_allowlist.clone()
     };
-    let max_ctx_tokens = gw.upstream_max_ctx().await.unwrap_or(131_072);
+    let max_ctx_tokens = gw
+        .upstream_max_ctx_for(&resolved_upstream)
+        .await
+        .unwrap_or(131_072);
     let reserve_out = body
         .get("max_tokens")
         .or_else(|| body.get("max_completion_tokens"))
@@ -1532,7 +1755,14 @@ async fn chat_completions(
     // never aborts with HTTP 500 when Postgres hiccups.
     let user_text = last_user_text(&body);
     let prune = match gw
-        .prune_chat_request_session(&mut body, &project, Some(&user_text), Some(&session))
+        .prune_chat_request_session_for_upstream(
+            &mut body,
+            &project,
+            Some(&user_text),
+            Some(&session),
+            Some(&resolved_upstream),
+            Some(&session_model),
+        )
         .await
     {
         Ok(outcome) => outcome,
@@ -1573,8 +1803,8 @@ async fn chat_completions(
         .unwrap_or(0);
 
     let mut upstream_fut = Box::pin(
-        gw.http
-            .post(gw.config().chat_completions_url())
+        resolved_upstream
+            .apply_auth(gw.http.post(resolved_upstream.chat_completions_url()))
             .json(&body)
             .send(),
     );
@@ -1596,6 +1826,7 @@ async fn chat_completions(
                 }
                 return stream_response(
                     gw,
+                    resolved_upstream,
                     upstream,
                     session.id,
                     body,
@@ -1614,6 +1845,7 @@ async fn chat_completions(
                 // upstream bytes arrive.
                 let (keep_tx, mut keep_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
                 let bg = gw.clone();
+                let bg_upstream = resolved_upstream.clone();
                 let bg_body = body.clone();
                 let bg_user = user_text.clone();
                 let bg_session = session.id;
@@ -1662,6 +1894,7 @@ async fn chat_completions(
                     };
                     match stream_response(
                         bg,
+                        bg_upstream,
                         upstream,
                         bg_session,
                         bg_body,
@@ -1714,7 +1947,7 @@ async fn chat_completions(
         let mut value: Value = upstream.json().await?;
         if gw.config().length_rescue {
             req_guard.set_phase("length_rescue");
-            rescue_blank_length(&gw, &body, &mut value).await;
+            rescue_blank_length_for_upstream(&gw, &resolved_upstream, &body, &mut value).await;
         }
         // The session label follows the model that actually answered. Upstreams
         // report the served model in `model`; if they omit it, the request's
@@ -1726,8 +1959,10 @@ async fn chat_completions(
             .filter(|m| !m.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| model.clone());
+        let qualified_served_model = qualify_session_model(&resolved_upstream.alias, &served_model);
         if let Err(e) =
-            crate::db::store::update_session_model(&gw.pool, session.id, &served_model).await
+            crate::db::store::update_session_model(&gw.pool, session.id, &qualified_served_model)
+                .await
         {
             tracing::warn!(error = %e, "failed to update the session model label");
         }
@@ -1794,8 +2029,10 @@ struct StreamClock {
     estimated_prompt_tokens: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_response(
     gw: Gateway,
+    target_upstream: ResolvedUpstream,
     upstream: reqwest::Response,
     session_id: Uuid,
     request: Value,
@@ -1807,7 +2044,14 @@ async fn stream_response(
     // invariant must hold even when rescue and loop-break are disabled. The
     // supervisor forwards chunks unchanged, so passthrough stays byte-for-byte.
     stream_supervised(
-        gw, upstream, session_id, request, user_text, req_guard, clock,
+        gw,
+        target_upstream,
+        upstream,
+        session_id,
+        request,
+        user_text,
+        req_guard,
+        clock,
     )
     .await
 }
@@ -1978,8 +2222,10 @@ fn prepend_missing_finish(wire: Vec<u8>, telemetry: &mut SseTelemetry, model: &s
 ///    `finish_reason == "length"` inside `<think>` with 0 visible output).
 /// 4. Per-chunk idle watchdog and a synthetic `"length"` terminator on any
 ///    premature upstream EOF.
+#[allow(clippy::too_many_arguments)]
 async fn stream_supervised(
     gw: Gateway,
+    target_upstream: ResolvedUpstream,
     upstream: reqwest::Response,
     session_id: Uuid,
     request: Value,
@@ -2019,8 +2265,8 @@ async fn stream_supervised(
         // One Ollama / LM Studio server on a single host:port cannot serve
         // embeddings mid-stream without contending with generation. Skip Tier-2
         // entirely there; Tier 1 + the reasoning ceiling cover those setups.
-        let same_host =
-            cfg.loop_break && crate::config::same_host_port(&cfg.embed_url, &cfg.upstream_url);
+        let same_host = cfg.loop_break
+            && crate::config::same_host_port(&cfg.embed_url, &target_upstream.base_url);
         if same_host {
             tracing::info!(
                 "loop break: embedder and upstream share host:port; using Tier-1 lexical detector and reasoning ceiling only"
@@ -2201,6 +2447,7 @@ async fn stream_supervised(
                     telemetry.reset_line_buffer();
                     match continue_after_loop(
                         &gw,
+                        &target_upstream,
                         &request,
                         &plan,
                         &tx,
@@ -2233,6 +2480,7 @@ async fn stream_supervised(
                 .to_string();
             let plan = crate::proxy::rescue::compress_reasoning_for_stream(
                 &gw,
+                &target_upstream,
                 &model,
                 telemetry.reasoning_text(),
             )
@@ -2249,6 +2497,7 @@ async fn stream_supervised(
             let rescue_budget = cfg.length_rescue_max_tokens.max(1_200);
             match continue_after_loop(
                 &gw,
+                &target_upstream,
                 &request,
                 &plan,
                 &tx,
@@ -2289,7 +2538,14 @@ async fn stream_supervised(
             ensure_terminal(&tx, &mut telemetry, &terminal_model).await;
         }
 
-        record_stream(gw, session_id, telemetry, fallback_model).await;
+        record_stream(
+            gw,
+            session_id,
+            telemetry,
+            fallback_model,
+            target_upstream.alias,
+        )
+        .await;
     });
 
     let body = Body::from_stream(
@@ -2382,8 +2638,10 @@ fn resolve_continuation_max_tokens(
 
 /// Ask for the conclusion with thinking disabled, prefixed by the distilled
 /// plan, and forward that stream to the same client.
+#[allow(clippy::too_many_arguments)]
 async fn continue_after_loop(
     gw: &Gateway,
+    target_upstream: &ResolvedUpstream,
     request: &Value,
     plan: &str,
     tx: &tokio::sync::mpsc::Sender<bytes::Bytes>,
@@ -2393,8 +2651,8 @@ async fn continue_after_loop(
 ) -> Result<(), GatewayError> {
     let mut next = request.clone();
     next["stream"] = json!(true);
-    crate::proxy::thinking::apply_thinking_off(&gw.config(), &mut next);
-    let upstream_max_ctx = gw.upstream_max_ctx().await;
+    crate::proxy::thinking::apply_thinking_off_mode(target_upstream.thinking_mode, &mut next);
+    let upstream_max_ctx = gw.upstream_max_ctx_for(target_upstream).await;
     let effective_max_tokens = resolve_continuation_max_tokens(
         request,
         max_tokens,
@@ -2414,9 +2672,8 @@ async fn continue_after_loop(
         }));
     }
 
-    let response = gw
-        .http
-        .post(gw.config().chat_completions_url())
+    let response = target_upstream
+        .apply_auth(gw.http.post(target_upstream.chat_completions_url()))
         .json(&next)
         .send()
         .await?;
@@ -2469,6 +2726,7 @@ async fn record_stream(
     session_id: Uuid,
     telemetry: SseTelemetry,
     fallback_model: String,
+    upstream_alias: String,
 ) {
     let summary = telemetry.finish();
     if summary.content.is_empty() && summary.reasoning.is_empty() && !summary.saw_done {
@@ -2481,8 +2739,10 @@ async fn record_stream(
         .filter(|m| !m.is_empty())
         .map(str::to_string)
         .unwrap_or(fallback_model);
+    let qualified_served_model = qualify_session_model(&upstream_alias, &served_model);
     if let Err(e) =
-        crate::db::store::update_session_model(&gateway.pool, session_id, &served_model).await
+        crate::db::store::update_session_model(&gateway.pool, session_id, &qualified_served_model)
+            .await
     {
         tracing::warn!(error = %e, "failed to update the session model label");
     }

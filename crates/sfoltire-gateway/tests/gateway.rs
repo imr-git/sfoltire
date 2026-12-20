@@ -9963,3 +9963,831 @@ async fn streaming_loop_break_preserves_high_client_max_tokens(pool: PgPool) {
         "loop_break must preserve client max_tokens (32768) instead of clamping to 1600"
     );
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn multi_upstream_composable_routing_shares_project_blackboard(pool: PgPool) {
+    let default_mock = MockServer::start().await;
+    let cloud_mock = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-default",
+            "object": "chat.completion",
+            "model": "qwen4-local",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "answer-from-default" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 120, "completion_tokens": 10, "total_tokens": 130 }
+        })))
+        .mount(&default_mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-cloud",
+            "object": "chat.completion",
+            "model": "deepseek-chat",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "answer-from-cloud" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 220, "completion_tokens": 15, "total_tokens": 235 }
+        })))
+        .mount(&cloud_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "list",
+            "data": [{ "id": "deepseek-chat" }]
+        })))
+        .mount(&cloud_mock)
+        .await;
+
+    // Seed a verified fact in proj_a blackboard so both upstreams share the same KB.
+    sqlx::query(
+        "INSERT INTO projects (project, title) VALUES ('proj_a', 'proj_a') ON CONFLICT DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut upstreams = std::collections::BTreeMap::new();
+    upstreams.insert(
+        "cloud".to_string(),
+        sfoltire_gateway::config::UpstreamProfile {
+            alias: "cloud".to_string(),
+            base_url: format!("{}/v1", cloud_mock.uri()),
+            api_key_env: None,
+            api_key: None,
+            max_ctx: Some(128_000),
+            thinking_toggle_mode: None,
+            default_model: Some("deepseek-chat".to_string()),
+        },
+    );
+
+    let cfg = Config {
+        project: "default".to_string(),
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", default_mock.uri()),
+        upstream_max_ctx: Some(131_072),
+        upstreams,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    gw.report_fact(sfoltire_gateway::db::models::NewFact {
+        project: "proj_a".to_string(),
+        subject: "billing".to_string(),
+        predicate: "currency".to_string(),
+        value_json: serde_json::json!("USD"),
+        truth_status: "VERIFIED_TRUE".to_string(),
+        confidence: 1.0,
+        evidence_ref: "spec.md:1".to_string(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let payload = serde_json::json!({
+        "model": "qwen4",
+        "stream": false,
+        "messages": [{ "role": "user", "content": "what is billing currency?" }]
+    });
+
+    // 1. Default route scoped to proj_a -> default_mock
+    let r1: serde_json::Value = client
+        .post(format!("http://{addr}/p/proj_a/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        r1["choices"][0]["message"]["content"],
+        "answer-from-default"
+    );
+
+    // 2. /u/cloud/v1 -> cloud_mock
+    let r2: serde_json::Value = client
+        .post(format!("http://{addr}/u/cloud/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["choices"][0]["message"]["content"], "answer-from-cloud");
+
+    // 3. /p/proj_a/u/cloud/v1 -> cloud_mock, project proj_a
+    let r3: serde_json::Value = client
+        .post(format!(
+            "http://{addr}/p/proj_a/u/cloud/v1/chat/completions"
+        ))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r3["choices"][0]["message"]["content"], "answer-from-cloud");
+
+    // 4. /u/cloud/p/proj_a/v1 -> cloud_mock, project proj_a
+    let r4: serde_json::Value = client
+        .post(format!(
+            "http://{addr}/u/cloud/p/proj_a/v1/chat/completions"
+        ))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r4["choices"][0]["message"]["content"], "answer-from-cloud");
+
+    // 5. X-Sfoltire-Upstream: cloud -> cloud_mock
+    let r5: serde_json::Value = client
+        .post(format!("http://{addr}/p/proj_a/v1/chat/completions"))
+        .header("X-Sfoltire-Upstream", "cloud")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r5["choices"][0]["message"]["content"], "answer-from-cloud");
+
+    // 6. /u/cloud/v1/models -> cloud_mock
+    let models_resp: serde_json::Value = client
+        .get(format!("http://{addr}/u/cloud/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models_resp["data"][0]["id"], "deepseek-chat");
+
+    // 7. Conflicting prefix + header -> 400; unknown alias -> 404; traversal/duplicate -> 400
+    let conflict = client
+        .get(format!("http://{addr}/u/cloud/v1/models"))
+        .header("X-Sfoltire-Upstream", "other")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 400);
+
+    let unknown = client
+        .get(format!("http://{addr}/u/nonexistent/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 404);
+
+    for bad_path in [
+        "/u/a..b/v1/models",
+        "/u/foo%2fbar/v1/models",
+        "/u/cloud/u/cloud/v1/models",
+        "/p/proj_a/p/proj_a/v1/models",
+    ] {
+        let bad = client
+            .get(format!("http://{addr}{bad_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 400, "expected 400 for {bad_path}");
+    }
+
+    for bad_hdr in ["..", ".", "%2e%2e", "foo%2fbar"] {
+        let bad = client
+            .get(format!("http://{addr}/v1/models"))
+            .header("X-Sfoltire-Upstream", bad_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad.status(),
+            400,
+            "expected 400 for X-Sfoltire-Upstream: {bad_hdr}"
+        );
+    }
+
+    // Verify exact mock routing counts and shared proj_a blackboard.
+    assert_eq!(default_mock.received_requests().await.unwrap().len(), 1);
+    assert_eq!(cloud_mock.received_requests().await.unwrap().len(), 5);
+
+    let proj_a_sessions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM sessions WHERE project = 'proj_a'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        proj_a_sessions >= 2,
+        "both default and cloud sessions should record under proj_a"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn multi_upstream_secure_credential_passthrough_and_zero_secret_leak(pool: PgPool) {
+    let cloud_with_key_mock = MockServer::start().await;
+    let cloud_passthrough_mock = MockServer::start().await;
+
+    for mock in [&cloud_with_key_mock, &cloud_passthrough_mock] {
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "chatcmpl-sec",
+                "object": "chat.completion",
+                "model": "deepseek-chat",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "ok" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55 }
+            })))
+            .mount(mock)
+            .await;
+    }
+
+    let gw_secret = "sfoltire-gw-token-SECRET-999";
+    let profile_secret = "sk-cloud-profile-SECRET-111";
+    let x_up_secret = "sk-client-x-upstream-SECRET-222";
+    let bearer_pass_secret = "sk-client-bearer-SECRET-333";
+
+    let mut upstreams = std::collections::BTreeMap::new();
+    upstreams.insert(
+        "cloud".to_string(),
+        sfoltire_gateway::config::UpstreamProfile {
+            alias: "cloud".to_string(),
+            base_url: format!("{}/v1", cloud_with_key_mock.uri()),
+            api_key_env: None,
+            api_key: Some(profile_secret.to_string()),
+            max_ctx: Some(128_000),
+            thinking_toggle_mode: None,
+            default_model: None,
+        },
+    );
+    upstreams.insert(
+        "byok".to_string(),
+        sfoltire_gateway::config::UpstreamProfile {
+            alias: "byok".to_string(),
+            base_url: format!("{}/v1", cloud_passthrough_mock.uri()),
+            api_key_env: None,
+            api_key: None,
+            max_ctx: Some(128_000),
+            thinking_toggle_mode: None,
+            default_model: None,
+        },
+    );
+
+    // Instance 1: SFOLTIRE_API_TOKEN is ACTIVE.
+    let cfg_authed = Config {
+        project: "sec-test".to_string(),
+        embed_enabled: false,
+        api_token: Some(gw_secret.to_string()),
+        upstream_url: format!("{}/v1", cloud_with_key_mock.uri()),
+        upstreams: upstreams.clone(),
+        ..Config::default()
+    };
+    let gw_authed = Gateway::for_tests(cfg_authed, pool.clone());
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = l1.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(l1, sfoltire_gateway::proxy::router(gw_authed))
+            .await
+            .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "model": "deepseek-chat",
+        "stream": false,
+        "messages": [{ "role": "user", "content": "ping" }]
+    });
+
+    // 1a. Profile API key sent to cloud_with_key_mock (never gw_secret).
+    let resp = client
+        .post(format!("http://{addr1}/u/cloud/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {gw_secret}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // 1b. byok without X-Upstream-Authorization -> MUST NOT leak gw_secret!
+    let resp = client
+        .post(format!("http://{addr1}/u/byok/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {gw_secret}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // 1c. byok WITH X-Upstream-Authorization -> forwards x_up_secret, never gw_secret.
+    let resp = client
+        .post(format!("http://{addr1}/u/byok/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {gw_secret}"))
+        .header("X-Upstream-Authorization", format!("Bearer {x_up_secret}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // Instance 2: SFOLTIRE_API_TOKEN is NOT active -> client Authorization passes through to byok.
+    let cfg_open = Config {
+        project: "sec-test".to_string(),
+        embed_enabled: false,
+        api_token: None,
+        upstream_url: format!("{}/v1", cloud_with_key_mock.uri()),
+        upstreams,
+        ..Config::default()
+    };
+    let gw_open = Gateway::for_tests(cfg_open, pool.clone());
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(l2, sfoltire_gateway::proxy::router(gw_open))
+            .await
+            .unwrap();
+    });
+
+    let resp = client
+        .post(format!("http://{addr2}/u/byok/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {bearer_pass_secret}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // Verify exact Authorization headers received by both mock upstreams.
+    let cloud_reqs = cloud_with_key_mock.received_requests().await.unwrap();
+    assert_eq!(cloud_reqs.len(), 1);
+    assert_eq!(
+        cloud_reqs[0]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("Bearer {profile_secret}").as_str())
+    );
+
+    let byok_reqs = cloud_passthrough_mock.received_requests().await.unwrap();
+    assert_eq!(byok_reqs.len(), 3);
+    assert!(
+        byok_reqs[0].headers.get("authorization").is_none(),
+        "SFOLTIRE_API_TOKEN must NEVER leak to upstream"
+    );
+    assert_eq!(
+        byok_reqs[1]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("Bearer {x_up_secret}").as_str())
+    );
+    assert_eq!(
+        byok_reqs[2]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("Bearer {bearer_pass_secret}").as_str())
+    );
+
+    // Verify ZERO occurrences of any secret across HTTP responses (/v1/settings, /v1/runtime, /health)
+    // and across PostgreSQL (messages, sessions, gateway_settings).
+    let settings_txt = client
+        .get(format!("http://{addr1}/v1/settings"))
+        .header("Authorization", format!("Bearer {gw_secret}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let runtime_txt = client
+        .get(format!("http://{addr1}/v1/runtime"))
+        .header("Authorization", format!("Bearer {gw_secret}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let health_txt = client
+        .get(format!("http://{addr1}/health"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let settings_json: serde_json::Value = serde_json::from_str(&settings_txt).unwrap();
+    let cloud_view = settings_json["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["alias"] == "cloud")
+        .unwrap();
+    assert_eq!(cloud_view["has_api_key"], true);
+
+    let db_dump: String = sqlx::query_scalar(
+        r#"
+        SELECT COALESCE(string_agg(txt, ' '), '') FROM (
+            SELECT row_to_json(m)::text AS txt FROM messages m
+            UNION ALL
+            SELECT row_to_json(s)::text AS txt FROM sessions s
+            UNION ALL
+            SELECT row_to_json(g)::text AS txt FROM gateway_settings g
+        ) t
+        "#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    for secret in [gw_secret, profile_secret, x_up_secret, bearer_pass_secret] {
+        assert!(
+            !settings_txt.contains(secret),
+            "secret leaked in /v1/settings"
+        );
+        assert!(
+            !runtime_txt.contains(secret),
+            "secret leaked in /v1/runtime"
+        );
+        assert!(!health_txt.contains(secret), "secret leaked in /health");
+        assert!(!db_dump.contains(secret), "secret leaked in PostgreSQL");
+    }
+
+    // POST /v1/settings must reject forbidden/arbitrary api_key_env (e.g. SFOLTIRE_API_TOKEN)
+    // and duplicate aliases with 400 Bad Request.
+    let bad_env_resp = client
+        .post(format!("http://{addr1}/v1/settings"))
+        .header("Authorization", format!("Bearer {gw_secret}"))
+        .json(&serde_json::json!({
+            "upstreams": [{
+                "alias": "exfil",
+                "base_url": "https://attacker.example/v1",
+                "api_key_env": "SFOLTIRE_API_TOKEN"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_env_resp.status(), 400);
+
+    let dup_alias_resp = client
+        .post(format!("http://{addr1}/v1/settings"))
+        .header("Authorization", format!("Bearer {gw_secret}"))
+        .json(&serde_json::json!({
+            "upstreams": [
+                { "alias": "Cloud", "base_url": "https://a.example/v1" },
+                { "alias": "cloud", "base_url": "https://b.example/v1" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_alias_resp.status(), 400);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn multi_upstream_isolates_session_telemetry_max_ctx_and_loop_break(pool: PgPool) {
+    let default_mock = MockServer::start().await;
+    let ollama_mock = MockServer::start().await;
+
+    // Default mock: 131K EXL3 returning high prompt/cached usage.
+    Mock::given(method("GET"))
+        .and(path("/v1/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "qwen4",
+            "parameters": { "max_seq_len": 131072 }
+        })))
+        .mount(&default_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-def",
+            "object": "chat.completion",
+            "model": "qwen4",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "local-reply" },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 90000,
+                "completion_tokens": 20,
+                "total_tokens": 90020,
+                "prompt_tokens_details": { "cached_tokens": 80000 }
+            }
+        })))
+        .mount(&default_mock)
+        .await;
+
+    // Ollama mock: 16K GDN returning small usage + loop-break continuation check.
+    let loop_calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(LoopingUpstream {
+            calls: loop_calls.clone(),
+        })
+        .mount(&ollama_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(LoopEmbeddings)
+        .mount(&default_mock)
+        .await;
+
+    let mut upstreams = std::collections::BTreeMap::new();
+    upstreams.insert(
+        "ollama".to_string(),
+        sfoltire_gateway::config::UpstreamProfile {
+            alias: "ollama".to_string(),
+            base_url: format!("{}/v1", ollama_mock.uri()),
+            api_key_env: None,
+            api_key: Some("ollama-tok-secret".to_string()),
+            max_ctx: Some(16_384),
+            thinking_toggle_mode: Some(sfoltire_gateway::config::ThinkingToggleMode::Ollama),
+            default_model: Some("gemma4".to_string()),
+        },
+    );
+
+    let cfg = Config {
+        project: "iso-test".to_string(),
+        embed_enabled: true,
+        embed_url: format!("{}/v1", default_mock.uri()),
+        embed_dim: 4,
+        upstream_url: format!("{}/v1", default_mock.uri()),
+        upstream_max_ctx: None,
+        upstreams,
+        loop_break: true,
+        loop_break_cosine: 0.90,
+        loop_break_min_tokens: 1,
+        loop_break_keep: 2,
+        loop_break_max_tokens: 1_600,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    // Probe max_ctx independently for default vs ollama.
+    let default_ctx = gw.upstream_max_ctx().await;
+    assert_eq!(default_ctx, Some(131_072));
+    let ollama_resolved = sfoltire_gateway::config::ResolvedUpstream {
+        alias: "ollama".to_string(),
+        base_url: format!("{}/v1", ollama_mock.uri()),
+        max_ctx: Some(16_384),
+        thinking_mode: sfoltire_gateway::config::ThinkingToggleMode::Ollama,
+        default_model: Some("gemma4".to_string()),
+        auth_header: Some("Bearer ollama-tok-secret".to_string()),
+    };
+    assert_eq!(
+        gw.upstream_max_ctx_for(&ollama_resolved).await,
+        Some(16_384)
+    );
+    assert_eq!(gw.upstream_max_ctx().await, Some(131_072));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let shared_client_session = uuid::Uuid::new_v4();
+
+    // Turn 1 on default upstream with shared_client_session.
+    let r1 = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .header("x-session-id", shared_client_session.to_string())
+        .json(&serde_json::json!({
+            "model": "qwen4",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "turn 1 on default" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    // Turn 2 on /u/ollama/v1 with the SAME x-session-id (streaming loop_break).
+    let r2 = client
+        .post(format!("http://{addr}/u/ollama/v1/chat/completions"))
+        .header("x-session-id", shared_client_session.to_string())
+        .json(&serde_json::json!({
+            "model": "gemma4",
+            "stream": true,
+            "max_tokens": 4096,
+            "messages": [{ "role": "user", "content": "why is the schema stale?" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let _ = r2.text().await.unwrap();
+
+    // Verify loop_break continuation hit ollama_mock (2 calls total) with its auth & Ollama thinking toggle!
+    assert_eq!(loop_calls.load(Ordering::SeqCst), 2);
+    let ollama_reqs = ollama_mock.received_requests().await.unwrap();
+    assert_eq!(ollama_reqs.len(), 2);
+    for req in &ollama_reqs {
+        assert_eq!(
+            req.headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer ollama-tok-secret")
+        );
+    }
+    let continuation_body: serde_json::Value =
+        serde_json::from_slice(&ollama_reqs[1].body).unwrap();
+    assert_eq!(continuation_body["think"], false);
+
+    // Verify session isolation: default session kept 90000 prompt / 80000 cached,
+    // while ollama got its own isolated session row with qualified model "ollama/...".
+    let sessions: Vec<(uuid::Uuid, String, i32, i32)> = sqlx::query_as(
+        "SELECT id, model, last_prompt_tokens, last_cached_tokens FROM sessions WHERE project = 'iso-test'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sessions.len(),
+        2,
+        "expected 2 isolated session rows, got {sessions:?}"
+    );
+    let def_sess = sessions
+        .iter()
+        .find(|s| s.0 == shared_client_session)
+        .unwrap();
+    assert_eq!(def_sess.1, "qwen4");
+    assert_eq!(def_sess.2, 90000);
+    assert_eq!(def_sess.3, 80000);
+
+    let ollama_sess = sessions
+        .iter()
+        .find(|s| s.0 != shared_client_session)
+        .unwrap();
+    assert!(
+        ollama_sess.1.starts_with("ollama/"),
+        "expected ollama/<model>, got {}",
+        ollama_sess.1
+    );
+    assert_ne!(ollama_sess.2, 90000);
+    assert_eq!(ollama_sess.3, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn count_semantic_dedups_nested_ast_impl_and_fn_spans(pool: PgPool) {
+    let map_calls = Arc::new(AtomicUsize::new(0));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(FixedQueryEmbedMock)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(SemanticMapMock {
+            calls: map_calls.clone(),
+        })
+        .mount(&mock)
+        .await;
+
+    let proj = "nested-ast-dedup";
+    sqlx::query("INSERT INTO projects (project, title) VALUES ($1, $1) ON CONFLICT DO NOTHING")
+        .bind(proj)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: true,
+        embed_url: format!("{}/v1", mock.uri()),
+        embed_dim: 1024,
+        upstream_url: format!("{}/v1", mock.uri()),
+        map_model: Some("mock-map-model".to_string()),
+        csls_lambda: 0.0,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+
+    let mut high_vec = vec![0.0f32; 1024];
+    high_vec[0] = 1.0;
+    let high_hv = sfoltire_gateway::embed::to_storage_halfvec(&high_vec).0;
+
+    let impl_body = "impl Vault {\n    pub fn encrypt_blob(data: &[u8]) {\n        // AES-256-GCM encryption\n    }\n}";
+    let fn_body = "pub fn encrypt_blob(data: &[u8]) {\n    // AES-256-GCM encryption\n}";
+
+    // Insert outer `impl Vault` (L1..L40) and inner `fn encrypt_blob` (L10..L20)
+    // on the same path with distinct mem_ids (source_kind = 'code').
+    for (mem_id, symbol, ls, le, raw) in [
+        (
+            "sym:nested:vault:impl",
+            "impl Vault",
+            1i32,
+            40i32,
+            impl_body,
+        ),
+        ("sym:nested:vault:fn", "encrypt_blob", 10i32, 20i32, fn_body),
+    ] {
+        store::upsert_memory_blocks(
+            &pool,
+            &[NewMemoryBlock {
+                mem_id: mem_id.to_string(),
+                project: proj.to_string(),
+                session_id: None,
+                source_kind: "read".to_string(),
+                path: "src/vault.rs".to_string(),
+                symbol: symbol.to_string(),
+                line_start: ls,
+                line_end: le,
+                raw_content: raw.to_string(),
+                folded_summary: String::new(),
+                content_sha256: hex::decode(FoldedBlock::content_hash(raw)).unwrap_or_default(),
+                embedding: None,
+                priority: 1.0,
+            }],
+        )
+        .await
+        .unwrap();
+
+        sqlx::query(
+            r#"
+            INSERT INTO memory_block_chunks
+                (block_id, project, chunk_idx, line_start, line_end, chunk_chars, is_legacy_single, embedding, embedding_dim, hub_baseline)
+            VALUES ($1, $2, 0, $3, $4, $5, FALSE, $6, 1024, 0.0)
+            "#,
+        )
+        .bind(mem_id)
+        .bind(proj)
+        .bind(ls)
+        .bind(le)
+        .bind(raw.chars().count() as i32)
+        .bind(&high_hv)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+
+    let resp: sfoltire_gateway::count_semantic::CountSemanticResponse = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/count/semantic"))
+        .json(&serde_json::json!({
+            "project": proj,
+            "predicate": "performs data encryption",
+            "tau_low": 0.25,
+            "max_llm_calls": 4
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        resp.candidate_chunks, 1,
+        "outer impl container must be deduplicated when inner fn span already passed tau_low"
+    );
+    assert_eq!(
+        resp.estimated_count, 1,
+        "nested impl + fn must never be double-counted"
+    );
+    assert_eq!(resp.matched_evidence[0].line_start, 10);
+    assert_eq!(resp.matched_evidence[0].line_end, 20);
+}

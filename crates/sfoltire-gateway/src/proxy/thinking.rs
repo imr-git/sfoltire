@@ -12,7 +12,11 @@ use crate::config::{Config, ThinkingToggleMode};
 
 /// Patch a chat-completions body so the next turn emits no reasoning.
 pub fn apply_thinking_off(cfg: &Config, body: &mut Value) {
-    match cfg.thinking_mode() {
+    apply_thinking_off_mode(cfg.thinking_mode(), body);
+}
+
+pub fn apply_thinking_off_mode(mode: ThinkingToggleMode, body: &mut Value) {
+    match mode {
         ThinkingToggleMode::Tabby => {
             body["enable_thinking"] = json!(false);
             body["reasoning_effort"] = json!("off");
