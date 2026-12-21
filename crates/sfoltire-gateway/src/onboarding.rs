@@ -526,12 +526,137 @@ enum InitStep {
     ConfirmOverwrite,
 }
 
+/// Mask an API token for display in interactive prompts so secrets are never
+/// echoed to the terminal. Returns empty when no token is configured.
+pub fn mask_api_token(token: &str) -> String {
+    if token.is_empty() {
+        String::new()
+    } else {
+        "*** (configured, type '-' to clear)".to_string()
+    }
+}
+
+fn sanitize_error_urls(msg: &str, urls: &[&str]) -> String {
+    let mut out = msg.to_string();
+    for &url in urls {
+        if !url.is_empty() && out.contains(url) {
+            out = out.replace(url, &mask_database_url(url));
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+struct NoEchoGuard {
+    active: bool,
+}
+
+#[cfg(unix)]
+impl NoEchoGuard {
+    fn enter() -> Self {
+        let active = std::process::Command::new("stty")
+            .arg("-echo")
+            .stdin(std::process::Stdio::inherit())
+            .status()
+            .is_ok_and(|st| st.success());
+        Self { active }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NoEchoGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::process::Command::new("stty")
+                .arg("echo")
+                .stdin(std::process::Stdio::inherit())
+                .status();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_console {
+    pub const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    pub const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    pub const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetStdHandle(nStdHandle: u32) -> isize;
+        pub fn GetConsoleMode(hConsoleHandle: isize, lpMode: *mut u32) -> i32;
+        pub fn SetConsoleMode(hConsoleHandle: isize, dwMode: u32) -> i32;
+    }
+}
+
+#[cfg(windows)]
+struct NoEchoGuard {
+    handle: isize,
+    orig_mode: u32,
+    active: bool,
+}
+
+#[cfg(windows)]
+impl NoEchoGuard {
+    fn enter() -> Self {
+        // SAFETY: Standard Win32 console handle queries on the process stdin handle.
+        unsafe {
+            let handle = win_console::GetStdHandle(win_console::STD_INPUT_HANDLE);
+            if handle == 0 || handle == win_console::INVALID_HANDLE_VALUE {
+                return Self {
+                    handle: 0,
+                    orig_mode: 0,
+                    active: false,
+                };
+            }
+            let mut orig_mode: u32 = 0;
+            if win_console::GetConsoleMode(handle, &mut orig_mode) == 0 {
+                return Self {
+                    handle,
+                    orig_mode: 0,
+                    active: false,
+                };
+            }
+            let new_mode = orig_mode & !win_console::ENABLE_ECHO_INPUT;
+            let active = win_console::SetConsoleMode(handle, new_mode) != 0;
+            Self {
+                handle,
+                orig_mode,
+                active,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NoEchoGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: Restores the exact console mode captured in `enter()`.
+            unsafe {
+                let _ = win_console::SetConsoleMode(self.handle, self.orig_mode);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+struct NoEchoGuard;
+
+#[cfg(not(any(unix, windows)))]
+impl NoEchoGuard {
+    fn enter() -> Self {
+        Self
+    }
+}
+
 #[derive(Debug, Clone)]
 struct WizardDefaults {
     database_url: String,
     upstream_url: String,
     embed_url: String,
     project: String,
+    api_token: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,10 +694,10 @@ impl InitWizard {
             upstream_url: defaults.upstream_url.clone(),
             embed_url: defaults.embed_url.clone(),
             project: defaults.project.clone(),
+            api_token: defaults.api_token.clone(),
             defaults,
             topology: None,
             lan_host: String::new(),
-            api_token: String::new(),
             overwrite_required,
             overwrite_confirmed: false,
             cursor: 0,
@@ -640,26 +765,61 @@ impl InitWizard {
         }
     }
 
-    fn prompt_and_default(&self, step: InitStep) -> (&'static str, String) {
+    /// Returns `(prompt_label, raw_default, display_default)`.
+    /// `display_default` masks embedded URL passwords and API tokens so secrets
+    /// are never printed to the terminal while `raw_default` keeps the real
+    /// value intact when the user presses Enter.
+    fn prompt_and_defaults(&self, step: InitStep) -> (&'static str, String, String) {
         match step {
-            InitStep::Topology => ("Topology", self.topology_default().to_string()),
-            InitStep::LanHost => ("LAN server host/IP", self.lan_host.clone()),
-            InitStep::DatabaseUrl => ("DATABASE_URL", self.database_url.clone()),
+            InitStep::Topology => {
+                let v = self.topology_default().to_string();
+                ("Topology", v.clone(), v)
+            }
+            InitStep::LanHost => (
+                "LAN server host/IP",
+                self.lan_host.clone(),
+                self.lan_host.clone(),
+            ),
+            InitStep::DatabaseUrl => {
+                let raw = self.database_url.clone();
+                let display = mask_database_url(&raw);
+                ("DATABASE_URL", raw, display)
+            }
             InitStep::UpstreamUrl => {
                 if self.topology == Some(Topology::LocalMemoryLanLlm) {
-                    ("LAN LLM base URL (http://<LAN-IP>:8080/v1)", String::new())
+                    (
+                        "LAN LLM base URL (http://<LAN-IP>:8080/v1)",
+                        String::new(),
+                        String::new(),
+                    )
                 } else {
-                    ("SFOLTIRE_UPSTREAM", self.upstream_url.clone())
+                    let raw = self.upstream_url.clone();
+                    let display = mask_database_url(&raw);
+                    ("SFOLTIRE_UPSTREAM", raw, display)
                 }
             }
-            InitStep::EmbedUrl => ("SFOLTIRE_EMBED_URL", self.embed_url.clone()),
-            InitStep::Project => ("SFOLTIRE_PROJECT", self.project.clone()),
-            InitStep::ApiToken => (
-                "SFOLTIRE_API_TOKEN (optional, empty for loopback)",
-                String::new(),
+            InitStep::EmbedUrl => {
+                let raw = self.embed_url.clone();
+                let display = mask_database_url(&raw);
+                ("SFOLTIRE_EMBED_URL", raw, display)
+            }
+            InitStep::Project => (
+                "SFOLTIRE_PROJECT",
+                self.project.clone(),
+                self.project.clone(),
             ),
+            InitStep::ApiToken => {
+                let raw = self.api_token.clone();
+                let display = mask_api_token(&raw);
+                (
+                    "SFOLTIRE_API_TOKEN (optional, empty for loopback)",
+                    raw,
+                    display,
+                )
+            }
             InitStep::ConfirmOverwrite => (
                 ".env exists: back it up to .env.bak and continue?",
+                "n".to_string(),
                 "n".to_string(),
             ),
         }
@@ -758,7 +918,9 @@ impl InitWizard {
                 }
             }
             InitStep::ApiToken => {
-                if !trimmed.is_empty() {
+                if trimmed == "-" {
+                    self.api_token.clear();
+                } else if !trimmed.is_empty() {
                     self.api_token = trimmed.to_string();
                 }
             }
@@ -823,15 +985,37 @@ fn prompt_line_from_reader<R: BufRead>(reader: &mut R, default: &str) -> PromptN
     }
 }
 
-fn prompt_line_raw(prompt: &str, default: &str) -> PromptNav {
-    if default.is_empty() {
+fn prompt_line_raw_masked(
+    prompt: &str,
+    raw_default: &str,
+    display_default: &str,
+    secret: bool,
+) -> PromptNav {
+    if display_default.is_empty() {
         print!("{prompt}: ");
     } else {
-        print!("{prompt} [{default}]: ");
+        print!("{prompt} [{display_default}]: ");
     }
     let _ = std::io::stdout().flush();
-    let mut stdin = std::io::stdin().lock();
-    prompt_line_from_reader(&mut stdin, default)
+    let is_tty = std::io::stdin().is_terminal();
+    let _guard = if secret && is_tty {
+        Some(NoEchoGuard::enter())
+    } else {
+        None
+    };
+    let nav = {
+        let mut stdin = std::io::stdin().lock();
+        prompt_line_from_reader(&mut stdin, raw_default)
+    };
+    drop(_guard);
+    if secret && is_tty {
+        println!();
+    }
+    nav
+}
+
+fn prompt_line_raw(prompt: &str, default: &str) -> PromptNav {
+    prompt_line_raw_masked(prompt, default, default, false)
 }
 
 fn print_topology_menu() {
@@ -844,7 +1028,8 @@ fn print_topology_menu() {
 }
 
 async fn probe_url_tcp(url: &str) -> Result<(), String> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| format!("invalid URL {}: {e}", mask_database_url(url)))?;
     let host = parsed
         .host_str()
         .ok_or_else(|| "URL has no host".to_string())?
@@ -932,6 +1117,7 @@ pub async fn run_init(cfg: &Config, force: bool) -> i32 {
         ),
         embed_url: "http://127.0.0.1:8082".to_string(),
         project: cfg.project.clone(),
+        api_token: cfg.api_token.clone().unwrap_or_default(),
     };
     let mut wizard = InitWizard::new(defaults, overwrite_required);
 
@@ -940,21 +1126,23 @@ pub async fn run_init(cfg: &Config, force: bool) -> i32 {
             if step == InitStep::Topology {
                 print_topology_menu();
             }
-            let (label, default) = wizard.prompt_and_default(step);
-            let value = match prompt_line_raw(label, &default) {
-                PromptNav::Back => {
-                    if wizard.back() {
+            let (label, raw_default, display_default) = wizard.prompt_and_defaults(step);
+            let is_secret = step == InitStep::ApiToken;
+            let value =
+                match prompt_line_raw_masked(label, &raw_default, &display_default, is_secret) {
+                    PromptNav::Back => {
+                        if wizard.back() {
+                            continue;
+                        }
+                        println!("  already at the first step");
                         continue;
                     }
-                    println!("  already at the first step");
-                    continue;
-                }
-                PromptNav::Quit => {
-                    println!("canceled: no changes written");
-                    return 0;
-                }
-                PromptNav::Value(value) => value,
-            };
+                    PromptNav::Quit => {
+                        println!("canceled: no changes written");
+                        return 0;
+                    }
+                    PromptNav::Value(value) => value,
+                };
             match wizard.input(&value) {
                 WizardProgress::Advanced | WizardProgress::Complete => {}
                 WizardProgress::Invalid(reason) => println!("  {reason}"),
@@ -1018,9 +1206,15 @@ pub async fn run_init(cfg: &Config, force: bool) -> i32 {
                     match store::connect(&answers.database_url, 2).await {
                         Ok(pool) => match store::migrate(&pool).await {
                             Ok(()) => println!("migrations applied"),
-                            Err(e) => eprintln!("migrations failed: {e}"),
+                            Err(e) => eprintln!(
+                                "migrations failed: {}",
+                                sanitize_error_urls(&e.to_string(), &[&answers.database_url])
+                            ),
                         },
-                        Err(e) => eprintln!("migrations skipped: {e}"),
+                        Err(e) => eprintln!(
+                            "migrations skipped: {}",
+                            sanitize_error_urls(&e.to_string(), &[&answers.database_url])
+                        ),
                     }
                 }
             }
@@ -1129,6 +1323,7 @@ mod tests {
                 upstream_url: "http://127.0.0.1:8080/v1".to_string(),
                 embed_url: "http://127.0.0.1:8082".to_string(),
                 project: "sfoltire".to_string(),
+                api_token: String::new(),
             },
             overwrite_required,
         )
@@ -1323,5 +1518,79 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_masks_database_password_and_api_token_while_preserving_real_defaults() {
+        let mut wizard = InitWizard::new(
+            WizardDefaults {
+                database_url: "postgres://sfoltire:Sup3rS3cretPw!@127.0.0.1:5433/sfoltire"
+                    .to_string(),
+                upstream_url: "http://user:UpS3cret@127.0.0.1:8080/v1".to_string(),
+                embed_url: "http://emb:EmbS3cret@127.0.0.1:8082".to_string(),
+                project: "demo".to_string(),
+                api_token: "tok_live_secret_value_12345".to_string(),
+            },
+            false,
+        );
+
+        let (_, db_raw, db_display) = wizard.prompt_and_defaults(InitStep::DatabaseUrl);
+        assert!(db_raw.contains("Sup3rS3cretPw!"));
+        assert!(!db_display.contains("Sup3rS3cretPw!"));
+        assert!(db_display.contains("***"));
+
+        let (_, up_raw, up_display) = wizard.prompt_and_defaults(InitStep::UpstreamUrl);
+        assert!(up_raw.contains("UpS3cret"));
+        assert!(!up_display.contains("UpS3cret"));
+
+        let (_, emb_raw, emb_display) = wizard.prompt_and_defaults(InitStep::EmbedUrl);
+        assert!(emb_raw.contains("EmbS3cret"));
+        assert!(!emb_display.contains("EmbS3cret"));
+
+        let (_, tok_raw, tok_display) = wizard.prompt_and_defaults(InitStep::ApiToken);
+        assert_eq!(tok_raw, "tok_live_secret_value_12345");
+        assert!(!tok_display.contains("tok_live_secret_value_12345"));
+        assert!(tok_display.contains("***"));
+        assert_eq!(mask_api_token(""), "");
+
+        // Walk all steps pressing Enter (""): real secrets must be preserved in render_env, never `***`.
+        assert_eq!(wizard.input("1"), WizardProgress::Advanced);
+        for _ in 0..4 {
+            assert_eq!(wizard.input(""), WizardProgress::Advanced);
+        }
+        assert_eq!(wizard.input(""), WizardProgress::Complete);
+        let ans = wizard.answers().unwrap();
+        let env = render_env(&ans, &DetectedEnv::default());
+        assert!(
+            env.contains("DATABASE_URL=postgres://sfoltire:Sup3rS3cretPw!@127.0.0.1:5433/sfoltire")
+        );
+        assert!(env.contains("SFOLTIRE_UPSTREAM=http://user:UpS3cret@127.0.0.1:8080/v1"));
+        assert!(env.contains("SFOLTIRE_EMBED_URL=http://emb:EmbS3cret@127.0.0.1:8082"));
+        assert!(env.contains("SFOLTIRE_API_TOKEN=tok_live_secret_value_12345"));
+        assert!(!env.contains("***"));
+    }
+
+    #[test]
+    fn api_token_dash_clears_configured_token() {
+        let mut wizard = InitWizard::new(
+            WizardDefaults {
+                database_url: "postgres://sfoltire:CHANGE_ME@127.0.0.1:5433/sfoltire".to_string(),
+                upstream_url: "http://127.0.0.1:8080/v1".to_string(),
+                embed_url: "http://127.0.0.1:8082".to_string(),
+                project: "demo".to_string(),
+                api_token: "existing-secret-token".to_string(),
+            },
+            false,
+        );
+        assert_eq!(wizard.input("1"), WizardProgress::Advanced);
+        for _ in 0..4 {
+            assert_eq!(wizard.input(""), WizardProgress::Advanced);
+        }
+        assert_eq!(wizard.current_step(), Some(InitStep::ApiToken));
+        assert_eq!(wizard.input("-"), WizardProgress::Complete);
+        let ans = wizard.answers().unwrap();
+        assert!(ans.api_token.is_empty());
+        let env = render_env(&ans, &DetectedEnv::default());
+        assert!(!env.contains("SFOLTIRE_API_TOKEN="));
     }
 }

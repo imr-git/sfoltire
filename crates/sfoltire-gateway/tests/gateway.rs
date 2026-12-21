@@ -13372,3 +13372,375 @@ async fn list_sessions_compaction_count_ignores_non_fold_client_drops_and_filter
         Some(recent_id.to_string().as_str())
     );
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn gc_reclaims_expired_sessions_events_and_ephemeral_blocks_while_preserving_indexed_kb_docs_and_truth_refs(
+    pool: PgPool,
+) {
+    use chrono::{Duration, Utc};
+    use sfoltire_gateway::db::gc::{run_gc_with_cutoff, GcOptions};
+    use uuid::Uuid;
+
+    let project = "gc-test-proj";
+    let now = Utc::now();
+    let old_ts = now - Duration::days(45);
+    let recent_ts = now - Duration::days(5);
+    let cutoff = now - Duration::days(30);
+
+    // (a) Expired session (>30d) + 2 messages + ephemeral memory block tied to it + orphan ephemeral block.
+    let old_session_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO sessions (id, project, model, created_at, updated_at, is_active) VALUES ($1, $2, 'test-model', $3, $3, false)",
+    )
+    .bind(old_session_id)
+    .bind(project)
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for i in 0..2 {
+        sqlx::query(
+            "INSERT INTO messages (session_id, role, raw_content, created_at) VALUES ($1, 'user', $2, $3)",
+        )
+        .bind(old_session_id)
+        .bind(format!("old msg {i}"))
+        .bind(old_ts)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Ephemeral block attached to expiring session (will become session_id = NULL on session delete).
+    sqlx::query(
+        r#"
+        INSERT INTO memory_blocks (mem_id, project, session_id, source_kind, path, raw_content, content_sha256, priority, created_at)
+        VALUES ('mem-ephemeral-expiring', $1, $2, 'bash', '', 'ephemeral output', $3, 0.2, $4)
+        "#,
+    )
+    .bind(project)
+    .bind(old_session_id)
+    .bind(vec![1u8; 32])
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Ephemeral block already orphaned (session_id IS NULL, >30d).
+    sqlx::query(
+        r#"
+        INSERT INTO memory_blocks (mem_id, project, session_id, source_kind, path, raw_content, content_sha256, priority, created_at)
+        VALUES ('mem-ephemeral-orphan', $1, NULL, 'tool', '', 'orphan tool output', $2, 0.1, $3)
+        "#,
+    )
+    .bind(project)
+    .bind(vec![2u8; 32])
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // (b) Recent session (<30d) + 1 message + folded block ref that must keep an old block alive.
+    let recent_session_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO sessions (id, project, model, created_at, updated_at, is_active, folded_mem_ids) VALUES ($1, $2, 'test-model', $3, $3, true, ARRAY['mem-folded-keep'])",
+    )
+    .bind(recent_session_id)
+    .bind(project)
+    .bind(recent_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO messages (session_id, role, raw_content, created_at) VALUES ($1, 'user', 'recent msg', $2)",
+    )
+    .bind(recent_session_id)
+    .bind(recent_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO memory_blocks (mem_id, project, session_id, source_kind, path, raw_content, content_sha256, priority, created_at)
+        VALUES ('mem-folded-keep', $1, NULL, 'folded', '', 'still referenced by recent session', $2, 0.2, $3)
+        "#,
+    )
+    .bind(project)
+    .bind(vec![3u8; 32])
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // (c) Indexed file block (>30d) — MUST survive.
+    sqlx::query(
+        "INSERT INTO indexed_files (project, path, mtime_ns, size_bytes, content_sha256) VALUES ($1, 'src/lib.rs', 1, 42, $2)",
+    )
+    .bind(project)
+    .bind(vec![4u8; 32])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO memory_blocks (mem_id, project, session_id, source_kind, path, raw_content, content_sha256, priority, created_at)
+        VALUES ('mem-indexed-file', $1, NULL, 'read', 'src/lib.rs', 'fn main() {}', $2, 0.5, $3)
+        "#,
+    )
+    .bind(project)
+    .bind(vec![4u8; 32])
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // (d) Ingested KB document (source_kind='prose', path='notes/arch.md', priority=0.9, >30d) — MUST survive.
+    sqlx::query(
+        r#"
+        INSERT INTO memory_blocks (mem_id, project, session_id, source_kind, path, raw_content, content_sha256, priority, created_at)
+        VALUES ('mem-kb-doc', $1, NULL, 'prose', 'notes/arch.md', 'architecture notes', $2, 0.9, $3)
+        "#,
+    )
+    .bind(project)
+    .bind(vec![5u8; 32])
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // (e) Old ephemeral blocks referenced by truth_facts.evidence_ref and truth_witnesses.memory_block_id — MUST survive.
+    sqlx::query(
+        r#"
+        INSERT INTO memory_blocks (mem_id, project, session_id, source_kind, path, raw_content, content_sha256, priority, created_at)
+        VALUES ('mem-truth-ref', $1, NULL, 'bash', '', 'verified evidence', $2, 0.2, $3)
+        "#,
+    )
+    .bind(project)
+    .bind(vec![6u8; 32])
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO memory_blocks (mem_id, project, session_id, source_kind, path, raw_content, content_sha256, priority, created_at)
+        VALUES ('mem-witness-ref', $1, NULL, 'bash', '', 'witness evidence', $2, 0.2, $3)
+        "#,
+    )
+    .bind(project)
+    .bind(vec![7u8; 32])
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let fact_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO truth_facts (project, subject, predicate, value_json, truth_status, evidence_ref)
+        VALUES ($1, 'build', 'status', '"ok"'::jsonb, 'VERIFIED_TRUE', 'mem-truth-ref')
+        RETURNING id
+        "#,
+    )
+    .bind(project)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // (f) session_events (old unprotected, old witness-protected, recent), failed_attempts (old resolved, old unresolved on live session, recent), semantic_map_cache (old, recent).
+    let protected_event_id: i64 = sqlx::query_scalar(
+        "INSERT INTO session_events (project, session_id, event_kind, created_at) VALUES ($1, NULL, 'tool_call', $2) RETURNING event_id",
+    )
+    .bind(project)
+    .bind(old_ts)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO session_events (project, session_id, event_kind, created_at) VALUES ($1, NULL, 'tool_call', $2)",
+    )
+    .bind(project)
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO session_events (project, session_id, event_kind, created_at) VALUES ($1, $2, 'tool_call', $3)",
+    )
+    .bind(project)
+    .bind(recent_session_id)
+    .bind(recent_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO truth_witnesses (project, fact_id, witness_kind, granted_tier, source_event_id, memory_block_id)
+        VALUES ($1, $2, 'EXEC_REPO_ORACLE', 2, $3, 'mem-witness-ref')
+        "#,
+    )
+    .bind(project)
+    .bind(fact_id)
+    .bind(protected_event_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Old resolved failed_attempt -> reclaim
+    sqlx::query(
+        "INSERT INTO failed_attempts (project, session_id, struct_sha256, resolved_at, created_at) VALUES ($1, $2, 'sha-old-resolved', $3, $3)",
+    )
+    .bind(project)
+    .bind(recent_session_id)
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Old unresolved failed_attempt on live session -> preserve
+    sqlx::query(
+        "INSERT INTO failed_attempts (project, session_id, struct_sha256, resolved_at, created_at) VALUES ($1, $2, 'sha-old-live', NULL, $3)",
+    )
+    .bind(project)
+    .bind(recent_session_id)
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Recent failed_attempt -> preserve
+    sqlx::query(
+        "INSERT INTO failed_attempts (project, session_id, struct_sha256, resolved_at, created_at) VALUES ($1, NULL, 'sha-recent', $2, $2)",
+    )
+    .bind(project)
+    .bind(recent_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // semantic_map_cache: 1 old, 1 recent
+    sqlx::query(
+        "INSERT INTO semantic_map_cache (chunk_sha256, predicate_sha256, map_model, matched, created_at) VALUES ('c-old', 'p1', 'm1', true, $1)",
+    )
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO semantic_map_cache (chunk_sha256, predicate_sha256, map_model, matched, created_at) VALUES ('c-recent', 'p1', 'm1', true, $1)",
+    )
+    .bind(recent_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Dry run first (project = None so semantic_map_cache is included too).
+    let dry_opts = GcOptions {
+        older_than: Duration::days(30),
+        project: None,
+        dry_run: true,
+        no_vacuum: false,
+    };
+    let dry_report = run_gc_with_cutoff(&pool, &dry_opts, cutoff).await.unwrap();
+    assert!(dry_report.dry_run);
+    assert!(!dry_report.vacuumed);
+    assert_eq!(dry_report.sessions_deleted, 1);
+    assert_eq!(dry_report.messages_deleted, 2);
+    assert_eq!(dry_report.session_events_deleted, 1);
+    assert_eq!(dry_report.failed_attempts_deleted, 1);
+    assert_eq!(dry_report.semantic_map_cache_deleted, 1);
+    assert_eq!(dry_report.memory_blocks_deleted, 2);
+
+    // Live run WITH VACUUM (ANALYZE) (must succeed outside tx without PG error 25001).
+    let live_opts = GcOptions {
+        older_than: Duration::days(30),
+        project: None,
+        dry_run: false,
+        no_vacuum: false,
+    };
+    let live_report = run_gc_with_cutoff(&pool, &live_opts, cutoff).await.unwrap();
+    assert!(!live_report.dry_run);
+    assert!(live_report.vacuumed);
+    assert_eq!(live_report.sessions_deleted, dry_report.sessions_deleted);
+    assert_eq!(live_report.messages_deleted, dry_report.messages_deleted);
+    assert_eq!(
+        live_report.session_events_deleted,
+        dry_report.session_events_deleted
+    );
+    assert_eq!(
+        live_report.failed_attempts_deleted,
+        dry_report.failed_attempts_deleted
+    );
+    assert_eq!(
+        live_report.semantic_map_cache_deleted,
+        dry_report.semantic_map_cache_deleted
+    );
+    assert_eq!(
+        live_report.memory_blocks_deleted,
+        dry_report.memory_blocks_deleted
+    );
+
+    // Verify all protected rows survived 100% intact.
+    let surviving_blocks: Vec<String> =
+        sqlx::query_scalar("SELECT mem_id FROM memory_blocks WHERE project = $1 ORDER BY mem_id")
+            .bind(project)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        surviving_blocks,
+        vec![
+            "mem-folded-keep",
+            "mem-indexed-file",
+            "mem-kb-doc",
+            "mem-truth-ref",
+            "mem-witness-ref",
+        ]
+    );
+
+    let surviving_sessions: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM sessions WHERE project = $1")
+            .bind(project)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(surviving_sessions, vec![recent_session_id]);
+
+    let surviving_events: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE project = $1")
+            .bind(project)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        surviving_events, 2,
+        "witness-protected + recent event must survive"
+    );
+
+    let surviving_attempts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM failed_attempts WHERE project = $1")
+            .bind(project)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        surviving_attempts, 2,
+        "live-session unresolved + recent attempt must survive"
+    );
+
+    let surviving_cache: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM semantic_map_cache")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        surviving_cache, 1,
+        "recent semantic_map_cache row must survive"
+    );
+}

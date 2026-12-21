@@ -30,6 +30,7 @@
 param(
     [switch]$NonInteractive,
     [switch]$Native,
+    [switch]$Update,
     [switch]$NoMain
 )
 
@@ -301,30 +302,64 @@ function Get-Sha256 {
     return (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
-function Test-Sha256 {
-    param([string]$File, [string]$Sums)
-    $name = Split-Path -Leaf $File
-    $pattern = "\s+$([regex]::Escape($name))$"
-    $line = Get-Content -Path $Sums | Where-Object { $_ -match $pattern } | Select-Object -First 1
-    if (-not $line) { throw "no checksum for $name in SHA256SUMS.txt" }
-    $expected = ($line -split '\s+')[0].ToLowerInvariant()
-    $actual = Get-Sha256 -Path $File
-    if ($expected -ne $actual) {
-        throw "SHA-256 mismatch for $name (expected $expected, got $actual)"
+function Assert-Sha256Digest {
+    param(
+        [string]$File,
+        [string]$Expected,
+        [string]$Label = ""
+    )
+    $name = if ($Label) { $Label } else { Split-Path -Leaf $File }
+    $norm = if ($null -ne $Expected) { $Expected.Trim().ToLowerInvariant() } else { "" }
+    if ($norm -notmatch '^[0-9a-f]{64}$') {
+        Remove-Item -Path $File -Force -ErrorAction SilentlyContinue
+        throw "invalid SHA-256 digest for $name (got '$norm')"
+    }
+    $actual = (Get-Sha256 -Path $File).Trim().ToLowerInvariant()
+    if ($actual -notmatch '^[0-9a-f]{64}$' -or $norm -ne $actual) {
+        Remove-Item -Path $File -Force -ErrorAction SilentlyContinue
+        throw "SHA-256 mismatch for $name (expected $norm, got $actual)"
     }
     Write-Ok "SHA-256 verified: $name"
 }
 
+function Test-Sha256 {
+    param([string]$File, [string]$Sums)
+    $name = Split-Path -Leaf $File
+    $pattern = "\s+\*?$([regex]::Escape($name))\r?$"
+    $line = Get-Content -Path $Sums | Where-Object { $_ -match $pattern } | Select-Object -First 1
+    if (-not $line) {
+        Remove-Item -Path $File -Force -ErrorAction SilentlyContinue
+        throw "no checksum for $name in SHA256SUMS.txt"
+    }
+    $expected = ($line.Trim() -split '\s+')[0].ToLowerInvariant()
+    Assert-Sha256Digest -File $File -Expected $expected -Label $name
+}
+
 function Test-Sha256Value {
     param([string]$File, [string]$ChecksumFile)
+    $name = Split-Path -Leaf $File
     $line = Get-Content -Path $ChecksumFile | Where-Object { $_.Trim() } | Select-Object -First 1
-    if (-not $line) { throw "empty checksum file for $(Split-Path -Leaf $File)" }
-    $expected = ($line -split '\s+')[0].ToLowerInvariant()
-    $actual = Get-Sha256 -Path $File
-    if ($expected -ne $actual) {
-        throw "SHA-256 mismatch for $(Split-Path -Leaf $File) (expected $expected, got $actual)"
+    if (-not $line) {
+        Remove-Item -Path $File -Force -ErrorAction SilentlyContinue
+        throw "empty checksum file for $name"
     }
-    Write-Ok "SHA-256 verified: $(Split-Path -Leaf $File)"
+    $expected = ($line.Trim() -split '\s+')[0].ToLowerInvariant()
+    Assert-Sha256Digest -File $File -Expected $expected -Label $name
+}
+
+function Assert-AuthenticodeValid {
+    param(
+        [string]$Path,
+        [string]$Label = ""
+    )
+    $name = if ($Label) { $Label } else { Split-Path -Leaf $Path }
+    $sig = Get-AuthenticodeSignature -FilePath $Path
+    if (-not $sig -or $sig.Status -ne 'Valid') {
+        Remove-Item -Path $Path -Force -ErrorAction SilentlyContinue
+        $status = if ($sig) { $sig.Status } else { 'Unknown' }
+        throw "Authenticode signature check failed for $name (status: $status)"
+    }
+    Write-Ok "Authenticode signature valid: $name"
 }
 
 function Get-LatestTag {
@@ -415,6 +450,11 @@ function Get-Harness {
         $found += 'claude'
     }
     if ((Test-Path (Join-Path $homeDir '.pi\agent')) -or (Test-Command 'pi')) { $found += 'pi' }
+    if ((Test-Path (Join-Path $homeDir '.gentle-shell\agent')) -or
+        (Test-Path (Join-Path $homeDir '.gentle-shell')) -or
+        (Test-Command 'gentle-shell')) {
+        $found += 'gentle-shell'
+    }
     if (Test-Path (Join-Path $homeDir '.hermes\config.yaml')) { $found += 'hermes' }
     if ((Test-Path (Join-Path $homeDir '.cursor\mcp.json')) -or
         (Test-Path (Join-Path $homeDir '.cursor'))) {
@@ -698,6 +738,7 @@ function Install-AppInstaller {
     $bundle = Join-Path $env:TEMP 'Microsoft.DesktopAppInstaller.msixbundle'
     try {
         Get-File -Url 'https://aka.ms/getwinget' -Out $bundle
+        Assert-AuthenticodeValid -Path $bundle -Label 'Microsoft.DesktopAppInstaller.msixbundle'
         Add-AppxPackage -Path $bundle -ErrorAction Stop
         Update-SessionPath
         if (Test-Command 'winget') {
@@ -883,10 +924,18 @@ function Resolve-DockerDaemon {
 }
 
 function Install-UbuntuRootfs {
-    $rootfs = Join-Path $env:TEMP 'ubuntu-noble-wsl-amd64.rootfs.tar.gz'
-    if (-not (Test-Path $rootfs)) {
-        Write-Info 'downloading the Ubuntu 24.04 (noble) WSL rootfs (~300 MB)'
-        Get-File -Url 'https://cloud-images.ubuntu.com/wsl/noble/current/ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz' -Out $rootfs
+    $rootfsName = 'ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz'
+    $rootfs = Join-Path $env:TEMP $rootfsName
+    $sums = Join-Path $env:TEMP ("ubuntu-noble-SHA256SUMS-" + [guid]::NewGuid().ToString('N'))
+    try {
+        Get-File -Url 'https://cloud-images.ubuntu.com/wsl/noble/current/SHA256SUMS' -Out $sums
+        if (-not (Test-Path $rootfs)) {
+            Write-Info 'downloading the Ubuntu 24.04 (noble) WSL rootfs (~300 MB)'
+            Get-File -Url "https://cloud-images.ubuntu.com/wsl/noble/current/$rootfsName" -Out $rootfs
+        }
+        Test-Sha256 -File $rootfs -Sums $sums
+    } finally {
+        Remove-Item -Path $sums -Force -ErrorAction SilentlyContinue
     }
     $distroDir = Join-Path $env:LOCALAPPDATA 'WSL\Ubuntu-24.04'
     New-Item -ItemType Directory -Path $distroDir -Force | Out-Null
@@ -1397,7 +1446,7 @@ function Install-DockerStack {
         break
     }
 
-    Write-Info 'pulling images; the first boot downloads ~2.3 GB of bge-m3 weights'
+    Write-Info 'pulling images; the first boot downloads ~373 MB of Harrier-0.6B ONNX weights'
     Push-Location $DataDir
     try {
         & docker compose up -d
@@ -1447,7 +1496,9 @@ function Enable-Wsl2Stack {
         $msi = Join-Path $env:TEMP 'wsl_update_x64.msi'
         Write-Info 'downloading the WSL2 kernel update'
         Get-File -Url 'https://wslstorestorage.blob.core.windows.net/wslblob/wsl_update_x64.msi' -Out $msi
+        Assert-AuthenticodeValid -Path $msi -Label 'wsl_update_x64.msi'
         $msiProcess = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait -PassThru
+        Remove-Item -Path $msi -Force -ErrorAction SilentlyContinue
         if ($msiProcess.ExitCode -ne 0 -and $msiProcess.ExitCode -ne 3010) {
             Write-Warn "the WSL2 kernel MSI failed with exit code $($msiProcess.ExitCode)"
             return
@@ -1530,14 +1581,52 @@ function Install-LlamaCppZip {
         # first one whose assets include a Windows x64 CPU zip.
         $releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10' -UseBasicParsing -Headers @{ 'User-Agent' = 'sfoltire-installer' }
         $asset = $null
+        $matchedRelease = $null
         foreach ($release in @($releases)) {
             $candidate = Select-LlamaCppAsset -Assets $release.assets
-            if ($candidate) { $asset = $candidate; break }
+            if ($candidate) {
+                $asset = $candidate
+                $matchedRelease = $release
+                break
+            }
         }
         if (-not $asset) { throw 'no recent llama.cpp release has a Windows x64 CPU zip asset' }
+        $expectedSha = $null
+        if ($asset.PSObject.Properties['digest'] -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+            $expectedSha = $Matches[1].ToLowerInvariant()
+        }
+        $companionAsset = $null
+        if (-not $expectedSha -and $matchedRelease -and $matchedRelease.assets) {
+            $companionAsset = @($matchedRelease.assets) | Where-Object {
+                $_.name -eq ($asset.name + '.sha256') -or $_.name -like 'SHA256SUMS*'
+            } | Select-Object -First 1
+        }
+        if (-not $expectedSha -and -not $companionAsset) {
+            throw "no verifiable SHA-256 digest or checksum asset for $($asset.name)"
+        }
         $zip = Join-Path $env:TEMP $asset.name
         Write-Info "downloading $($asset.name) (~$([math]::Round($asset.size / 1MB)) MB)"
         Get-File -Url $asset.browser_download_url -Out $zip
+        try {
+            if ($expectedSha) {
+                Assert-Sha256Digest -File $zip -Expected $expectedSha -Label $asset.name
+            } else {
+                $sumFile = Join-Path $env:TEMP ("llama-sha-" + [guid]::NewGuid().ToString('N') + '.txt')
+                try {
+                    Get-File -Url $companionAsset.browser_download_url -Out $sumFile
+                    if ($companionAsset.name -like 'SHA256SUMS*') {
+                        Test-Sha256 -File $zip -Sums $sumFile
+                    } else {
+                        Test-Sha256Value -File $zip -ChecksumFile $sumFile
+                    }
+                } finally {
+                    Remove-Item -Path $sumFile -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } catch {
+            Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue
+            throw
+        }
         Expand-Archive -Path $zip -DestinationPath $dest -Force
         Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue
         $exe = Get-ChildItem -Path $dest -Filter 'llama-server.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -1929,6 +2018,7 @@ function Ensure-VcRuntime {
             $exe = Join-Path $env:TEMP ("vc_redist-" + [guid]::NewGuid().ToString('N') + '.exe')
             try {
                 Get-File -Url $VcRedistUrl -Out $exe
+                Assert-AuthenticodeValid -Path $exe -Label 'vc_redist.x64.exe'
                 $process = Start-Process -FilePath $exe -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
                 if ($process.ExitCode -eq 0 -or $process.ExitCode -eq 1638) {
                     Write-Ok 'Visual C++ Redistributable installed'
@@ -2063,32 +2153,50 @@ function Get-EmbedderModelFile {
     New-Item -ItemType Directory -Path $ModelsDir -Force | Out-Null
     $info = $null
     try {
-        $info = Invoke-RestMethod -Uri "https://huggingface.co/api/models/$Repo" -UseBasicParsing
+        $info = Invoke-RestMethod -Uri "https://huggingface.co/api/models/$Repo`?blobs=true" -UseBasicParsing
     } catch {
         Write-Warn "could not query the model repo $Repo`: $($_.Exception.Message)"
         return $null
     }
-    $files = @($info.siblings |
-        ForEach-Object { $_.rfilename } |
-        Where-Object { $_ -like '*.gguf' })
-    if ($files.Count -eq 0) {
+    $ggufSiblings = @($info.siblings | Where-Object { $_.rfilename -like '*.gguf' })
+    if ($ggufSiblings.Count -eq 0) {
         Write-Warn "no .gguf file found in $Repo"
         return $null
     }
-    $pick = $files |
-        Where-Object { $_ -match [regex]::Escape($Quant) } |
-        Sort-Object Length |
+    $sibling = $ggufSiblings |
+        Where-Object { $_.rfilename -match [regex]::Escape($Quant) } |
+        Sort-Object { $_.rfilename.Length } |
         Select-Object -First 1
-    if (-not $pick -and $files.Count -eq 1) { $pick = $files[0] }
-    if (-not $pick) {
-        Write-Warn "no $Quant build found in $Repo (files: $($files -join ', '))"
+    if (-not $sibling -and $ggufSiblings.Count -eq 1) { $sibling = $ggufSiblings[0] }
+    if (-not $sibling) {
+        $names = @($ggufSiblings | ForEach-Object { $_.rfilename })
+        Write-Warn "no $Quant build found in $Repo (files: $($names -join ', '))"
         return $null
     }
+    $expectedSha = $null
+    if ($sibling.PSObject.Properties['lfs'] -and $sibling.lfs -and $sibling.lfs.PSObject.Properties['sha256'] -and $sibling.lfs.sha256) {
+        $expectedSha = [string]$sibling.lfs.sha256
+    } elseif ($sibling.PSObject.Properties['sha256'] -and $sibling.sha256) {
+        $expectedSha = [string]$sibling.sha256
+    }
+    if (-not $expectedSha -or $expectedSha.Trim() -notmatch '^[0-9a-fA-F]{64}$') {
+        Write-Warn "no verifiable SHA-256 digest published for $($sibling.rfilename) in $Repo; aborting download"
+        return $null
+    }
+    $expectedSha = $expectedSha.Trim().ToLowerInvariant()
+    $pick = $sibling.rfilename
     $leaf = ($pick -split '/')[-1]
     $out = Join-Path $ModelsDir $leaf
-    if (Test-Path $out) { return $out }
+    if ((Test-Path $out) -and ((Get-Sha256 -Path $out) -eq $expectedSha)) {
+        Write-Ok "using cached embedder model (SHA-256 verified): $out"
+        return $out
+    }
+    $part = "$out.part"
+    Remove-Item -Path $part -Force -ErrorAction SilentlyContinue
     Write-Info "downloading embedder model $leaf (the first run can take several minutes)..."
-    Get-File -Url "https://huggingface.co/$Repo/resolve/main/$pick" -Out $out
+    Get-File -Url "https://huggingface.co/$Repo/resolve/main/$pick" -Out $part
+    Assert-Sha256Digest -File $part -Expected $expectedSha -Label $leaf
+    Move-Item -Path $part -Destination $out -Force
     Write-Ok "downloaded embedder model: $out"
     return $out
 }
@@ -2267,13 +2375,12 @@ function Install-NativeStack {
     if ((Test-Path $cacheFile) -and ((Get-Sha256 -Path $cacheFile) -eq $PgZipSha256)) {
         Write-Info "using cached $cacheFile"
     } else {
+        $partFile = "$cacheFile.part"
+        Remove-Item -Path $partFile -Force -ErrorAction SilentlyContinue
         Write-Info "downloading $PgZipName (~386 MB, the portable PostgreSQL 17 binaries)..."
-        Get-File -Url $PgZipUrl -Out $cacheFile
-        $actual = Get-Sha256 -Path $cacheFile
-        if ($actual -ne $PgZipSha256) {
-            throw "SHA-256 mismatch for $PgZipName (expected $PgZipSha256, got $actual)"
-        }
-        Write-Ok "SHA-256 verified: $PgZipName"
+        Get-File -Url $PgZipUrl -Out $partFile
+        Assert-Sha256Digest -File $partFile -Expected $PgZipSha256 -Label $PgZipName
+        Move-Item -Path $partFile -Destination $cacheFile -Force
     }
     Expand-Archive -Path $cacheFile -DestinationPath $InstallDir -Force
     $pgBin = Join-Path $PgRoot 'bin'
@@ -2487,6 +2594,108 @@ function Install-NativeStack {
     Write-Host (Format-NativeSummary -InstallDirPath $InstallDir -PgDataPath $PgDataDir -Port $PgPort -WebUiUrl $WebUi)
 }
 
+# --- update ----------------------------------------------------------------
+function Update-Sfoltire {
+    Write-Step 'Update sfoltire'
+    $updated = $false
+    $dockerComposePath = Join-Path $DataDir 'docker-compose.yml'
+    $hasNative = Test-Path $GatewayExe
+    $hasDocker = Test-Path $dockerComposePath
+
+    if ($hasNative -or (-not $hasDocker)) {
+        $tag = Get-LatestTag
+        if (-not $tag) { throw 'GitHub returned no release tag' }
+        Write-Ok "latest release: $tag"
+        $tmp = Join-Path $env:TEMP ("sfoltire-update-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+        $includePgVector = Test-Path $PgRoot
+        try {
+            $base = "https://github.com/$Repo/releases/download/$tag"
+            $asset = 'sfoltire-windows-x86_64.zip'
+            Write-Info "downloading $asset and SHA256SUMS.txt..."
+            Get-File -Url "$base/$asset" -Out (Join-Path $tmp $asset)
+            Get-File -Url "$base/SHA256SUMS.txt" -Out (Join-Path $tmp 'SHA256SUMS.txt')
+            if ($includePgVector) {
+                Write-Info "downloading $PgVectorAsset..."
+                Get-File -Url "$base/$PgVectorAsset" -Out (Join-Path $tmp $PgVectorAsset)
+            }
+            # Verify SHA-256 BEFORE stopping any running binaries.
+            Test-Sha256 -File (Join-Path $tmp $asset) -Sums (Join-Path $tmp 'SHA256SUMS.txt')
+            if ($includePgVector) {
+                Test-Sha256 -File (Join-Path $tmp $PgVectorAsset) -Sums (Join-Path $tmp 'SHA256SUMS.txt')
+            }
+            $trayWasRunning = @(Get-Process -Name 'sfoltire-tray' -ErrorAction SilentlyContinue).Count -gt 0
+            if (-not (Stop-RunningInstalledBinaries)) {
+                throw "sfoltire is still running from $InstallDir; close it (tray Quit) and re-run"
+            }
+            Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
+            New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+            foreach ($name in @('sfoltire.exe', 'sfoltire-tray.exe', 'README.md')) {
+                $source = Join-Path $tmp $name
+                if (Test-Path $source) {
+                    Copy-Item -Path $source -Destination (Join-Path $InstallDir $name) -Force
+                }
+            }
+            if ($includePgVector) {
+                Expand-Archive -Path (Join-Path $tmp $PgVectorAsset) -DestinationPath $PgRoot -Force
+                Write-Ok "updated pgvector in $PgRoot"
+            }
+        } finally {
+            Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Write-Ok "updated binaries in $InstallDir to $tag (.env and pgdata preserved)"
+        if (Test-Path $PgDataDir) {
+            Start-PgIfNeeded | Out-Null
+        }
+        $envPath = Join-Path $InstallDir '.env'
+        if ((Test-Path $envPath) -and (Test-Path $GatewayExe)) {
+            Write-Info 'running: sfoltire migrate'
+            Push-Location $InstallDir
+            try {
+                $code = Invoke-NativeNoPipe -FilePath $GatewayExe -Arguments @('migrate')
+                if ($code -eq 0) {
+                    Write-Ok 'sfoltire migrate finished'
+                } else {
+                    Write-Warn "sfoltire migrate exited with $code"
+                }
+            } finally {
+                Pop-Location
+            }
+        }
+        Install-Shortcuts
+        if ($trayWasRunning) {
+            Start-Tray | Out-Null
+        }
+        $updated = $true
+    }
+
+    if ($hasDocker) {
+        if (Test-DockerDaemon) {
+            Write-Info "updating Docker Compose stack in $DataDir (preserving .env)"
+            Get-FileWithBackup -Url "$RawBase/docker-compose.yml" -Out $dockerComposePath
+            New-Item -ItemType Directory -Path (Join-Path $DataDir 'docker') -Force | Out-Null
+            Get-FileWithBackup -Url "$RawBase/docker/init.sql" -Out (Join-Path $DataDir 'docker\init.sql')
+            Push-Location $DataDir
+            try {
+                & docker compose pull
+                if ($LASTEXITCODE -ne 0) { throw "docker compose pull failed (exit $LASTEXITCODE)" }
+                & docker compose up -d
+                if ($LASTEXITCODE -ne 0) { throw "docker compose up -d failed (exit $LASTEXITCODE)" }
+            } finally {
+                Pop-Location
+            }
+            Write-Ok 'Docker stack updated (.env preserved)'
+            $updated = $true
+        } else {
+            Write-Warn "Docker Compose stack found in $DataDir, but Docker daemon is not running"
+        }
+    }
+
+    if (-not $updated) {
+        Write-Warn 'nothing to update'
+    }
+}
+
 # --- menu ------------------------------------------------------------------
 function Show-Menu {
     while ($true) {
@@ -2501,10 +2710,11 @@ function Show-Menu {
             $helperName = if ($IsLtsc) { 'Windows 10/11 LTSC helper' } else { 'WSL2 + Docker Engine helper' }
             Write-Host "  7) $helperName`: enable WSL2 + Ubuntu + Docker Engine (needs admin)"
         }
+        Write-Host '  p) Update sfoltire (upgrade binaries / Docker stack, keep .env & pgdata)'
         Write-Host '  u) Uninstall sfoltire'
         Write-Host '  0) Exit'
         $max = if ($NeedsWsl2Helper) { 7 } else { 6 }
-        $choice = Read-Choice -Prompt "choose [0-$max, u]" -Default '0'
+        $choice = Read-Choice -Prompt "choose [0-$max, p, u]" -Default '0'
         if ($choice -match '^(b|back)$') {
             Write-Info 'already at the main menu'
             continue
@@ -2521,12 +2731,13 @@ function Show-Menu {
                 if ($NeedsWsl2Helper) {
                     try { Enable-Wsl2Stack } catch { Write-Fail $_.Exception.Message }
                 } else {
-                    Write-Warn "choose 0-$max or u"
+                    Write-Warn "choose 0-$max, p or u"
                 }
             }
+            'p' { try { Update-Sfoltire } catch { Write-Fail $_.Exception.Message } }
             'u' { try { Invoke-UninstallChoice } catch { Write-Fail $_.Exception.Message } }
             '0' { return }
-            default { Write-Warn "choose 0-$max or u" }
+            default { Write-Warn "choose 0-$max, p or u" }
         }
         # An explicit `b` exit returns to the menu immediately: the pause is
         # only for options that actually ran and produced output to read.
@@ -2537,6 +2748,10 @@ function Show-Menu {
 }
 
 if ($NoMain -or $env:SFOLTIRE_NO_MAIN -eq '1') {
+    return
+}
+if ($Update) {
+    Update-Sfoltire
     return
 }
 if ($Native) {

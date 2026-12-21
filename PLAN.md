@@ -144,7 +144,7 @@
 21. - [x] **Commit 20** — **Correcciones Web UI, observabilidad y endurecimiento de `/health`**
     - Fórmula consistente de `SAVED (%)` y sincronización del badge `⚡` con compactaciones reales; selector temporal de vista (`1h · 6h · 24h · 7d · All`) desacoplado de `Limpiar`; columnas `<th>` redimensionables persistidas en `localStorage` (cero `.innerHTML`, paridad `es`/`en`/`zh`); ocultar `watch_roots` sensibles en `/health` no autenticado cuando `SFOLTIRE_API_TOKEN` está configurado.
 
-22. - [ ] **Commit 21** — **Mantenimiento (`sfoltire gc`), Instaladores y CI**
+22. - [x] **Commit 21** — **Mantenimiento (`sfoltire gc`), Instaladores y CI**
     - Subcomando `sfoltire gc --older-than 30d` (limpieza segura de sesiones huérfanas, `session_events` antiguos y bloques efímeros no referenciados + `VACUUM (ANALYZE)`); enmascarado de credenciales en `sfoltire init`; flujo `Update sfoltire` + verificación estricta `SHA-256` en descargas de `install.ps1` / `install.sh`; auditoría de workflows GitHub Actions para compatibilidad total con runners Node 24.
 
 23. - [ ] **Commit 22** — **Benchmarks Finales, Identidad Visual y Release `v0.2.0`**

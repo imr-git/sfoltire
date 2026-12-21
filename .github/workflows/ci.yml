@@ -27,6 +27,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --test hygiene
       - run: cargo check --workspace --all-targets
+      - run: node --check crates/sfoltire-gateway/static/app.js
+      - run: python3 -B -m unittest docker/embedder/test_server.py
+      - run: bash scripts/tests/install-sh-tests.sh
+      - run: bash scripts/tests/uninstall-sh-tests.sh
 
   test:
     runs-on: ubuntu-latest
@@ -75,16 +79,45 @@ jobs:
       - name: Tray tests (Windows)
         if: runner.os == 'Windows'
         run: cargo test --manifest-path crates/sfoltire-tray/Cargo.toml
+      - name: Installer tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File ./scripts/tests/install-native-tests.ps1
+          pwsh -NoProfile -File ./scripts/tests/uninstall-safety-tests.ps1
 
   pgvector-win64:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
+      - name: Configure MSVC x64 developer environment
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio with VC x86/x64 tools not found" }
+          $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+          if (-not (Test-Path $vsDevCmd)) { throw "VsDevCmd.bat not found at $vsDevCmd" }
+          $before = @{}
+          foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
+            $before[$entry.Key.ToUpperInvariant()] = [string]$entry.Value
+          }
+          $envLines = cmd /c "`"$vsDevCmd`" -arch=x64 -host_arch=x64 -no_logo >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "VsDevCmd.bat failed with exit code $LASTEXITCODE" }
+          foreach ($line in $envLines) {
+            if ($line -match "^([^=]+)=(.*)$") {
+              $name = $Matches[1]
+              $val = $Matches[2]
+              if ($name -match "^(PROMPT|_)$") { continue }
+              if ($val -match "[\r\n]") { continue }
+              $key = $name.ToUpperInvariant()
+              if (-not $before.ContainsKey($key) -or $before[$key] -ne $val) {
+                "$name=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              }
+            }
+          }
       - name: Cache pinned PostgreSQL 17 zip
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/postgresql-17.12-1-windows-x64-binaries.zip
           key: pg17-binaries-17.12-a2cd8a77

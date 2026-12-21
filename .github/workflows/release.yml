@@ -45,7 +45,7 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Compress-Archive -Path target/release/sfoltire.exe, crates/sfoltire-tray/target/release/sfoltire-tray.exe, .env.example, README.md -DestinationPath "dist/${{ matrix.asset }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
@@ -54,9 +54,32 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
+      - name: Configure MSVC x64 developer environment
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio with VC x86/x64 tools not found" }
+          $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+          if (-not (Test-Path $vsDevCmd)) { throw "VsDevCmd.bat not found at $vsDevCmd" }
+          $before = @{}
+          foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
+            $before[$entry.Key.ToUpperInvariant()] = [string]$entry.Value
+          }
+          $envLines = cmd /c "`"$vsDevCmd`" -arch=x64 -host_arch=x64 -no_logo >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "VsDevCmd.bat failed with exit code $LASTEXITCODE" }
+          foreach ($line in $envLines) {
+            if ($line -match "^([^=]+)=(.*)$") {
+              $name = $Matches[1]
+              $val = $Matches[2]
+              if ($name -match "^(PROMPT|_)$") { continue }
+              if ($val -match "[\r\n]") { continue }
+              $key = $name.ToUpperInvariant()
+              if (-not $before.ContainsKey($key) -or $before[$key] -ne $val) {
+                "$name=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              }
+            }
+          }
       - name: Fetch portable PostgreSQL 17 (pinned, SHA-256 verified)
         shell: pwsh
         run: ./scripts/ci-fetch-pg17.ps1 -Destination C:\pg17 -CacheFile "${{ runner.temp }}\postgresql-17.12-1-windows-x64-binaries.zip"
@@ -88,7 +111,7 @@ jobs:
       - name: Smoke-test pgvector (live cluster or static DLL validation)
         shell: pwsh
         run: ./scripts/ci-pgvector-smoke.ps1 -PgRoot C:\pg17\pgsql -AllowStaticFallback
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sfoltire-pgvector-pg17-win64.zip
           path: dist/sfoltire-pgvector-pg17-win64.zip
@@ -97,7 +120,7 @@ jobs:
     needs: [build, build-pgvector-win64]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -106,7 +129,7 @@ jobs:
           pattern: sfoltire-*
       - name: Checksums
         run: cd dist && sha256sum sfoltire-* > SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/sfoltire-*
@@ -117,21 +140,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=tag
             type=raw,value=latest
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           push: true
@@ -140,13 +163,13 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - id: embedder_meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}-embedder
           tags: |
             type=ref,event=tag
             type=raw,value=latest
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: ./docker/embedder
           platforms: linux/amd64,linux/arm64

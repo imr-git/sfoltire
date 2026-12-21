@@ -237,7 +237,7 @@ try {
         [pscustomobject]@{ tag_name = 'b13359'; assets = @([pscustomobject]@{ name = 'nightly-tag.txt' }) },
         [pscustomobject]@{ tag_name = 'b13358'; assets = @(
             [pscustomobject]@{ name = 'cudart-llama-bin-win-cuda-12.4-x64.zip' },
-            [pscustomobject]@{ name = 'llama-b13358-bin-win-cpu-x64.zip'; size = 26MB; browser_download_url = 'https://example.invalid/llama-b13358-bin-win-cpu-x64.zip' }) })
+            [pscustomobject]@{ name = 'llama-b13358-bin-win-cpu-x64.zip'; size = 26MB; digest = ('sha256:' + ('a' * 64)); browser_download_url = 'https://example.invalid/llama-b13358-bin-win-cpu-x64.zip' }) })
     $null = Install-LlamaCppZip
     Check 'Install-LlamaCppZip: nightly-only release skipped, CPU zip of next release downloaded' `
         (($script:LlamaDownloadedUrls.Count -eq 1) -and
@@ -249,9 +249,63 @@ try {
     $cudaOnlyResult = Install-LlamaCppZip
     Check 'Install-LlamaCppZip: CUDA-only release downloads nothing and returns null' `
         (($script:LlamaDownloadedUrls.Count -eq 0) -and ($null -eq $cudaOnlyResult))
+
+    # Missing digest (and no companion checksum asset) must fail closed without downloading.
+    $script:LlamaReleasesStub = @(
+        [pscustomobject]@{ tag_name = 'b13358'; assets = @(
+            [pscustomobject]@{ name = 'llama-b13358-bin-win-cpu-x64.zip'; size = 26MB; browser_download_url = 'https://example.invalid/no-digest.zip' }) })
+    $script:LlamaDownloadedUrls = @()
+    $noDigestResult = Install-LlamaCppZip
+    Check 'Install-LlamaCppZip: missing digest fails closed without downloading' `
+        (($script:LlamaDownloadedUrls.Count -eq 0) -and ($null -eq $noDigestResult))
+
+    # Mismatched digest must delete the downloaded zip and return null without extracting.
+    function Get-File {
+        param([string]$Url, [string]$Out)
+        $script:LlamaDownloadedUrls += $Url
+        Set-Content -Path $Out -Value 'tampered-zip-bytes' -Encoding ASCII
+    }
+    $script:LlamaReleasesStub = @(
+        [pscustomobject]@{ tag_name = 'b13358'; assets = @(
+            [pscustomobject]@{ name = 'llama-b13358-bin-win-cpu-x64.zip'; size = 26MB; digest = ('sha256:' + ('b' * 64)); browser_download_url = 'https://example.invalid/bad-digest.zip' }) })
+    $script:LlamaDownloadedUrls = @()
+    $badDigestResult = Install-LlamaCppZip
+    $badZipPath = Join-Path $env:TEMP 'llama-b13358-bin-win-cpu-x64.zip'
+    Check 'Install-LlamaCppZip: digest mismatch deletes zip and returns null' `
+        (($script:LlamaDownloadedUrls.Count -eq 1) -and ($null -eq $badDigestResult) -and (-not (Test-Path $badZipPath)))
+
     Remove-Item -Path Function:Invoke-RestMethod -Force
     Set-Item -Path Function:Get-File -Value $origGetFile
     $InstallDir = $origInstallDir
+
+    # Test-Sha256 strictness: valid space & `*` binary mode, dot-escaping, and delete-on-failure.
+    $shaDir = Join-Path $tmpRoot 'sha-tests'
+    New-Item -ItemType Directory -Path $shaDir -Force | Out-Null
+    $sampleFile = Join-Path $shaDir 'sfoltire-windows-x86_64.zip'
+    Set-Content -Path $sampleFile -Value 'sample payload' -NoNewline -Encoding ASCII
+    $sampleHash = Get-Sha256 -Path $sampleFile
+    $sumsSpace = Join-Path $shaDir 'SHA256SUMS.space.txt'
+    Set-Content -Path $sumsSpace -Value "$sampleHash  sfoltire-windows-x86_64.zip" -Encoding ASCII
+    $okSpace = $true
+    try { Test-Sha256 -File $sampleFile -Sums $sumsSpace } catch { $okSpace = $false }
+    Check 'Test-Sha256: accepts valid 64-hex (space)' ($okSpace -and (Test-Path $sampleFile))
+
+    $sumsStar = Join-Path $shaDir 'SHA256SUMS.star.txt'
+    Set-Content -Path $sumsStar -Value ("$($sampleHash.ToUpperInvariant()) *sfoltire-windows-x86_64.zip") -Encoding ASCII
+    $okStar = $true
+    try { Test-Sha256 -File $sampleFile -Sums $sumsStar } catch { $okStar = $false }
+    Check 'Test-Sha256: accepts valid 64-hex (* binary + uppercase)' ($okStar -and (Test-Path $sampleFile))
+
+    $sumsDot = Join-Path $shaDir 'SHA256SUMS.dot.txt'
+    Set-Content -Path $sumsDot -Value "$sampleHash  sfoltire-windows-x86_64Xzip" -Encoding ASCII
+    $dotThrew = $false
+    try { Test-Sha256 -File $sampleFile -Sums $sumsDot } catch { $dotThrew = $true }
+    Check 'Test-Sha256: rejects dot-confused name and deletes file' ($dotThrew -and (-not (Test-Path $sampleFile)))
+
+    Set-Content -Path $sampleFile -Value 'tampered' -NoNewline -Encoding ASCII
+    $mismatchThrew = $false
+    try { Test-Sha256 -File $sampleFile -Sums $sumsSpace } catch { $mismatchThrew = $true }
+    Check 'Test-Sha256: mismatch throws and deletes file' ($mismatchThrew -and (-not (Test-Path $sampleFile)))
 
     # Stop-before-replace: with nothing running from $InstallDir it is a no-op
     # success (the live-stop path is covered by the Win11 VM run).

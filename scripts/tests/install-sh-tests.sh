@@ -82,6 +82,90 @@ REC_COUNT="$(grep -c '"id":' "$RECORDED_TOOLS_FILE" || true)"
 grep -Fq '"id": "docker"' "$RECORDED_TOOLS_FILE" && check "recorded file contains docker id" ok || check "recorded file contains docker id" fail
 grep -Fq '"name": "FFmpeg"' "$RECORDED_TOOLS_FILE" && check "recorded file contains FFmpeg name" ok || check "recorded file contains FFmpeg name" fail
 
+
+# verify_sha: valid space & binary `*` mode, rejects malformed/mismatch, deletes file on failure, no regex `.` confusion
+SHA_DIR="$TMP_HOME/sha-tests"
+mkdir -p "$SHA_DIR"
+printf 'hello sfoltire\n' >"$SHA_DIR/sfoltire-linux-x86_64.tar.gz"
+VALID_HASH="$(sha256_of "$SHA_DIR/sfoltire-linux-x86_64.tar.gz")"
+printf '%s  sfoltire-linux-x86_64.tar.gz\n' "$VALID_HASH" >"$SHA_DIR/SHA256SUMS.space"
+verify_sha "$SHA_DIR/sfoltire-linux-x86_64.tar.gz" "$SHA_DIR/SHA256SUMS.space" >/dev/null   && check "verify_sha accepts valid 64-hex (space)" ok || check "verify_sha accepts valid 64-hex (space)" fail
+
+printf '%s *sfoltire-linux-x86_64.tar.gz\r\n' "$(printf '%s' "$VALID_HASH" | tr '[:lower:]' '[:upper:]')" >"$SHA_DIR/SHA256SUMS.star"
+verify_sha "$SHA_DIR/sfoltire-linux-x86_64.tar.gz" "$SHA_DIR/SHA256SUMS.star" >/dev/null   && check "verify_sha accepts valid 64-hex (* binary + CRLF + uppercase)" ok || check "verify_sha accepts valid 64-hex (* binary + CRLF + uppercase)" fail
+
+# Regex dot-confusion guard: `sfoltire-linux-x86_64Xtar.gz` must NOT match `sfoltire-linux-x86_64.tar.gz`
+cp "$SHA_DIR/sfoltire-linux-x86_64.tar.gz" "$SHA_DIR/dot-test.tar.gz"
+printf '%s  sfoltire-linux-x86_64Xtar.gz\n' "$VALID_HASH" >"$SHA_DIR/SHA256SUMS.dot"
+cp "$SHA_DIR/dot-test.tar.gz" "$SHA_DIR/sfoltire-linux-x86_64.tar.gz"
+if verify_sha "$SHA_DIR/sfoltire-linux-x86_64.tar.gz" "$SHA_DIR/SHA256SUMS.dot" >/dev/null 2>&1; then
+  check "verify_sha rejects regex dot-confused name" fail
+else
+  [ ! -e "$SHA_DIR/sfoltire-linux-x86_64.tar.gz" ]     && check "verify_sha rejects regex dot-confused name and deletes file" ok     || check "verify_sha rejects regex dot-confused name and deletes file" fail
+fi
+
+# Mismatch deletes file
+printf 'tampered' >"$SHA_DIR/sfoltire-linux-x86_64.tar.gz"
+if verify_sha "$SHA_DIR/sfoltire-linux-x86_64.tar.gz" "$SHA_DIR/SHA256SUMS.space" >/dev/null 2>&1; then
+  check "verify_sha rejects mismatch" fail
+else
+  [ ! -e "$SHA_DIR/sfoltire-linux-x86_64.tar.gz" ]     && check "verify_sha deletes file on mismatch" ok     || check "verify_sha deletes file on mismatch" fail
+fi
+
+# Malformed checksum (not 64 hex) deletes file
+printf 'hello' >"$SHA_DIR/sfoltire-linux-x86_64.tar.gz"
+printf 'not-a-valid-sha  sfoltire-linux-x86_64.tar.gz\n' >"$SHA_DIR/SHA256SUMS.bad"
+if verify_sha "$SHA_DIR/sfoltire-linux-x86_64.tar.gz" "$SHA_DIR/SHA256SUMS.bad" >/dev/null 2>&1; then
+  check "verify_sha rejects malformed hash" fail
+else
+  [ ! -e "$SHA_DIR/sfoltire-linux-x86_64.tar.gz" ]     && check "verify_sha deletes file on malformed hash" ok     || check "verify_sha deletes file on malformed hash" fail
+fi
+
+# update_sfoltire: valid SHA-256 replaces binary & preserves .env; invalid SHA-256 leaves binary untouched
+UPD_ROOT="$TMP_HOME/update-test"
+BIN_DIR="$UPD_ROOT/bin"
+DATA_DIR="$UPD_ROOT/data"
+ASSET="sfoltire-linux-x86_64.tar.gz"
+mkdir -p "$BIN_DIR" "$DATA_DIR" "$UPD_ROOT/server"
+printf '#!/usr/bin/env bash\necho old-version\n' >"$BIN_DIR/sfoltire"
+chmod +x "$BIN_DIR/sfoltire"
+printf 'DATABASE_URL=postgres://keep:me@127.0.0.1:5433/sfoltire\n' >"$BIN_DIR/.env"
+
+# Build release tarball for new version
+mkdir -p "$UPD_ROOT/pkg"
+printf '#!/usr/bin/env bash\nif [ "${1:-}" = "migrate" ]; then exit 0; fi\necho new-version\n' >"$UPD_ROOT/pkg/sfoltire"
+chmod +x "$UPD_ROOT/pkg/sfoltire"
+tar -czf "$UPD_ROOT/server/$ASSET" -C "$UPD_ROOT/pkg" sfoltire
+NEW_TAR_SHA="$(sha256_of "$UPD_ROOT/server/$ASSET")"
+printf '%s  %s\n' "$NEW_TAR_SHA" "$ASSET" >"$UPD_ROOT/server/SHA256SUMS.txt"
+
+latest_tag() { printf '%s' "v9.9.9"; }
+db_ready() { return 1; }
+fetch() {
+  local url="$1" out="$2"
+  case "$url" in
+    *"/$ASSET") cp "$UPD_ROOT/server/$ASSET" "$out" ;;
+    *"/SHA256SUMS.txt") cp "$UPD_ROOT/server/SHA256SUMS.txt" "$out" ;;
+    *) return 1 ;;
+  esac
+}
+
+# First: invalid SHA-256 must fail without touching existing binary or .env
+printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$ASSET" >"$UPD_ROOT/server/SHA256SUMS.txt"
+if update_sfoltire >/dev/null 2>&1; then
+  check "update_sfoltire rejects bad SHA-256" fail
+else
+  [ "$("$BIN_DIR/sfoltire")" = "old-version" ]     && grep -Fq "keep:me" "$BIN_DIR/.env"     && check "update_sfoltire rejects bad SHA-256 without touching binary or .env" ok     || check "update_sfoltire rejects bad SHA-256 without touching binary or .env" fail
+fi
+
+# Second: valid SHA-256 replaces binary and keeps .env intact
+printf '%s  %s\n' "$NEW_TAR_SHA" "$ASSET" >"$UPD_ROOT/server/SHA256SUMS.txt"
+if update_sfoltire >/dev/null 2>&1; then
+  [ "$("$BIN_DIR/sfoltire")" = "new-version" ]     && grep -Fq "keep:me" "$BIN_DIR/.env"     && check "update_sfoltire upgrades binary on valid SHA-256 and preserves .env" ok     || check "update_sfoltire upgrades binary on valid SHA-256 and preserves .env" fail
+else
+  check "update_sfoltire upgrades binary on valid SHA-256 and preserves .env" fail
+fi
+
 if [ "$FAILURES" -ne 0 ]; then
   printf 'FAILURES: %s\n' "$FAILURES"
   exit 1

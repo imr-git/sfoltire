@@ -177,6 +177,9 @@ harness_list() {
     found="$found claude"
   fi
   if [ -d "$HOME/.pi/agent" ] || have pi; then found="$found pi"; fi
+  if [ -d "$HOME/.gentle-shell/agent" ] || [ -d "$HOME/.gentle-shell" ] || have gentle-shell; then
+    found="$found gentle-shell"
+  fi
   if [ -f "$HOME/.hermes/config.yaml" ]; then found="$found hermes"; fi
   if [ -f "$HOME/.cursor/mcp.json" ] || [ -d "$HOME/.cursor" ]; then found="$found cursor"; fi
   if [ -d "$HOME/.gemini/antigravity" ]; then found="$found antigravity"; fi
@@ -263,12 +266,31 @@ sha256_of() {
 }
 
 verify_sha() { # verify_sha FILE SHA256SUMS
-  local name want got
-  name="$(basename "$1")"
-  want="$(grep "  *${name}\$" "$2" | awk '{print $1}' | head -1 || true)"
-  [ -n "$want" ] || { warn "no checksum for $name in SHA256SUMS.txt"; return 1; }
-  got="$(sha256_of "$1")" || return 1
-  [ "$want" = "$got" ] || { warn "SHA-256 mismatch for $name (expected $want, got $got)"; return 1; }
+  local file="$1" sums="$2" name want got
+  name="$(basename "$file")"
+  want="$(awk -v name="$name" '
+    {
+      sub(/\r$/, "")
+      if (NF >= 2 && ($2 == name || $2 == "*" name)) {
+        print tolower($1)
+        exit
+      }
+    }
+  ' "$sums" 2>/dev/null || true)"
+  if ! printf '%s\n' "$want" | grep -Eq '^[0-9a-f]{64}$'; then
+    warn "no valid SHA-256 checksum for $name in $(basename "$sums")"
+    rm -f "$file"
+    return 1
+  fi
+  got="$(sha256_of "$file" | tr '[:upper:]' '[:lower:]' | tr -d '\r')" || {
+    rm -f "$file"
+    return 1
+  }
+  if ! printf '%s\n' "$got" | grep -Eq '^[0-9a-f]{64}$' || [ "$want" != "$got" ]; then
+    warn "SHA-256 mismatch for $name (expected $want, got $got)"
+    rm -f "$file"
+    return 1
+  fi
   ok "SHA-256 verified: $name"
 }
 
@@ -1399,7 +1421,7 @@ install_docker_stack() {
     break
   done
 
-  info "pulling images (first boot downloads ~2.3 GB of bge-m3 weights)"
+  info "pulling images (first boot downloads ~373 MB of Harrier-0.6B ONNX weights)"
   ( cd "$DATA_DIR" && docker compose up -d ) || { warn "docker compose failed"; return 1; }
   if wait_for_port 127.0.0.1 5433 30; then
     ok "PostgreSQL is listening on :5433"
@@ -1584,14 +1606,115 @@ EOF
   done
 }
 
+# -- update ---------------------------------------------------------------
+stop_running_gateway() {
+  local pid="" stopped=0 i
+  if [ -f "$DATA_DIR/sfoltire.pid" ]; then
+    pid="$(tr -d '[:space:]' <"$DATA_DIR/sfoltire.pid" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      stopped=1
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.5
+      done
+    fi
+    rm -f "$DATA_DIR/sfoltire.pid"
+  fi
+  if [ "$stopped" -eq 0 ] && have pgrep; then
+    local pids
+    pids="$(pgrep -f "$BIN_DIR/sfoltire serve" 2>/dev/null || true)"
+    if [ -n "$pids" ]; then
+      stopped=1
+      for pid in $pids; do
+        kill "$pid" 2>/dev/null || true
+      done
+      sleep 1
+    fi
+  fi
+  return $((1 - stopped))
+}
+
+update_sfoltire() {
+  step "Update sfoltire"
+  local updated=0
+  local has_native=0 has_docker=0
+  [ -x "$BIN_DIR/sfoltire" ] && has_native=1
+  [ -f "$DATA_DIR/docker-compose.yml" ] && has_docker=1
+
+  if [ "$has_native" -eq 1 ] || [ "$has_docker" -eq 0 ]; then
+    if [ -z "$ASSET" ]; then
+      warn "no prebuilt archive for $OS/$ARCH"
+      if [ "$has_docker" -eq 0 ]; then return 1; fi
+    else
+      local tag tmp staged was_running=0
+      tag="$(latest_tag)" || { warn "could not read the latest release from GitHub"; return 1; }
+      [ -n "$tag" ] || { warn "GitHub returned no release tag"; return 1; }
+      ok "latest release: $tag"
+      tmp="$(mktemp -d)"
+      info "downloading ${ASSET} and SHA256SUMS.txt..."
+      fetch "https://github.com/${REPO}/releases/download/${tag}/${ASSET}" "$tmp/${ASSET}"         || { warn "download failed: $ASSET"; rm -rf "$tmp"; return 1; }
+      fetch "https://github.com/${REPO}/releases/download/${tag}/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt"         || { warn "download failed: SHA256SUMS.txt"; rm -rf "$tmp"; return 1; }
+      # Verify SHA-256 BEFORE stopping any running process or touching the installed binary.
+      verify_sha "$tmp/${ASSET}" "$tmp/SHA256SUMS.txt"         || { rm -rf "$tmp"; return 1; }
+      tar -xzf "$tmp/${ASSET}" -C "$tmp"         || { warn "could not extract $ASSET"; rm -rf "$tmp"; return 1; }
+      if [ ! -f "$tmp/sfoltire" ]; then
+        warn "archive $ASSET did not contain sfoltire binary"
+        rm -rf "$tmp"
+        return 1
+      fi
+      if stop_running_gateway; then
+        was_running=1
+        info "stopped running sfoltire gateway for upgrade"
+      fi
+      mkdir -p "$BIN_DIR"
+      staged="$BIN_DIR/.sfoltire.new.$$"
+      cp "$tmp/sfoltire" "$staged"         || { warn "could not stage sfoltire in $BIN_DIR"; rm -rf "$tmp" "$staged"; return 1; }
+      chmod 0755 "$staged"
+      mv -f "$staged" "$BIN_DIR/sfoltire"         || { warn "could not replace $BIN_DIR/sfoltire"; rm -rf "$tmp" "$staged"; return 1; }
+      rm -rf "$tmp"
+      ok "updated $BIN_DIR/sfoltire to $tag (.env preserved)"
+      if [ -f "$BIN_DIR/.env" ] && db_ready "$BIN_DIR"; then
+        info "running: sfoltire migrate"
+        ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" migrate ) || warn "sfoltire migrate did not finish"
+      fi
+      if [ "$was_running" -eq 1 ]; then
+        start_gateway
+      fi
+      updated=1
+    fi
+  fi
+
+  if [ "$has_docker" -eq 1 ]; then
+    if have docker && docker_daemon_ok; then
+      info "updating Docker Compose stack in $DATA_DIR (preserving .env)"
+      fetch_with_backup "$RAW/docker-compose.yml" "$DATA_DIR/docker-compose.yml"         || { warn "could not download docker-compose.yml"; return 1; }
+      mkdir -p "$DATA_DIR/docker"
+      fetch_with_backup "$RAW/docker/init.sql" "$DATA_DIR/docker/init.sql"         || { warn "could not download docker/init.sql"; return 1; }
+      ( cd "$DATA_DIR" && docker compose pull && docker compose up -d )         || { warn "docker compose update failed"; return 1; }
+      ok "Docker stack updated (.env preserved)"
+      updated=1
+    else
+      warn "Docker Compose stack found in $DATA_DIR, but Docker daemon is not running"
+    fi
+  fi
+
+  [ "$updated" -eq 1 ]
+}
+
 # -- main -----------------------------------------------------------------
 main() {
   detect_platform
+  if [ "${1:-}" = "--update" ]; then
+    update_sfoltire
+    return $?
+  fi
   header
   if [ -z "$INPUT" ]; then
     say ""
     info "non-interactive stdin: nothing to ask. Re-run in a terminal, or use:"
     info "  bash install.sh            (interactive menu)"
+    info "  bash install.sh --update   (upgrade installed binary / Docker stack)"
     info "  sfoltire init / sfoltire integrate --all   (after installing the binary)"
     return 0
   fi
@@ -1602,9 +1725,10 @@ main() {
     say "  3) Connect coding harnesses only (MCP + Agent Skill)"
     say "  4) Local embedder (llama.cpp + embedding model picker)"
     say "  5) Install Optional Tools (LLM runtime - pick one, FFmpeg, Docker, PostgreSQL)"
+    say "  6) Update sfoltire (upgrade binary / Docker stack, keep .env & data)"
     say "  u) Uninstall sfoltire"
     say "  0) Exit"
-    ask "choose [0-5, u, b]: " "0"
+    ask "choose [0-6, u, b]: " "0"
     case "$NAV" in
       quit) return 0 ;;
       back) info "already at the main menu"; continue ;;
@@ -1616,9 +1740,10 @@ main() {
       3) integrate_only || warn "option 3 did not finish" ;;
       4) install_embedder || warn "option 4 did not finish" ;;
       5) install_missing_tools || warn "option 5 did not finish" ;;
+      6) update_sfoltire || warn "option 6 did not finish" ;;
       u|U) uninstall_sfoltire || warn "uninstall did not finish" ;;
       0|q|Q) return 0 ;;
-      *) warn "choose 0-5 or u" ;;
+      *) warn "choose 0-6 or u" ;;
     esac
     # `b` exits return immediately; the pause is only after real work.
     if [ "$PAUSE_SKIP" = "1" ]; then continue; fi

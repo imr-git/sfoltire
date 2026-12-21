@@ -1,5 +1,6 @@
 pub mod count;
 pub mod failed_attempts;
+pub mod gc;
 pub mod introspect;
 pub mod models;
 pub mod search;

@@ -11,6 +11,7 @@
 //! sfoltire watch    # incremental reindex while you edit
 //! sfoltire query    # hybrid search from the terminal
 //! sfoltire bench    # synthetic retrieval benchmark
+//! sfoltire gc       # reclaim expired sessions/events/blocks + VACUUM (ANALYZE)
 //! ```
 
 use std::path::PathBuf;
@@ -181,6 +182,24 @@ enum Command {
         /// Exit non-zero (code 2) if any pattern hits are found in persisted rows.
         #[arg(long)]
         strict: bool,
+    },
+    /// Safely reclaim expired sessions, old events, and unreferenced ephemeral memory blocks.
+    Gc {
+        /// Retention window (`<N>h`, `<N>d`, `<N>w`, minimum `1h`, maximum `36500d`).
+        #[arg(long, default_value = "30d")]
+        older_than: String,
+        /// Restrict cleanup to a single project slug (default: all projects).
+        #[arg(long)]
+        project: Option<String>,
+        /// Compute and print reclaimable row counts without deleting or running VACUUM.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip post-delete `VACUUM (ANALYZE)`.
+        #[arg(long)]
+        no_vacuum: bool,
+        /// Emit the GC report as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -597,6 +616,46 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
             }
             if strict && !report.clean {
                 std::process::exit(2);
+            }
+        }
+
+        Command::Gc {
+            older_than,
+            project,
+            dry_run,
+            no_vacuum,
+            json,
+        } => {
+            let retention = sfoltire_gateway::db::gc::parse_retention_duration(&older_than)?;
+            let pool = store::connect(&cfg.database_url, 2).await?;
+            let opts = sfoltire_gateway::db::gc::GcOptions {
+                older_than: retention,
+                project,
+                dry_run,
+                no_vacuum,
+            };
+            let report = sfoltire_gateway::db::gc::run_gc(&pool, &opts).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let mode = if report.dry_run { "dry-run" } else { "applied" };
+                let scope = report.project.as_deref().unwrap_or("*");
+                println!(
+                    "gc ({mode}): cutoff={} project={scope} vacuumed={} elapsed_ms={}",
+                    report.cutoff.to_rfc3339(),
+                    report.vacuumed,
+                    report.elapsed_ms
+                );
+                println!("  sessions:           {}", report.sessions_deleted);
+                println!("  messages:           {}", report.messages_deleted);
+                println!("  session_events:     {}", report.session_events_deleted);
+                println!("  failed_attempts:    {}", report.failed_attempts_deleted);
+                println!(
+                    "  semantic_map_cache: {}",
+                    report.semantic_map_cache_deleted
+                );
+                println!("  memory_blocks:      {}", report.memory_blocks_deleted);
+                println!("  total:              {}", report.total_rows());
             }
         }
     }

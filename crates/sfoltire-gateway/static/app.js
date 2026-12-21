@@ -2476,7 +2476,8 @@ async function generateReport() {
           f.adjudication_state === "CONTESTED" || f.adjudication_state === "CONSENSUS_SUPPORTED"
             ? f.adjudication_state
             : f.truth_status;
-        const tierSuffix = f.evidence_tier ? ` (${f.evidence_tier})` : "";
+        const tier = formatEvidenceTier(f.evidence_tier);
+        const tierSuffix = tier ? ` (${tier})` : "";
         lines.push(
           `| ${f.id} | ${adj}${tierSuffix} | \`${f.subject}\` | \`${f.predicate}\` | ${f.author_agent || "—"} | ${val} | ${fmtTime(f.created_at)} |`
         );
@@ -2804,7 +2805,7 @@ async function runSearch(event) {
     .filter(Boolean);
   const globalSearch = Boolean($("#search-global")?.checked);
   const payload = {
-    query: query || regex,
+    query,
     project: globalSearch ? "*" : $("#search-project").value.trim() || currentProject(),
     top_k: Number($("#search-top-k").value) || 10,
     include_ppr: $("#search-ppr").checked,
@@ -2889,6 +2890,17 @@ async function deleteTruthFact(id) {
   await refreshTruth();
 }
 
+function formatEvidenceTier(raw) {
+  if (raw === null || raw === undefined || raw === "") return "";
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 3) {
+    return `T${raw}`;
+  }
+  const s = String(raw).trim().toUpperCase();
+  if (/^[0-3]$/.test(s)) return `T${s}`;
+  if (/^T[0-3]$/.test(s)) return s;
+  return "";
+}
+
 function renderTruth() {
   const host = $("#truth-table");
   renderBlackboardSummary();
@@ -2911,7 +2923,7 @@ function renderTruth() {
       fact.adjudication_state === "CONTESTED" || fact.adjudication_state === "CONSENSUS_SUPPORTED"
         ? fact.adjudication_state
         : fact.truth_status;
-    const tier = fact.evidence_tier ? String(fact.evidence_tier).toUpperCase() : "";
+    const tier = formatEvidenceTier(fact.evidence_tier);
     const tierTip = tier ? t("tier_tip_" + tier) : "";
     const valStr = valueText(fact.value_json);
     const evStr = fact.evidence_ref || fact.evidence_type || "—";
