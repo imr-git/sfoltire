@@ -147,6 +147,22 @@ const I18N = {
     connect_skill_download: "Descargar SKILL.md",
     connect_endpoint_line: "Endpoint activo {{endpoint}}/v1 · binario {{exe}} · directorio de trabajo {{cwd}}",
     connect_endpoint_line_docker: "Endpoint activo {{endpoint}}/v1 · ejecutando dentro de Docker (comando `docker exec`)",
+    range_all: "Todo",
+    splitter_tip: "Arrastrá para redimensionar · Doble clic para restaurar",
+    btn_reset_layout: "Restaurar diseño",
+    layout_reset_ok: "Diseño restaurado a los valores por defecto.",
+    msg_no_visible_text: "(sin texto visible — solo razonamiento o llamadas a herramientas)",
+    st_CONTESTED: "EN DISPUTA",
+    st_CONSENSUS_SUPPORTED: "CONSENSO",
+    tier_tip_T0: "T0 — Afirmación sin verificar",
+    tier_tip_T1: "T1 — Evidencia de observación o cita",
+    tier_tip_T2: "T2 — Evidencia de ejecución / test verificable",
+    tier_tip_T3: "T3 — Evidencia determinística / autoritativa",
+    search_regex_label: "Regex (opcional)",
+    search_expand_label: "Expandir términos (separados por coma)",
+    search_empty_err: "Ingresá una consulta o una expresión regular.",
+    connect_tab_http_mcp: "HTTP MCP / Claude & Codex",
+    connect_note_http_mcp: "Usá el endpoint nativo Streamable HTTP MCP o los traductores directos de Anthropic (/v1/messages) y OpenAI Responses (/v1/responses).",
   },
   en: {
     tagline: "context gateway · 4-leg hybrid RAG · multi-agent blackboard",
@@ -287,6 +303,22 @@ const I18N = {
     connect_skill_download: "Download SKILL.md",
     connect_endpoint_line: "Active endpoint {{endpoint}}/v1 · binary {{exe}} · working directory {{cwd}}",
     connect_endpoint_line_docker: "Active endpoint {{endpoint}}/v1 · running inside Docker (`docker exec` command)",
+    range_all: "All",
+    splitter_tip: "Drag to resize · Double-click to reset",
+    btn_reset_layout: "Reset Layout",
+    layout_reset_ok: "Layout reset to defaults.",
+    msg_no_visible_text: "(no visible text — reasoning or tool calls only)",
+    st_CONTESTED: "CONTESTED",
+    st_CONSENSUS_SUPPORTED: "CONSENSUS",
+    tier_tip_T0: "T0 — Unverified claim",
+    tier_tip_T1: "T1 — Observation or citation evidence",
+    tier_tip_T2: "T2 — Verifiable execution / test evidence",
+    tier_tip_T3: "T3 — Deterministic / authoritative evidence",
+    search_regex_label: "Regex (optional)",
+    search_expand_label: "Expand terms (comma separated)",
+    search_empty_err: "Enter a query or a regex pattern.",
+    connect_tab_http_mcp: "HTTP MCP / Claude & Codex",
+    connect_note_http_mcp: "Use the native Streamable HTTP MCP endpoint or the direct Anthropic (/v1/messages) and OpenAI Responses (/v1/responses) protocol translators.",
   },
   zh: {
     tagline: "上下文网关 · 四路混合 RAG · 多智能体黑板",
@@ -427,6 +459,22 @@ const I18N = {
     connect_skill_download: "下载 SKILL.md",
     connect_endpoint_line: "当前端点 {{endpoint}}/v1 · 二进制文件 {{exe}} · 工作目录 {{cwd}}",
     connect_endpoint_line_docker: "当前端点 {{endpoint}}/v1 · 在 Docker 容器内运行（`docker exec` 命令）",
+    range_all: "全部",
+    splitter_tip: "拖动调整宽度 · 双击重置",
+    btn_reset_layout: "重置布局",
+    layout_reset_ok: "布局已恢复默认设置。",
+    msg_no_visible_text: "（无可见文本 — 仅推理或工具调用）",
+    st_CONTESTED: "有争议",
+    st_CONSENSUS_SUPPORTED: "共识支持",
+    tier_tip_T0: "T0 — 未验证声明",
+    tier_tip_T1: "T1 — 观察或引用证据",
+    tier_tip_T2: "T2 — 可验证的执行/测试证据",
+    tier_tip_T3: "T3 — 确定性/权威证据",
+    search_regex_label: "正则（可选）",
+    search_expand_label: "扩展词（逗号分隔）",
+    search_empty_err: "请输入查询词或正则表达式。",
+    connect_tab_http_mcp: "HTTP MCP / Claude & Codex",
+    connect_note_http_mcp: "使用原生 Streamable HTTP MCP 端点，或直接使用 Anthropic（/v1/messages）和 OpenAI Responses（/v1/responses）协议转换器。",
   },
 };
 
@@ -436,6 +484,7 @@ const state = {
   theme: localStorage.getItem("sfoltire.theme") || "dark",
   lang: localStorage.getItem("sfoltire.lang") || "es",
   dateFormat: localStorage.getItem("sfoltire.dateFormat") || "24h",
+  sessionsRange: localStorage.getItem("sfoltire.sessionsRange") || "all",
   langSyncedOnce: Boolean(localStorage.getItem("sfoltire.lang")),
   auto: localStorage.getItem("sfoltire.auto") !== "0",
   health: null,
@@ -609,7 +658,197 @@ function parseSortValue(raw) {
   return { kind: "str", num: 0, str: s.toLowerCase() };
 }
 
-function table(headers, rows, emptyText, headerTitles) {
+const RESIZABLE_PANEL_IDS = [
+  "sessions-table",
+  "messages",
+  "blocks-table",
+  "jobs-container",
+  "embed-queues-table",
+  "truth-table",
+  "kbs-table",
+  "graph-hubs-table",
+  "graph-edges-table",
+];
+
+function readJsonStorage(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeJsonStorage(key, obj) {
+  try {
+    localStorage.setItem(key, JSON.stringify(obj));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function restorePanelHeights() {
+  const saved = readJsonStorage("sfoltire.panelHeights");
+  for (const id of RESIZABLE_PANEL_IDS) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const px = Number(saved[id]);
+    if (Number.isFinite(px) && px >= 80) {
+      el.style.height = `${Math.round(px)}px`;
+      if (id === "messages") el.style.flex = "0 0 auto";
+    }
+  }
+}
+
+function wirePanelHeightPersistence() {
+  restorePanelHeights();
+  let activeEl = null;
+  let activeId = "";
+  let startHeight = 0;
+  let startStyleHeight = "";
+
+  const commitHeight = (el, id) => {
+    if (!el || !id) return;
+    if (el.offsetParent === null) return;
+    if (el.style.height === startStyleHeight) return;
+    if (id === "messages") el.style.flex = "0 0 auto";
+    const hPx = Math.round(el.offsetHeight);
+    if (hPx < 80) return;
+    if (Math.abs(hPx - startHeight) < 2) return;
+    el.style.height = `${hPx}px`;
+    const saved = readJsonStorage("sfoltire.panelHeights");
+    saved[id] = hPx;
+    writeJsonStorage("sfoltire.panelHeights", saved);
+    startHeight = hPx;
+    startStyleHeight = el.style.height;
+  };
+
+  let ro = null;
+  if (typeof ResizeObserver === "function") {
+    ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const el = entry.target;
+        if (el !== activeEl) continue;
+        if (el.offsetParent === null || el.offsetHeight < 80) continue;
+        if (activeId === "messages" && el.style.height !== startStyleHeight) {
+          el.style.flex = "0 0 auto";
+        }
+      }
+    });
+  }
+
+  for (const id of RESIZABLE_PANEL_IDS) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (ro) ro.observe(el);
+    el.addEventListener("pointerdown", () => {
+      if (el.offsetParent === null || el.offsetHeight < 80) return;
+      activeEl = el;
+      activeId = id;
+      startHeight = Math.round(el.offsetHeight);
+      startStyleHeight = el.style.height;
+    });
+  }
+
+  const finish = () => {
+    if (activeEl) {
+      commitHeight(activeEl, activeId);
+      activeEl = null;
+      activeId = "";
+      startStyleHeight = "";
+    }
+  };
+  window.addEventListener("pointerup", finish);
+  window.addEventListener("pointercancel", finish);
+}
+
+function applySessionsSplitPct(pctVal) {
+  const split = $(".sessions-split");
+  if (!split) return;
+  const clamped = Math.min(72, Math.max(28, Number(pctVal) || 46));
+  split.style.setProperty("--sessions-split-left", `${clamped.toFixed(2)}fr`);
+  split.style.setProperty("--sessions-split-right", `${(100 - clamped).toFixed(2)}fr`);
+}
+
+function wireSessionsSplitter() {
+  const split = $(".sessions-split");
+  const splitter = $("#sessions-splitter");
+  if (!split || !splitter) return;
+  const stored = Number(localStorage.getItem("sfoltire.sessionsSplitPct"));
+  if (Number.isFinite(stored) && stored >= 28 && stored <= 72) {
+    applySessionsSplitPct(stored);
+  }
+  let dragging = false;
+  let moved = false;
+  let lastPct = Number.isFinite(stored) && stored >= 28 && stored <= 72 ? stored : 46;
+
+  splitter.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    dragging = true;
+    moved = false;
+    splitter.classList.add("dragging");
+    splitter.setPointerCapture(ev.pointerId);
+  });
+  splitter.addEventListener("pointermove", (ev) => {
+    if (!dragging) return;
+    const rect = split.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pctVal = Math.min(72, Math.max(28, ((ev.clientX - rect.left) / rect.width) * 100));
+    moved = true;
+    lastPct = pctVal;
+    applySessionsSplitPct(pctVal);
+  });
+  const endDrag = (ev) => {
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove("dragging");
+    if (ev && ev.pointerId != null && splitter.hasPointerCapture(ev.pointerId)) {
+      splitter.releasePointerCapture(ev.pointerId);
+    }
+    if (moved) {
+      localStorage.setItem("sfoltire.sessionsSplitPct", lastPct.toFixed(2));
+    }
+  };
+  splitter.addEventListener("pointerup", endDrag);
+  splitter.addEventListener("pointercancel", endDrag);
+  splitter.addEventListener("dblclick", (ev) => {
+    ev.preventDefault();
+    lastPct = 46;
+    localStorage.removeItem("sfoltire.sessionsSplitPct");
+    split.style.removeProperty("--sessions-split-left");
+    split.style.removeProperty("--sessions-split-right");
+  });
+}
+
+function resetUserLayout() {
+  localStorage.removeItem("sfoltire.panelHeights");
+  localStorage.removeItem("sfoltire.colWidths");
+  localStorage.removeItem("sfoltire.sessionsSplitPct");
+  for (const id of RESIZABLE_PANEL_IDS) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.style.height = "";
+    if (id === "messages") el.style.flex = "";
+  }
+  const split = $(".sessions-split");
+  if (split) {
+    split.style.removeProperty("--sessions-split-left");
+    split.style.removeProperty("--sessions-split-right");
+  }
+  state.sigs = {};
+  renderSessions();
+  renderBlocks();
+  renderTruth();
+  renderKnowledgeBases();
+  renderSystem();
+  if ($("#tab-graph")?.classList.contains("active")) refreshGraph().catch(() => {});
+  toast(t("layout_reset_ok"));
+}
+
+function table(headers, rows, emptyText, headerTitles, tableId) {
   const tbody = h("tbody");
   if (!rows.length) {
     tbody.append(
@@ -619,16 +858,100 @@ function table(headers, rows, emptyText, headerTitles) {
     for (const row of rows) tbody.append(row);
   }
 
+  const allColWidths = tableId ? readJsonStorage("sfoltire.colWidths") : {};
+  const savedCols = tableId && allColWidths[tableId] && typeof allColWidths[tableId] === "object"
+    ? allColWidths[tableId]
+    : null;
+  let hasSavedCols = false;
+  const cols = headers.map((_, colIdx) => {
+    const col = h("col");
+    const w = savedCols ? Number(savedCols[colIdx]) : NaN;
+    if (Number.isFinite(w) && w >= 48) {
+      col.style.width = `${Math.round(w)}px`;
+      hasSavedCols = true;
+    }
+    return col;
+  });
+  const colgroup = h("colgroup", {}, ...cols);
+
   let sortCol = -1;
   let sortDir = 1;
+  let suppressSortUntil = 0;
+  let tbl = null;
   const ths = headers.map((label, colIdx) => {
     const isAction = !label;
     const isNum = Boolean(rows[0]?.children[colIdx]?.classList?.contains("num"));
     const thCls = [isAction ? "" : "sortable", isNum ? "num" : ""].filter(Boolean).join(" ");
     const tip = (headerTitles && headerTitles[colIdx]) || (isAction ? "" : "Click to sort");
-    const th = h("th", { class: thCls, title: tip }, label);
+    const resizer = h("span", { class: "col-resizer", title: t("splitter_tip") });
+    const th = h("th", { class: thCls, title: tip }, label, resizer);
+
+    resizer.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || !tbl) return;
+      ev.stopPropagation();
+      ev.preventDefault();
+      resizer.setPointerCapture(ev.pointerId);
+      resizer.classList.add("resizing");
+      if (!tbl.classList.contains("has-fixed-cols")) {
+        ths.forEach((otherTh, idx) => {
+          const w = Math.max(48, Math.round(otherTh.getBoundingClientRect().width));
+          cols[idx].style.width = `${w}px`;
+        });
+        tbl.classList.add("has-fixed-cols");
+      }
+      const startX = ev.clientX;
+      const startW = Math.max(48, Math.round(th.getBoundingClientRect().width));
+      const onMove = (moveEv) => {
+        const nextW = Math.max(48, Math.round(startW + (moveEv.clientX - startX)));
+        cols[colIdx].style.width = `${nextW}px`;
+      };
+      const onUp = (upEv) => {
+        resizer.classList.remove("resizing");
+        if (upEv && upEv.pointerId != null && resizer.hasPointerCapture(upEv.pointerId)) {
+          resizer.releasePointerCapture(upEv.pointerId);
+        }
+        resizer.removeEventListener("pointermove", onMove);
+        resizer.removeEventListener("pointerup", onUp);
+        resizer.removeEventListener("pointercancel", onUp);
+        suppressSortUntil = Date.now() + 250;
+        if (tableId) {
+          const map = readJsonStorage("sfoltire.colWidths");
+          const entry = {};
+          cols.forEach((c, idx) => {
+            const parsed = parseInt(c.style.width, 10);
+            if (Number.isFinite(parsed) && parsed >= 48) entry[idx] = parsed;
+          });
+          map[tableId] = entry;
+          writeJsonStorage("sfoltire.colWidths", map);
+        }
+      };
+      resizer.addEventListener("pointermove", onMove);
+      resizer.addEventListener("pointerup", onUp);
+      resizer.addEventListener("pointercancel", onUp);
+    });
+
+    resizer.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+    });
+
+    resizer.addEventListener("dblclick", (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      suppressSortUntil = Date.now() + 250;
+      cols.forEach((c) => {
+        c.style.width = "";
+      });
+      if (tbl) tbl.classList.remove("has-fixed-cols");
+      if (tableId) {
+        const map = readJsonStorage("sfoltire.colWidths");
+        delete map[tableId];
+        writeJsonStorage("sfoltire.colWidths", map);
+      }
+    });
+
     if (!isAction && rows.length > 1) {
       th.addEventListener("click", () => {
+        if (Date.now() < suppressSortUntil) return;
         if (sortCol === colIdx) sortDir = -sortDir;
         else {
           sortCol = colIdx;
@@ -655,7 +978,8 @@ function table(headers, rows, emptyText, headerTitles) {
   });
 
   const thead = h("thead", {}, h("tr", {}, ...ths));
-  return h("table", {}, thead, tbody);
+  tbl = h("table", { class: hasSavedCols ? "has-fixed-cols" : "" }, colgroup, thead, tbody);
+  return tbl;
 }
 
 function statusLabel(canonical) {
@@ -865,6 +1189,22 @@ function compactTok(tokens) {
 
 function savedTokensFromChars(chars) {
   return Math.round(Number(chars || 0) / 3.5);
+}
+
+function computeEffectiveSavedPct(
+  totalPromptTokens,
+  cumulativeSavedChars,
+  uniqueSavedChars,
+  uniqueOriginalChars
+) {
+  const promptTok = Number(totalPromptTokens || 0);
+  const cumTok = savedTokensFromChars(cumulativeSavedChars);
+  if (promptTok > 0 && cumTok > 0) {
+    return (100 * cumTok) / (promptTok + cumTok);
+  }
+  const origChars = Number(uniqueOriginalChars || 0);
+  const savedChars = Number(uniqueSavedChars || 0);
+  return origChars > 0 ? (100 * savedChars) / origChars : 0;
 }
 
 function mb(bytes) {
@@ -1308,10 +1648,7 @@ function renderContextCell(session) {
   const live = Number(session.last_prompt_tokens || 0);
   const peak = Number(session.peak_prompt_tokens || live);
   const cached = Number(session.last_cached_tokens || 0);
-  const folded = Number(session.folded_count || 0);
-  const rawDrops = Number(session.compaction_count || 0);
-  const compactions = folded > 0 ? rawDrops : 0;
-  const clientDrops = folded === 0 ? rawDrops : 0;
+  const compactions = Number(session.compaction_count || 0);
   if (live <= 0) return cell("—", "num muted");
   const ratio = maxCtx > 0 ? Math.min(1, live / maxCtx) : 0;
   const pctVal = Math.round(ratio * 100);
@@ -1323,9 +1660,6 @@ function renderContextCell(session) {
     `Peak in session: ${num(peak)} tok`,
     `sfoltire compactions (⚡): ${num(compactions)}`,
   ];
-  if (clientDrops > 0) {
-    tipLines.push(`Client-side prompt drops (no fold): ${num(clientDrops)}`);
-  }
   const line = h(
     "span",
     { class: "ctx-cell-line" },
@@ -1367,7 +1701,7 @@ function renderSessions() {
         title: `Session ${session.id} · Prompt Σ ${num(session.total_prompt_tokens)} tok · Cached ${num(session.total_cached_tokens)} tok (Right-click for actions)`,
       },
       cell(fmtTime(session.last_activity)),
-      h("td", { class: "mono model-cell", title: session.model || "" }, short(session.model, 24)),
+      h("td", { class: "mono model-cell cell-ellipsis", title: session.model || "" }, session.model || "—"),
       cell(num(session.message_count), "num"),
       renderContextCell(session),
       cell(pct(session.cache_hit_pct), "num"),
@@ -1399,7 +1733,8 @@ function renderSessions() {
       t("col_saved_tip"),
       t("col_toks_tip"),
       t("col_ttft_tip"),
-    ]
+    ],
+    "sessions"
   );
   tbl.classList.add("tbl-sessions");
   host.replaceChildren(tbl);
@@ -1449,6 +1784,9 @@ async function clearSessions() {
 async function refreshSessions() {
   const params = new URLSearchParams({ limit: "40" });
   if (currentProject()) params.set("project", currentProject());
+  if (state.sessionsRange && state.sessionsRange !== "all") {
+    params.set("since_hours", state.sessionsRange);
+  }
   const data = await api("/v1/sessions?" + params.toString());
   state.sessions = data.sessions || [];
   renderSessions();
@@ -1475,11 +1813,16 @@ function messageCard(message) {
       head.children[1] || null
     );
   }
+  const rawContent = message.raw_content || "";
+  const contentNode =
+    message.role === "assistant" && !rawContent.trim()
+      ? h("div", { class: "muted mono msg-empty-note" }, t("msg_no_visible_text"))
+      : h("pre", { class: "content" }, rawContent);
   const card = h(
     "div",
     { class: "msg", "data-msg-id": String(message.id || "") },
     head,
-    h("pre", { class: "content" }, message.raw_content || "")
+    contentNode
   );
 
   if (message.reasoning) {
@@ -2064,11 +2407,16 @@ async function generateReport() {
     const totalCached = sessions.reduce((acc, s) => acc + Number(s.total_cached_tokens || 0), 0);
     const totalFolded = sessions.reduce((acc, s) => acc + Number(s.folded_count || 0), 0);
     const totalSavedChars = sessions.reduce((acc, s) => acc + Number(s.saved_chars || 0), 0);
+    const totalOrigChars = sessions.reduce((acc, s) => acc + Number(s.original_chars || 0), 0);
     const totalCumChars = sessions.reduce((acc, s) => acc + Number(s.cumulative_saved_chars || 0), 0);
     const overallKv = totalPrompt > 0 ? (100 * totalCached) / totalPrompt : 0;
     const cumSavedTok = savedTokensFromChars(totalCumChars);
-    const overallSavedPct =
-      totalPrompt + cumSavedTok > 0 ? (100 * cumSavedTok) / (totalPrompt + cumSavedTok) : 0;
+    const overallSavedPct = computeEffectiveSavedPct(
+      totalPrompt,
+      totalCumChars,
+      totalSavedChars,
+      totalOrigChars
+    );
 
     const lines = [
       `# sfoltire Gateway Report`,
@@ -2124,8 +2472,13 @@ async function generateReport() {
       );
       for (const f of facts) {
         const val = short(valueText(f.value_json).replace(/\|/g, "\\|").replace(/\n/g, " "), 90);
+        const adj =
+          f.adjudication_state === "CONTESTED" || f.adjudication_state === "CONSENSUS_SUPPORTED"
+            ? f.adjudication_state
+            : f.truth_status;
+        const tierSuffix = f.evidence_tier ? ` (${f.evidence_tier})` : "";
         lines.push(
-          `| ${f.id} | ${f.truth_status} | \`${f.subject}\` | \`${f.predicate}\` | ${f.author_agent || "—"} | ${val} | ${fmtTime(f.created_at)} |`
+          `| ${f.id} | ${adj}${tierSuffix} | \`${f.subject}\` | \`${f.predicate}\` | ${f.author_agent || "—"} | ${val} | ${fmtTime(f.created_at)} |`
         );
       }
       lines.push("");
@@ -2201,7 +2554,7 @@ function renderBlocks() {
         title: tip,
       },
       cell(block.source_kind, "mono"),
-      cell(short(where, 110), "mono"),
+      h("td", { class: "mono cell-ellipsis", title: where }, where),
       cell(`${block.line_start}-${block.line_end}`, "num"),
       cell(num(block.char_len), "num"),
       cell(embLabel, "num mono"),
@@ -2213,7 +2566,7 @@ function renderBlocks() {
     return row;
   });
   host.replaceChildren(
-    table(["kind", "path / symbol", "lines", "chars", "emb", "created"], rows, t("no_blocks"))
+    table(["kind", "path / symbol", "lines", "chars", "emb", "created"], rows, t("no_blocks"), null, "blocks")
   );
 }
 
@@ -2435,19 +2788,30 @@ async function executeSearch(payload, quiet) {
 async function runSearch(event) {
   event.preventDefault();
   const query = $("#search-query").value.trim();
-  if (!query) return;
+  const regex = ($("#search-regex")?.value || "").trim();
+  if (!query && !regex) {
+    toast(t("search_empty_err"), true);
+    $("#search-query")?.focus();
+    return;
+  }
   const kinds = $("#search-kinds")
     .value.split(",")
     .map((value) => value.trim())
     .filter(Boolean);
+  const expandTerms = ($("#search-expand")?.value || "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
   const globalSearch = Boolean($("#search-global")?.checked);
   const payload = {
-    query,
+    query: query || regex,
     project: globalSearch ? "*" : $("#search-project").value.trim() || currentProject(),
     top_k: Number($("#search-top-k").value) || 10,
     include_ppr: $("#search-ppr").checked,
     exclude_session_folds: $("#search-exclude-folds").checked,
   };
+  if (regex) payload.regex = regex;
+  if (expandTerms.length) payload.expand_terms = expandTerms;
   if (kinds.length) payload.source_kinds = kinds;
   const prefix = $("#search-prefix").value.trim();
   if (prefix) payload.path_prefix = prefix;
@@ -2461,6 +2825,8 @@ async function runSearch(event) {
 
 function clearSearchView() {
   if ($("#search-query")) $("#search-query").value = "";
+  if ($("#search-regex")) $("#search-regex").value = "";
+  if ($("#search-expand")) $("#search-expand").value = "";
   if ($("#search-kinds")) $("#search-kinds").value = "";
   if ($("#search-prefix")) $("#search-prefix").value = "";
   if ($("#search-global")) $("#search-global").checked = false;
@@ -2541,6 +2907,14 @@ function renderTruth() {
       fact.predicate,
       isPin ? h("span", { class: "saved-pct", title: "Injected at prompt tail (0% KV invalidation)" }, " 📌") : null
     );
+    const displayStatus =
+      fact.adjudication_state === "CONTESTED" || fact.adjudication_state === "CONSENSUS_SUPPORTED"
+        ? fact.adjudication_state
+        : fact.truth_status;
+    const tier = fact.evidence_tier ? String(fact.evidence_tier).toUpperCase() : "";
+    const tierTip = tier ? t("tier_tip_" + tier) : "";
+    const valStr = valueText(fact.value_json);
+    const evStr = fact.evidence_ref || fact.evidence_type || "—";
     return h(
       "tr",
       {
@@ -2554,15 +2928,16 @@ function renderTruth() {
         {},
         h(
           "span",
-          { class: "status-chip " + fact.truth_status, title: fact.truth_status },
-          statusLabel(fact.truth_status)
-        )
+          { class: "status-chip " + displayStatus, title: displayStatus },
+          statusLabel(displayStatus)
+        ),
+        tier ? h("span", { class: "tier-badge", title: tierTip }, tier) : null
       ),
-      cell(short(fact.subject, 54), "mono"),
+      h("td", { class: "mono cell-ellipsis", title: fact.subject || "" }, fact.subject || "—"),
       predCell,
-      cell(short(valueText(fact.value_json), 110), "mono"),
+      h("td", { class: "mono cell-ellipsis", title: valStr }, valStr),
       cell(fact.author_agent || "—", "mono"),
-      cell(short(fact.evidence_ref || fact.evidence_type || "—", 60), "mono"),
+      h("td", { class: "mono cell-ellipsis", title: evStr }, evStr),
       cell(fmtTime(fact.created_at)),
       h(
         "td",
@@ -2581,7 +2956,7 @@ function renderTruth() {
     );
   });
   host.replaceChildren(
-    table(["status", "subject", "predicate", "value", "agent", "evidence", "created", ""], rows, t("no_facts"))
+    table(["status", "subject", "predicate", "value", "agent", "evidence", "created", ""], rows, t("no_facts"), null, "truth")
   );
 }
 
@@ -2815,7 +3190,9 @@ function renderKnowledgeBases() {
     table(
       ["project", "title & root", "kind", "sess", "blocks", "emb", "edges", "truth", "actions"],
       rows,
-      "No Knowledge Bases."
+      "No Knowledge Bases.",
+      null,
+      "kbs"
     )
   );
 }
@@ -3015,13 +3392,7 @@ function summarizeSide(kbMeta, sessions) {
   const savedChars = sessions.reduce((a, s) => a + Number(s.saved_chars || 0), 0);
   const origChars = sessions.reduce((a, s) => a + Number(s.original_chars || 0), 0);
   const cumChars = sessions.reduce((a, s) => a + Number(s.cumulative_saved_chars || 0), 0);
-  const cumTok = savedTokensFromChars(cumChars);
-  const effPct =
-    prompt + cumTok > 0
-      ? (100 * cumTok) / (prompt + cumTok)
-      : origChars > 0
-      ? (100 * savedChars) / origChars
-      : 0;
+  const effPct = computeEffectiveSavedPct(prompt, cumChars, savedChars, origChars);
   const withTokS = sessions.filter((s) => s.avg_tok_s != null);
   const avgTokS = withTokS.length
     ? withTokS.reduce((a, s) => a + Number(s.avg_tok_s), 0) / withTokS.length
@@ -3118,7 +3489,7 @@ async function runCompare() {
     };
 
     host.replaceChildren(
-      h("div", { class: "table-wrap" }, table(["Metric", labelA, labelB], metricRows)),
+      h("div", { class: "table-wrap" }, table(["Metric", labelA, labelB], metricRows, "", null, "cmp-metrics")),
       h(
         "div",
         { class: "diff-grid" },
@@ -3196,13 +3567,13 @@ async function refreshGraph() {
           )
         ),
         h("td", {}, badge(n.source_kind, n.source_kind)),
-        cell(short(n.path || "—", 48), "mono"),
-        cell(short(n.symbol || "—", 36), "mono"),
+        h("td", { class: "mono cell-ellipsis", title: n.path || "" }, n.path || "—"),
+        h("td", { class: "mono cell-ellipsis", title: n.symbol || "" }, n.symbol || "—"),
         cell(num(n.degree || 0), "num")
       )
     );
     hubsHost.replaceChildren(
-      table(["mem_id", "kind", "path", "symbol", "degree"], hubRows, "0 graph hub nodes in this KB yet. Click 'Build Doc/Session Graph' or 'Re-index AST + Graph'.")
+      table(["mem_id", "kind", "path", "symbol", "degree"], hubRows, "0 graph hub nodes in this KB yet. Click 'Build Doc/Session Graph' or 'Re-index AST + Graph'.", null, "graph-hubs")
     );
   }
   const edgesHost = $("#graph-edges-table");
@@ -3234,7 +3605,7 @@ async function refreshGraph() {
       )
     );
     edgesHost.replaceChildren(
-      table(["source", "edge_kind", "target", "weight"], edgeRows, "0 graph edges in this KB yet.")
+      table(["source", "edge_kind", "target", "weight"], edgeRows, "0 graph edges in this KB yet.", null, "graph-edges")
     );
   }
 }
@@ -3454,7 +3825,7 @@ function renderSystem() {
       );
     });
     qHost.replaceChildren(
-      table(["project", "total blocks", "native 1024d", "legacy <1024d", "pending (NULL)", "action"], rows, "No blocks in database.")
+      table(["project", "total blocks", "native 1024d", "legacy <1024d", "pending (NULL)", "action"], rows, "No blocks in database.", null, "embed-queues")
     );
   }
 
@@ -3724,6 +4095,18 @@ async function openSettingsModal() {
         h("label", { class: "field" }, "Default Project / KB", inProject),
         h("label", { class: "field" }, "UI Language", inLang),
         h("label", { class: "field" }, "Timestamp Format", inDateFmt)
+      ),
+      h(
+        "div",
+        { class: "row mt-8" },
+        h(
+          "button",
+          {
+            type: "button",
+            onclick: () => resetUserLayout(),
+          },
+          t("btn_reset_layout")
+        )
       )
     ),
     h(
@@ -3825,6 +4208,19 @@ async function openConnectModal() {
     null,
     2
   );
+  const baseOrigin = gatewayUrl.replace(/\/v1$/, "") || origin || "<origin>";
+  const activeKb = currentProject() || "sfoltire";
+  const httpMcpSnippet = [
+    "# Streamable HTTP MCP (default KB & project-scoped KB)",
+    `MCP_URL=${baseOrigin}/mcp`,
+    `MCP_KB_URL=${baseOrigin}/p/${activeKb}/mcp`,
+    "",
+    "# Claude Code / Anthropic Messages translator (/v1/messages)",
+    `ANTHROPIC_BASE_URL=${baseOrigin}`,
+    "",
+    "# Codex CLI / OpenAI Responses translator (/v1/responses)",
+    `OPENAI_BASE_URL=${baseOrigin}/v1`,
+  ].join("\n");
 
   const tabs = [
     {
@@ -3832,6 +4228,12 @@ async function openConnectModal() {
       label: t("connect_tab_mcp"),
       note: t(inDocker ? "connect_note_mcp_docker" : "connect_note_mcp_native"),
       json: mcpJson,
+    },
+    {
+      id: "http_mcp",
+      label: t("connect_tab_http_mcp"),
+      note: t("connect_note_http_mcp"),
+      json: httpMcpSnippet,
     },
     {
       id: "opencode",
@@ -4175,9 +4577,26 @@ function wire() {
   applyTheme(state.theme);
   applyI18n();
   applySidebarLayout();
+  wirePanelHeightPersistence();
+  wireSessionsSplitter();
   wireMiddleClickPan();
   wireContextMenu();
   $("#auto-refresh").checked = state.auto;
+
+  const syncSessionsRangeUi = () => {
+    $$("#sessions-range button").forEach((btn) => {
+      btn.classList.toggle("active", (btn.dataset.range || "all") === state.sessionsRange);
+    });
+  };
+  syncSessionsRangeUi();
+  $$("#sessions-range button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.sessionsRange = btn.dataset.range || "all";
+      localStorage.setItem("sfoltire.sessionsRange", state.sessionsRange);
+      syncSessionsRangeUi();
+      refreshSessions().catch(report);
+    });
+  });
 
   $("#sidebar-toggle")?.addEventListener("click", () => {
     const app = $("#app");

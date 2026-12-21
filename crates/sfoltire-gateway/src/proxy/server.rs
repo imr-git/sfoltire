@@ -422,25 +422,41 @@ fn public_path(path: &str) -> bool {
     )
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn headers_match_token(headers: &HeaderMap, expected: &str) -> bool {
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let bearer_ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(|value| constant_time_eq(value.trim().as_bytes(), expected.as_bytes()))
+        .unwrap_or(false);
+    let api_key_ok = headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| constant_time_eq(value.trim().as_bytes(), expected.as_bytes()))
+        .unwrap_or(false);
+    bearer_ok || api_key_ok
+}
+
 async fn require_token(State(token): State<String>, request: Request, next: Next) -> Response {
     if request.method() == Method::OPTIONS || public_path(request.uri().path()) {
         return next.run(request).await;
     }
-    let bearer_ok = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(|value| value.trim() == token)
-        .unwrap_or(false);
-    let api_key_ok = request
-        .headers()
-        .get("x-api-key")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim() == token)
-        .unwrap_or(false);
-    let authorized = bearer_ok || api_key_ok;
-    if authorized {
+    if headers_match_token(request.headers(), &token) {
         return next.run(request).await;
     }
     (
@@ -542,6 +558,23 @@ async fn health(
         .and_then(|u| u.port())
         .unwrap_or(5433);
 
+    let all_watch_roots = gw.watch_roots();
+    let watch_roots_count = all_watch_roots.len();
+    let watch_roots_visible = match cfg
+        .api_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(expected) => headers_match_token(&headers, expected),
+        None => true,
+    };
+    let exposed_watch_roots = if watch_roots_visible {
+        all_watch_roots
+    } else {
+        Vec::new()
+    };
+
     let status = if db_ok {
         StatusCode::OK
     } else {
@@ -637,7 +670,8 @@ async fn health(
                 "keep_recent_visuals": cfg.keep_recent_visuals,
                 "max_video_tokens": cfg.max_video_tokens,
                 "max_image_edge": cfg.max_image_edge,
-                "watch_roots": gw.watch_roots(),
+                "watch_roots": exposed_watch_roots,
+                "watch_roots_count": watch_roots_count,
             },
         })),
     )
@@ -1137,7 +1171,13 @@ async fn list_sessions(
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(30)
         .clamp(1, 200);
-    let sessions = introspect::list_sessions(&gw.pool, project.as_deref(), limit).await?;
+    let since_hours = params
+        .get("since_hours")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|h| h.is_finite() && *h > 0.0 && *h <= 876_000.0);
+    let sessions =
+        introspect::list_sessions_filtered(&gw.pool, project.as_deref(), limit, since_hours)
+            .await?;
     Ok(Json(json!({ "sessions": sessions })).into_response())
 }
 

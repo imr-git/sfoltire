@@ -36,7 +36,7 @@ services:
     pull_policy: missing
     build: ./docker/embedder
     ports:
-      - "127.0.0.1:${SFOLTIRE_EMBED_PORT:-8082}:80"
+      - "127.0.0.1:${SFOLTIRE_EMBED_PORT:-8082}:8082"
     volumes:
       - embedder_onnx_data:/data
     environment:
@@ -44,7 +44,7 @@ services:
       SFOLTIRE_EMBED_CACHE: /data/embed_cache.sqlite3
       SFOLTIRE_EMBED_THREADS: "${SFOLTIRE_EMBED_THREADS:-4}"
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:80/health || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8082/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 60
@@ -96,7 +96,7 @@ services:
       # 0 = auto-detect: the gateway probes the upstream context window at boot
       # (a cold upstream simply falls back to conservative CoT pruning).
       SFOLTIRE_UPSTREAM_MAX_CTX: ${SFOLTIRE_UPSTREAM_MAX_CTX:-0}
-      SFOLTIRE_EMBED_URL: ${SFOLTIRE_EMBED_URL:-http://embedder:80}
+      SFOLTIRE_EMBED_URL: ${SFOLTIRE_EMBED_URL:-http://embedder:8082}
       SFOLTIRE_EMBED_MODEL: ${SFOLTIRE_EMBED_MODEL:-auto}
       SFOLTIRE_EMBED_DIM: "1024"
       SFOLTIRE_LENGTH_RESCUE_MAX_TOKENS: "1600"

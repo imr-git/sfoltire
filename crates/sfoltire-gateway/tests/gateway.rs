@@ -4256,7 +4256,21 @@ async fn monotonic_historical_visual_folding_folds_old_images_and_keeps_recent(p
 async fn list_sessions_computes_live_peak_and_compaction_count(pool: PgPool) {
     let gw = gateway(pool.clone());
     let sess = gw.ensure_session("default", "qwen4").await.unwrap();
-    for (pt, ct) in [(12_000, 4_096), (35_000, 12_000), (14_000, 8_192)] {
+    for (idx, (pt, ct)) in [(12_000, 4_096), (35_000, 12_000), (14_000, 8_192)]
+        .into_iter()
+        .enumerate()
+    {
+        if idx == 2 {
+            // Simulate a real sfoltire fold between the 35k peak and 14k compacted turn.
+            sqlx::query(
+                "INSERT INTO messages (session_id, role, raw_content, pruned, folded_blocks)
+                 VALUES ($1, 'user', 'folded payload', TRUE, '[{\"mem_id\":\"m-compact\",\"saved_chars\":6000,\"original_chars\":8000}]'::jsonb)",
+            )
+            .bind(sess.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
         let usage = sfoltire_gateway::service::UsageReport {
             prompt_tokens: Some(pt),
             cached_tokens: Some(ct),
@@ -13107,5 +13121,254 @@ async fn switching_embedder_bge_m3_to_harrier_invalidates_vectors_and_uses_instr
         query_req.get("instruction").and_then(|v| v.as_str()),
         Some(sfoltire_gateway::embed::CODE_QUERY_INSTRUCTION),
         "query request must carry CODE_QUERY_INSTRUCTION: {query_req}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn health_redacts_watch_roots_when_unauthenticated_with_api_token(pool: PgPool) {
+    let cfg = Config {
+        api_token: Some("secret-health-token".to_string()),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool);
+    gw.register_watch_root("proj-a", "/var/private/repo-a");
+    let base = spawn_router(gw).await;
+    let client = reqwest::Client::new();
+
+    // 1. Unauthenticated /health succeeds (200) but redacts watch_roots while preserving count.
+    let unauth_resp = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .expect("unauth health");
+    assert_eq!(unauth_resp.status(), reqwest::StatusCode::OK);
+    let unauth_json: serde_json::Value = unauth_resp.json().await.unwrap();
+    assert_eq!(
+        unauth_json["active_flags"]["watch_roots"]
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "unauthenticated /health must redact watch_roots: {unauth_json}"
+    );
+    assert_eq!(
+        unauth_json["active_flags"]["watch_roots_count"].as_u64(),
+        Some(1),
+        "watch_roots_count must still reflect registered roots: {unauth_json}"
+    );
+
+    // 2. Wrong token also receives redacted watch_roots.
+    let wrong_resp = client
+        .get(format!("{base}/health"))
+        .header("authorization", "Bearer wrong-token")
+        .send()
+        .await
+        .expect("wrong token health");
+    assert_eq!(wrong_resp.status(), reqwest::StatusCode::OK);
+    let wrong_json: serde_json::Value = wrong_resp.json().await.unwrap();
+    assert_eq!(
+        wrong_json["active_flags"]["watch_roots"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(
+        wrong_json["active_flags"]["watch_roots_count"].as_u64(),
+        Some(1)
+    );
+
+    // 3. Authenticated via Authorization: Bearer receives full watch_roots.
+    let bearer_resp = client
+        .get(format!("{base}/health"))
+        .header("authorization", "Bearer secret-health-token")
+        .send()
+        .await
+        .expect("bearer health");
+    assert_eq!(bearer_resp.status(), reqwest::StatusCode::OK);
+    let bearer_json: serde_json::Value = bearer_resp.json().await.unwrap();
+    let bearer_roots = bearer_json["active_flags"]["watch_roots"]
+        .as_array()
+        .expect("watch_roots array");
+    assert_eq!(bearer_roots.len(), 1);
+    assert!(
+        bearer_roots.iter().any(|r| {
+            r.as_str()
+                .map(|s| s.contains("/var/private/repo-a"))
+                .unwrap_or_else(|| r.to_string().contains("/var/private/repo-a"))
+        }),
+        "expected registered root in bearer /health: {bearer_roots:?}"
+    );
+    assert_eq!(
+        bearer_json["active_flags"]["watch_roots_count"].as_u64(),
+        Some(1)
+    );
+
+    // 4. Authenticated via x-api-key also receives full watch_roots.
+    let key_resp = client
+        .get(format!("{base}/health"))
+        .header("x-api-key", "secret-health-token")
+        .send()
+        .await
+        .expect("x-api-key health");
+    assert_eq!(key_resp.status(), reqwest::StatusCode::OK);
+    let key_json: serde_json::Value = key_resp.json().await.unwrap();
+    assert_eq!(
+        key_json["active_flags"]["watch_roots"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        key_json["active_flags"]["watch_roots_count"].as_u64(),
+        Some(1)
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn list_sessions_compaction_count_ignores_non_fold_client_drops_and_filters_since_hours(
+    pool: PgPool,
+) {
+    let project = "compaction-test";
+    let recent_id = uuid::Uuid::new_v4();
+    let old_id = uuid::Uuid::new_v4();
+
+    sqlx::query("INSERT INTO sessions (id, project, model) VALUES ($1, $2, 'test-model')")
+        .bind(recent_id)
+        .bind(project)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Turn 1: baseline 20k prompt tokens
+    sqlx::query(
+        "INSERT INTO messages (session_id, role, raw_content, prompt_tokens, pruned, folded_blocks)
+         VALUES ($1, 'assistant', 'turn 1', 20000, FALSE, '[]'::jsonb)",
+    )
+    .bind(recent_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Real sfoltire fold before turn 2
+    sqlx::query(
+        "INSERT INTO messages (session_id, role, raw_content, pruned, folded_blocks)
+         VALUES ($1, 'user', 'folded payload', TRUE, '[{\"mem_id\":\"m1\",\"saved_chars\":4000,\"original_chars\":5000}]'::jsonb)",
+    )
+    .bind(recent_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Turn 2: drop from 20k -> 12k WITH fold in interval => counts as 1 compaction
+    sqlx::query(
+        "INSERT INTO messages (session_id, role, raw_content, prompt_tokens, pruned, folded_blocks)
+         VALUES ($1, 'assistant', 'turn 2', 12000, FALSE, '[]'::jsonb)",
+    )
+    .bind(recent_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Turn 3: grows to 18k
+    sqlx::query(
+        "INSERT INTO messages (session_id, role, raw_content, prompt_tokens, pruned, folded_blocks)
+         VALUES ($1, 'assistant', 'turn 3', 18000, FALSE, '[]'::jsonb)",
+    )
+    .bind(recent_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Non-folded user message
+    sqlx::query(
+        "INSERT INTO messages (session_id, role, raw_content, pruned, folded_blocks)
+         VALUES ($1, 'user', 'short side query', FALSE, '[]'::jsonb)",
+    )
+    .bind(recent_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Turn 4: large client-side drop 18k -> 6k WITHOUT any pruned/folded_blocks => must NOT count
+    sqlx::query(
+        "INSERT INTO messages (session_id, role, raw_content, prompt_tokens, pruned, folded_blocks)
+         VALUES ($1, 'assistant', 'turn 4', 6000, FALSE, '[]'::jsonb)",
+    )
+    .bind(recent_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Old session (5 hours ago)
+    sqlx::query(
+        "INSERT INTO sessions (id, project, model, created_at, updated_at)
+         VALUES ($1, $2, 'test-model', NOW() - INTERVAL '5 hours', NOW() - INTERVAL '5 hours')",
+    )
+    .bind(old_id)
+    .bind(project)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO messages (session_id, role, raw_content, prompt_tokens, created_at)
+         VALUES ($1, 'assistant', 'old turn', 4000, NOW() - INTERVAL '5 hours')",
+    )
+    .bind(old_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let cfg = Config {
+        project: project.to_string(),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool);
+    let base = spawn_router(gw).await;
+    let client = reqwest::Client::new();
+
+    // All sessions (no since_hours)
+    let all_json: serde_json::Value = client
+        .get(format!("{base}/v1/sessions?project={project}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let all_sessions = all_json["sessions"].as_array().expect("sessions array");
+    assert_eq!(all_sessions.len(), 2);
+    let recent_row = all_sessions
+        .iter()
+        .find(|s| s["id"].as_str() == Some(&recent_id.to_string()))
+        .expect("recent session present");
+    assert_eq!(
+        recent_row["compaction_count"].as_i64(),
+        Some(1),
+        "only the real fold-backed drop should count toward compaction_count: {recent_row}"
+    );
+
+    // Filtered sessions (since_hours=1)
+    let filtered_json: serde_json::Value = client
+        .get(format!(
+            "{base}/v1/sessions?project={project}&since_hours=1"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let filtered_sessions = filtered_json["sessions"]
+        .as_array()
+        .expect("filtered sessions array");
+    assert_eq!(
+        filtered_sessions.len(),
+        1,
+        "since_hours=1 must filter out 5h-old session: {filtered_sessions:?}"
+    );
+    assert_eq!(
+        filtered_sessions[0]["id"].as_str(),
+        Some(recent_id.to_string().as_str())
     );
 }

@@ -620,7 +620,7 @@ def create_server(
 def main() -> None:
     parser = argparse.ArgumentParser(description="sfoltire lightweight Harrier ONNX embedder")
     parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=80)
+    parser.add_argument("--port", type=int, default=8082)
     parser.add_argument("--repo-id", default=os.environ.get("SFOLTIRE_EMBED_REPO", DEFAULT_REPO_ID))
     parser.add_argument("--model-id", default=os.environ.get("SFOLTIRE_EMBED_MODEL_ID", DEFAULT_MODEL_ID))
     parser.add_argument(

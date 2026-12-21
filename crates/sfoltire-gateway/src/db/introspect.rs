@@ -123,6 +123,16 @@ pub async fn list_sessions(
     project: Option<&str>,
     limit: i64,
 ) -> Result<Vec<SessionSummary>, GatewayError> {
+    list_sessions_filtered(pool, project, limit, None).await
+}
+
+pub async fn list_sessions_filtered(
+    pool: &PgPool,
+    project: Option<&str>,
+    limit: i64,
+    since_hours: Option<f64>,
+) -> Result<Vec<SessionSummary>, GatewayError> {
+    let since_hours = since_hours.filter(|h| h.is_finite() && *h > 0.0 && *h <= 876_000.0);
     let rows = sqlx::query_as::<_, SessionSummary>(
         r#"
         WITH target_sessions AS (
@@ -149,6 +159,11 @@ pub async fn list_sessions(
             LEFT JOIN messages m ON m.session_id = s.id
             WHERE ($1::text IS NULL OR s.project = $1)
             GROUP BY s.id
+            HAVING (
+                $3::float8 IS NULL
+                OR GREATEST(s.updated_at, COALESCE(MAX(m.created_at), s.updated_at))
+                   >= NOW() - ($3::float8 * INTERVAL '1 hour')
+            )
             ORDER BY last_activity DESC, s.id
             LIMIT $2
         ),
@@ -196,9 +211,11 @@ pub async fn list_sessions(
             GROUP BY session_id
         ),
         turn_steps AS (
-            SELECT m.session_id,
+            SELECT m.id,
+                   m.session_id,
                    m.prompt_tokens,
                    COALESCE(m.cached_tokens, 0) AS cached_tokens,
+                   LAG(m.id) OVER (PARTITION BY m.session_id ORDER BY m.id) AS prev_id,
                    LAG(m.prompt_tokens) OVER (PARTITION BY m.session_id ORDER BY m.id) AS prev_pt,
                    ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.id DESC) AS rn_desc
             FROM messages m
@@ -212,7 +229,22 @@ pub async fn list_sessions(
                    MAX(cached_tokens) FILTER (WHERE rn_desc = 1)::bigint AS last_ct,
                    COUNT(*) FILTER (
                        WHERE prev_pt IS NOT NULL
+                         AND prev_id IS NOT NULL
                          AND (prev_pt - prompt_tokens) >= GREATEST(2048, (prev_pt * 0.10)::int)
+                         AND EXISTS (
+                             SELECT 1
+                             FROM messages fm
+                             WHERE fm.session_id = turn_steps.session_id
+                               AND fm.id > turn_steps.prev_id
+                               AND fm.id <= turn_steps.id
+                               AND (
+                                   fm.pruned = TRUE
+                                   OR (
+                                       jsonb_typeof(fm.folded_blocks) = 'array'
+                                       AND jsonb_array_length(fm.folded_blocks) > 0
+                                   )
+                               )
+                         )
                    )::bigint AS compaction_count
             FROM turn_steps
             GROUP BY session_id
@@ -261,6 +293,7 @@ pub async fn list_sessions(
     )
     .bind(project)
     .bind(limit)
+    .bind(since_hours)
     .fetch_all(pool)
     .await?;
     Ok(rows)

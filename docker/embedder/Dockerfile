@@ -20,10 +20,10 @@ COPY --chown=embedder:embedder server.py /app/server.py
 
 USER embedder
 
-EXPOSE 80
+EXPOSE 8082
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=180s --retries=30 \
-    CMD curl -fsS http://localhost:80/health || exit 1
+    CMD curl -fsS http://localhost:8082/health || exit 1
 
 ENTRYPOINT ["python3", "/app/server.py"]
-CMD ["--host", "0.0.0.0", "--port", "80"]
+CMD ["--host", "0.0.0.0", "--port", "8082"]

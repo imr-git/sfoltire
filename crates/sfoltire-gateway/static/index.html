@@ -101,6 +101,14 @@
             <div class="panel-head">
               <h2 data-i18n="sessions_title">Sessions</h2>
               <div class="row">
+                <div id="sessions-range" class="chip-group" role="group" aria-label="Session time window">
+                  <button type="button" class="chip" data-range="1">1h</button>
+                  <button type="button" class="chip" data-range="6">6h</button>
+                  <button type="button" class="chip" data-range="24">24h</button>
+                  <button type="button" class="chip" data-range="168">7d</button>
+                  <button type="button" class="chip active" data-range="all" data-i18n="range_all">All</button>
+                </div>
+                <span class="toolbar-sep" aria-hidden="true"></span>
                 <select id="clear-days" aria-label="Clear sessions older than" title="Delete only sessions whose last activity is older than this">
                   <option value="7">&gt; 7d</option>
                   <option value="30">&gt; 30d</option>
@@ -116,6 +124,8 @@
 
           <div id="session-context-panel" class="ctx-panel" hidden></div>
         </div>
+
+        <div id="sessions-splitter" class="sessions-splitter" role="separator" aria-orientation="vertical" tabindex="0" data-i18n-title="splitter_tip" title="Drag to resize · Double-click to reset"></div>
 
         <article class="panel sessions-detail">
           <div class="msg-header">
@@ -165,7 +175,13 @@
     <section id="tab-search" class="tab">
       <form id="search-form" class="panel form-grid">
         <label class="field span-2"><span data-i18n="search_query_label">Query</span>
-          <input id="search-query" type="text" placeholder="CycleSentinel invariant / puerto PostgreSQL / arXiv:2507.01701" required>
+          <input id="search-query" type="text" placeholder="CycleSentinel invariant / puerto PostgreSQL / arXiv:2507.01701">
+        </label>
+        <label class="field"><span data-i18n="search_regex_label">Regex (optional)</span>
+          <input id="search-regex" type="text" placeholder="fn\s+list_sessions|pub struct">
+        </label>
+        <label class="field"><span data-i18n="search_expand_label">Expand terms (comma separated)</span>
+          <input id="search-expand" type="text" placeholder="hysteresis, watermark, prefill">
         </label>
         <label class="field"><span data-i18n="project_label">KB</span>
           <input id="search-project" type="text" placeholder="sfoltire (or * for global)">
@@ -249,6 +265,8 @@
             <select id="truth-status">
               <option value="">all</option>
               <option value="VERIFIED_TRUE">VERIFIED_TRUE</option>
+              <option value="CONSENSUS_SUPPORTED">CONSENSUS_SUPPORTED</option>
+              <option value="CONTESTED">CONTESTED</option>
               <option value="CLAIMED">CLAIMED</option>
               <option value="STALE">STALE</option>
               <option value="FALSIFIED">FALSIFIED</option>
@@ -384,15 +402,15 @@
       <div id="system-cards" class="grid two"></div>
       <article class="panel mt-12">
         <div class="panel-head">
-          <h2 data-i18n="embed_queues_title">Embedding Queues &amp; 1024d Coverage by Knowledge Base</h2>
-        </div>
-        <div id="embed-queues-table" class="table-wrap"><div class="empty">Loading…</div></div>
-      </article>
-      <article class="panel mt-12">
-        <div class="panel-head">
           <h2 data-i18n="jobs_title">In-Flight LLM Streams &amp; Background Jobs</h2>
         </div>
         <div id="jobs-container"><div class="empty">No active jobs.</div></div>
+      </article>
+      <article class="panel mt-12">
+        <div class="panel-head">
+          <h2 data-i18n="embed_queues_title">Embedding Queues &amp; 1024d Coverage by Knowledge Base</h2>
+        </div>
+        <div id="embed-queues-table" class="table-wrap"><div class="empty">Loading…</div></div>
       </article>
     </section>
   </main>
