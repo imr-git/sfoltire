@@ -614,11 +614,12 @@ button.sb-cell:hover { background: var(--panel-2); border-color: var(--line); }
   display: grid;
   grid-template-columns: minmax(0, var(--sessions-split-left, 46fr)) 10px minmax(0, var(--sessions-split-right, 54fr));
   gap: 4px;
-  align-items: stretch;
+  align-items: start;
 }
 .sessions-splitter {
   cursor: col-resize;
   position: relative;
+  align-self: stretch;
   border-radius: 4px;
   background: transparent;
   transition: background 0.12s;
@@ -641,7 +642,12 @@ button.sb-cell:hover { background: var(--panel-2); border-color: var(--line); }
 .sessions-master { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .sessions-detail { display: flex; flex-direction: column; min-width: 0; }
 .sessions-detail .msg-header { margin-top: 0; }
-.sessions-detail .scrollbox { flex: 1 1 auto; height: auto; min-height: 400px; }
+.sessions-detail .scrollbox {
+  flex: 0 0 auto;
+  height: clamp(460px, calc(100vh - 210px), 760px);
+  overflow-y: auto;
+  resize: vertical;
+}
 @media (max-width: 1150px) {
   .sessions-split { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .sessions-splitter { display: none; }

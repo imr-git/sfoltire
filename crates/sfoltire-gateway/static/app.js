@@ -691,15 +691,23 @@ function writeJsonStorage(key, obj) {
 
 function restorePanelHeights() {
   const saved = readJsonStorage("sfoltire.panelHeights");
+  const maxMsgPx = Math.max(960, Math.round((window.innerHeight || 900) * 1.15));
+  let changed = false;
   for (const id of RESIZABLE_PANEL_IDS) {
     const el = document.getElementById(id);
     if (!el) continue;
     const px = Number(saved[id]);
+    if (id === "messages" && Number.isFinite(px) && px > maxMsgPx) {
+      delete saved[id];
+      changed = true;
+      continue;
+    }
     if (Number.isFinite(px) && px >= 80) {
       el.style.height = `${Math.round(px)}px`;
       if (id === "messages") el.style.flex = "0 0 auto";
     }
   }
+  if (changed) writeJsonStorage("sfoltire.panelHeights", saved);
 }
 
 function wirePanelHeightPersistence() {
