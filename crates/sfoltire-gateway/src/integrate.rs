@@ -23,7 +23,44 @@ use serde_json::Value;
 pub const SKILL_MD: &str = include_str!("../../../skills/sfoltire/SKILL.md");
 
 const MCP_NAME: &str = "sfoltire";
-const LOCAL_URL: &str = "http://127.0.0.1:8083/v1";
+const DEFAULT_GATEWAY_ORIGIN: &str = "http://127.0.0.1:8083";
+
+/// Derive the client-facing HTTP origin (`http://<host>:<port>`) from `SFOLTIRE_BIND`.
+///
+/// Unspecified bind addresses (`0.0.0.0`, `[::]`) are projected to loopback
+/// (`127.0.0.1`, `[::1]`) so generated harness snippets and MCP URLs are
+/// directly reachable on the local machine.
+pub fn gateway_origin_from_bind(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return DEFAULT_GATEWAY_ORIGIN.to_string();
+    };
+    let cleaned = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if cleaned.is_empty() {
+        return DEFAULT_GATEWAY_ORIGIN.to_string();
+    }
+    let Ok(addr) = cleaned.parse::<std::net::SocketAddr>() else {
+        return DEFAULT_GATEWAY_ORIGIN.to_string();
+    };
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            format!("http://127.0.0.1:{}", addr.port())
+        }
+        std::net::IpAddr::V4(v4) => format!("http://{v4}:{}", addr.port()),
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            format!("http://[::1]:{}", addr.port())
+        }
+        std::net::IpAddr::V6(v6) => format!("http://[{v6}]:{}", addr.port()),
+    }
+}
+
+/// MCP transport written into harness config files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport<'a> {
+    /// Local stdio subprocess (`sfoltire mcp`).
+    Stdio,
+    /// Streamable HTTP endpoint (`http://<bind>/mcp` or `/p/<slug>/mcp`).
+    Http { url: &'a str },
+}
 
 /// Supported harnesses (one entry per integration surface).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +69,7 @@ pub enum Harness {
     OpenCode,
     Claude,
     Pi,
+    GentleShell,
     Hermes,
     Antigravity,
     Cursor,
@@ -41,11 +79,12 @@ pub enum Harness {
 
 impl Harness {
     /// Every harness, in presentation order.
-    pub const ALL: [Harness; 9] = [
+    pub const ALL: [Harness; 10] = [
         Harness::Skill,
         Harness::OpenCode,
         Harness::Claude,
         Harness::Pi,
+        Harness::GentleShell,
         Harness::Hermes,
         Harness::Antigravity,
         Harness::Cursor,
@@ -60,6 +99,7 @@ impl Harness {
             Harness::OpenCode => "opencode",
             Harness::Claude => "claude",
             Harness::Pi => "pi",
+            Harness::GentleShell => "gentle-shell",
             Harness::Hermes => "hermes",
             Harness::Antigravity => "antigravity",
             Harness::Cursor => "cursor",
@@ -75,6 +115,7 @@ impl Harness {
             Harness::OpenCode => "OpenCode",
             Harness::Claude => "Claude Code",
             Harness::Pi => "Pi",
+            Harness::GentleShell => "Gentle Shell",
             Harness::Hermes => "Hermes",
             Harness::Antigravity => "Antigravity",
             Harness::Cursor => "Cursor",
@@ -90,6 +131,9 @@ impl Harness {
             "opencode" | "open-code" => Some(Harness::OpenCode),
             "claude" | "claude-code" | "claudecode" => Some(Harness::Claude),
             "pi" => Some(Harness::Pi),
+            "gentle-shell" | "gentleshell" | "gentle" | "gentle-ai" | "gentle_shell" => {
+                Some(Harness::GentleShell)
+            }
             "hermes" => Some(Harness::Hermes),
             "antigravity" | "gemini" => Some(Harness::Antigravity),
             "cursor" => Some(Harness::Cursor),
@@ -103,17 +147,19 @@ impl Harness {
 /// JSON shape used by each harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Schema {
-    /// OpenCode: `mcp.<name> = { type: "local", command: [exe, "mcp"], enabled: true }`.
+    /// OpenCode: `mcp.<name>` (`type: "local"` for stdio, `type: "remote"` for HTTP).
     OpenCode,
-    /// Claude Code / Antigravity / Cursor: `mcpServers.<name> = { command, args }`.
+    /// Claude Code / Cursor / LM Studio / MinAgent / Gentle Shell: `mcpServers.<name>`.
     McpServers,
+    /// Antigravity: `mcpServers.<name>` (`{ url }` without `type` for HTTP).
+    Antigravity,
 }
 
 impl Schema {
     fn parent_key(self) -> &'static str {
         match self {
             Schema::OpenCode => "mcp",
-            Schema::McpServers => "mcpServers",
+            Schema::McpServers | Schema::Antigravity => "mcpServers",
         }
     }
 }
@@ -140,10 +186,13 @@ pub struct IntegrateContext {
     pub cwd: PathBuf,
     pub exe: PathBuf,
     pub path_dirs: Vec<PathBuf>,
+    /// Client-facing gateway origin derived from `SFOLTIRE_BIND`
+    /// (defaults to `http://127.0.0.1:8083`).
+    pub gateway_origin: String,
 }
 
 impl IntegrateContext {
-    /// Resolve the home directory, executable and PATH once.
+    /// Resolve the home directory, executable, PATH, and gateway origin once.
     pub fn from_env() -> Option<Self> {
         let home = if cfg!(windows) {
             std::env::var_os("USERPROFILE")
@@ -172,6 +221,8 @@ impl IntegrateContext {
         let path_dirs = std::env::var_os("PATH")
             .map(|path| std::env::split_paths(&path).collect())
             .unwrap_or_default();
+        let gateway_origin =
+            gateway_origin_from_bind(std::env::var("SFOLTIRE_BIND").ok().as_deref());
         Some(Self {
             home,
             xdg_config,
@@ -179,7 +230,28 @@ impl IntegrateContext {
             cwd,
             exe,
             path_dirs,
+            gateway_origin,
         })
+    }
+
+    fn project_prefix(&self, project: Option<&str>) -> String {
+        let origin = self.gateway_origin.trim_end_matches('/');
+        match project.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(slug) => format!("{origin}/p/{slug}"),
+            None => origin.to_string(),
+        }
+    }
+
+    pub fn openai_base_url(&self, project: Option<&str>) -> String {
+        format!("{}/v1", self.project_prefix(project))
+    }
+
+    pub fn anthropic_base_url(&self, project: Option<&str>) -> String {
+        self.project_prefix(project)
+    }
+
+    pub fn mcp_http_url(&self, project: Option<&str>) -> String {
+        format!("{}/mcp", self.project_prefix(project))
     }
 
     fn config_dir(&self) -> PathBuf {
@@ -233,6 +305,14 @@ impl IntegrateContext {
         self.home.join(".pi/agent")
     }
 
+    pub fn gentle_shell_agent_dir(&self) -> PathBuf {
+        self.home.join(".gentle-shell/agent")
+    }
+
+    pub fn gentle_shell_config(&self) -> PathBuf {
+        self.gentle_shell_agent_dir().join("mcp.json")
+    }
+
     pub fn lmstudio_config(&self) -> PathBuf {
         self.home.join(".lmstudio/mcp.json")
     }
@@ -276,6 +356,11 @@ pub fn detect(ctx: &IntegrateContext) -> Vec<Detected> {
         || ctx.find_binary("opencode").is_some()
         || ctx.opencode_share_dir().is_dir();
     let pi = ctx.pi_agent_dir().is_dir() || ctx.find_binary("pi").is_some();
+    let gentle_shell = ctx.gentle_shell_agent_dir().is_dir()
+        || ctx.home.join(".gentle-shell").is_dir()
+        || ctx.home.join(".gentle-ai").is_dir()
+        || ctx.find_binary("gentle-shell").is_some()
+        || ctx.find_binary("gentle-ai").is_some();
     let claude = ctx.claude_config().is_file() || ctx.home.join(".claude").is_dir();
     let hermes = ctx.hermes_config().is_file() || ctx.home.join(".hermes").is_dir();
     let antigravity =
@@ -285,17 +370,21 @@ pub fn detect(ctx: &IntegrateContext) -> Vec<Detected> {
     let minagent = ctx.cwd.join(".minagent").is_dir();
 
     let mut found = Vec::new();
-    if pi || opencode {
-        let detail = match (pi, opencode) {
-            (true, true) => "Agent Skill for pi + opencode",
-            (true, false) => "Agent Skill for pi",
-            (false, true) => "Agent Skill for opencode",
-            (false, false) => unreachable!(),
-        };
+    if pi || opencode || gentle_shell {
+        let mut names = Vec::new();
+        if pi {
+            names.push("pi");
+        }
+        if opencode {
+            names.push("opencode");
+        }
+        if gentle_shell {
+            names.push("gentle-shell");
+        }
         found.push(Detected {
             harness: Harness::Skill,
             target: ctx.skill_path(),
-            detail: detail.to_string(),
+            detail: format!("Agent Skill for {}", names.join(" + ")),
         });
     }
     if opencode {
@@ -317,6 +406,13 @@ pub fn detect(ctx: &IntegrateContext) -> Vec<Detected> {
             harness: Harness::Pi,
             target: ctx.pi_agent_dir(),
             detail: "provider snippet + Agent Skill".to_string(),
+        });
+    }
+    if gentle_shell {
+        found.push(Detected {
+            harness: Harness::GentleShell,
+            target: ctx.gentle_shell_config(),
+            detail: "MCP server (~/.gentle-shell/agent/mcp.json) + Agent Skill".to_string(),
         });
     }
     if hermes {
@@ -770,6 +866,7 @@ fn render_entry(
     exe: &str,
     exe_dir: &str,
     schema: Schema,
+    transport: Transport<'_>,
     indent: &str,
     unit: &str,
     newline: &str,
@@ -777,22 +874,43 @@ fn render_entry(
     let exe = serde_json::to_string(exe).unwrap_or_else(|_| "\"sfoltire\"".to_string());
     let cwd = serde_json::to_string(exe_dir).unwrap_or_else(|_| "\".\"".to_string());
     let inner = format!("{indent}{unit}");
-    match schema {
-        Schema::OpenCode => format!(
+    match (schema, transport) {
+        (Schema::OpenCode, Transport::Stdio) => format!(
             "{{{newline}{inner}\"type\": \"local\",{newline}{inner}\"command\": [{exe}, \"mcp\"],{newline}{inner}\"cwd\": {cwd},{newline}{inner}\"enabled\": true{newline}{indent}}}"
         ),
-        Schema::McpServers => format!(
+        (Schema::OpenCode, Transport::Http { url }) => {
+            let url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+            format!(
+                "{{{newline}{inner}\"type\": \"remote\",{newline}{inner}\"url\": {url},{newline}{inner}\"enabled\": true{newline}{indent}}}"
+            )
+        }
+        (Schema::McpServers | Schema::Antigravity, Transport::Stdio) => format!(
             "{{{newline}{inner}\"command\": {exe},{newline}{inner}\"args\": [\"mcp\"],{newline}{inner}\"cwd\": {cwd}{newline}{indent}}}"
         ),
+        (Schema::Antigravity, Transport::Http { url }) => {
+            let url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+            format!("{{{newline}{inner}\"url\": {url}{newline}{indent}}}")
+        }
+        (Schema::McpServers, Transport::Http { url }) => {
+            let url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+            format!(
+                "{{{newline}{inner}\"type\": \"http\",{newline}{inner}\"url\": {url}{newline}{indent}}}"
+            )
+        }
     }
 }
 
 /// The keys `integrate` owns inside the sfoltire entry. Anything else the user
-/// added there (`environment`, `timeout`, ...) is left untouched.
-fn entry_fields(exe: &str, exe_dir: &str, schema: Schema) -> Vec<(&'static str, Value)> {
+/// added there (`headers`, `env`, `environment`, `timeout`, ...) is left untouched.
+fn entry_fields(
+    exe: &str,
+    exe_dir: &str,
+    schema: Schema,
+    transport: Transport<'_>,
+) -> Vec<(&'static str, Value)> {
     let mcp = || Value::Array(vec![Value::String("mcp".to_string())]);
-    match schema {
-        Schema::OpenCode => vec![
+    match (schema, transport) {
+        (Schema::OpenCode, Transport::Stdio) => vec![
             ("type", Value::String("local".to_string())),
             (
                 "command",
@@ -804,11 +922,57 @@ fn entry_fields(exe: &str, exe_dir: &str, schema: Schema) -> Vec<(&'static str, 
             ("cwd", Value::String(exe_dir.to_string())),
             ("enabled", Value::Bool(true)),
         ],
-        Schema::McpServers => vec![
+        (Schema::OpenCode, Transport::Http { url }) => vec![
+            ("type", Value::String("remote".to_string())),
+            ("url", Value::String(url.to_string())),
+            ("enabled", Value::Bool(true)),
+        ],
+        (Schema::McpServers | Schema::Antigravity, Transport::Stdio) => vec![
             ("command", Value::String(exe.to_string())),
             ("args", mcp()),
             ("cwd", Value::String(exe_dir.to_string())),
         ],
+        (Schema::Antigravity, Transport::Http { url }) => {
+            vec![("url", Value::String(url.to_string()))]
+        }
+        (Schema::McpServers, Transport::Http { url }) => vec![
+            ("type", Value::String("http".to_string())),
+            ("url", Value::String(url.to_string())),
+        ],
+    }
+}
+
+fn is_obsolete_transport_member(
+    schema: Schema,
+    transport: Transport<'_>,
+    key: &str,
+    masked_value: &str,
+) -> bool {
+    match (schema, transport) {
+        (Schema::OpenCode, Transport::Stdio) => matches!(key, "url" | "serverUrl"),
+        (Schema::McpServers | Schema::Antigravity, Transport::Stdio) => {
+            if matches!(key, "url" | "serverUrl") {
+                true
+            } else if key == "type" {
+                serde_json::from_str::<Value>(masked_value)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_ascii_lowercase))
+                    .is_some_and(|s| {
+                        matches!(s.as_str(), "http" | "streamable-http" | "sse" | "remote")
+                    })
+            } else {
+                false
+            }
+        }
+        (Schema::OpenCode, Transport::Http { .. }) => {
+            matches!(key, "command" | "cwd" | "args" | "serverUrl")
+        }
+        (Schema::Antigravity, Transport::Http { .. }) => {
+            matches!(key, "command" | "args" | "cwd" | "type" | "serverUrl")
+        }
+        (Schema::McpServers, Transport::Http { .. }) => {
+            matches!(key, "command" | "args" | "cwd" | "serverUrl")
+        }
     }
 }
 
@@ -822,8 +986,8 @@ fn render_compact(value: &Value) -> String {
     }
 }
 
-fn fresh_document(exe: &str, exe_dir: &str, schema: Schema) -> String {
-    let entry = render_entry(exe, exe_dir, schema, "    ", "  ", "\n");
+fn fresh_document(exe: &str, exe_dir: &str, schema: Schema, transport: Transport<'_>) -> String {
+    let entry = render_entry(exe, exe_dir, schema, transport, "    ", "  ", "\n");
     format!(
         "{{\n  \"{}\": {{\n    \"{}\": {entry}\n  }}\n}}\n",
         schema.parent_key(),
@@ -863,12 +1027,24 @@ fn append_fields(
     }
 }
 
-/// Merge the sfoltire MCP entry into an existing JSON document, preserving
-/// every unrelated byte of the file.
+/// Merge the sfoltire MCP entry (stdio transport) into an existing JSON document,
+/// preserving every unrelated byte of the file.
 pub fn merge_mcp_json(
     existing: Option<&str>,
     exe: &Path,
     schema: Schema,
+) -> Result<String, String> {
+    merge_mcp_json_with_transport(existing, exe, schema, Transport::Stdio)
+}
+
+/// Merge the sfoltire MCP entry with an explicit [`Transport`] into an existing
+/// JSON/JSONC document, preserving comments, CRLF, and custom user keys while
+/// cleanly removing obsolete transport keys when switching between stdio and HTTP.
+pub fn merge_mcp_json_with_transport(
+    existing: Option<&str>,
+    exe: &Path,
+    schema: Schema,
+    transport: Transport<'_>,
 ) -> Result<String, String> {
     let exe_dir = exe
         .parent()
@@ -877,10 +1053,10 @@ pub fn merge_mcp_json(
         .unwrap_or_else(|| ".".to_string());
     let exe = exe.to_string_lossy().into_owned();
     let Some(text) = existing else {
-        return Ok(fresh_document(&exe, &exe_dir, schema));
+        return Ok(fresh_document(&exe, &exe_dir, schema, transport));
     };
     if text.trim_start_matches('\u{feff}').trim().is_empty() {
-        return Ok(fresh_document(&exe, &exe_dir, schema));
+        return Ok(fresh_document(&exe, &exe_dir, schema, transport));
     }
     let masked = mask_jsonc(text);
     serde_json::from_str::<Value>(&masked[bom_len(text)..])
@@ -899,7 +1075,15 @@ pub fn merge_mcp_json(
             let indent = members_indent(text, &root, &unit, None);
             let child_indent = format!("{indent}{unit}");
             let newline = eol(text);
-            let entry = render_entry(&exe, &exe_dir, schema, &child_indent, &unit, newline);
+            let entry = render_entry(
+                &exe,
+                &exe_dir,
+                schema,
+                transport,
+                &child_indent,
+                &unit,
+                newline,
+            );
             let container =
                 format!("{{{newline}{child_indent}\"{MCP_NAME}\": {entry}{newline}{indent}}}");
             edits.extend(append_fields(
@@ -921,7 +1105,8 @@ pub fn merge_mcp_json(
             let indent = members_indent(text, &container, &unit, Some(parent.key_start));
             match container.members.iter().find(|m| m.key == MCP_NAME) {
                 None => {
-                    let entry = render_entry(&exe, &exe_dir, schema, &indent, &unit, eol(text));
+                    let entry =
+                        render_entry(&exe, &exe_dir, schema, transport, &indent, &unit, eol(text));
                     edits.extend(append_fields(
                         text,
                         &container,
@@ -932,35 +1117,92 @@ pub fn merge_mcp_json(
                 Some(entry) if bytes.get(entry.value.start) != Some(&b'{') => {
                     // Not an object: nothing worth preserving inside.
                     let entry_indent = line_indent(text, entry.key_start);
-                    let rendered =
-                        render_entry(&exe, &exe_dir, schema, &entry_indent, "  ", eol(text));
+                    let rendered = render_entry(
+                        &exe,
+                        &exe_dir,
+                        schema,
+                        transport,
+                        &entry_indent,
+                        "  ",
+                        eol(text),
+                    );
                     edits.push((entry.value.start, entry.value.end, rendered));
                 }
-                Some(entry) => {
-                    let current = parse_object_at(bytes, entry.value.start)?;
-                    let inner_unit = object_unit(text, &current, Some(entry.key_start));
-                    let inner_indent =
-                        members_indent(text, &current, &inner_unit, Some(entry.key_start));
-                    let mut missing: Vec<(&str, String)> = Vec::new();
-                    for (name, value) in entry_fields(&exe, &exe_dir, schema) {
-                        match current.members.iter().find(|m| m.key == name) {
-                            Some(found) => {
-                                let same = serde_json::from_str::<Value>(
-                                    &masked[found.value.start..found.value.end],
-                                )
-                                .is_ok_and(|existing| existing == value);
-                                if !same {
-                                    let rendered = render_compact(&value);
-                                    edits.push((found.value.start, found.value.end, rendered));
+                Some(_) => {
+                    // Two-pass surgical edit: remove obsolete transport keys one
+                    // by one (so removal spans never overlap and JSONC comments
+                    // survive), then update/append owned transport fields.
+                    let mut working = text.to_string();
+                    loop {
+                        let cur_masked = mask_jsonc(&working);
+                        let cur_bytes = cur_masked.as_bytes();
+                        let cur_root_open = skip_ws(cur_bytes, bom_len(&working));
+                        let cur_root = parse_object_at(cur_bytes, cur_root_open)?;
+                        let cur_parent = cur_root
+                            .members
+                            .iter()
+                            .find(|m| m.key == schema.parent_key())
+                            .ok_or_else(|| "parent key missing during merge".to_string())?;
+                        let cur_container = parse_object_at(cur_bytes, cur_parent.value.start)?;
+                        let cur_entry = cur_container
+                            .members
+                            .iter()
+                            .find(|m| m.key == MCP_NAME)
+                            .ok_or_else(|| "sfoltire entry missing during merge".to_string())?;
+                        let current = parse_object_at(cur_bytes, cur_entry.value.start)?;
+                        let obsolete_idx = current.members.iter().position(|m| {
+                            is_obsolete_transport_member(
+                                schema,
+                                transport,
+                                &m.key,
+                                &cur_masked[m.value.start..m.value.end],
+                            )
+                        });
+                        if let Some(idx) = obsolete_idx {
+                            let rm = removal_edits(&working, &current, idx);
+                            working = apply_edits(&working, rm);
+                        } else {
+                            let inner_unit =
+                                object_unit(&working, &current, Some(cur_entry.key_start));
+                            let inner_indent = members_indent(
+                                &working,
+                                &current,
+                                &inner_unit,
+                                Some(cur_entry.key_start),
+                            );
+                            let mut inner_edits = Vec::new();
+                            let mut missing: Vec<(&str, String)> = Vec::new();
+                            for (name, value) in entry_fields(&exe, &exe_dir, schema, transport) {
+                                match current.members.iter().find(|m| m.key == name) {
+                                    Some(found) => {
+                                        let same = serde_json::from_str::<Value>(
+                                            &cur_masked[found.value.start..found.value.end],
+                                        )
+                                        .is_ok_and(|existing| existing == value);
+                                        if !same {
+                                            let rendered = render_compact(&value);
+                                            inner_edits.push((
+                                                found.value.start,
+                                                found.value.end,
+                                                rendered,
+                                            ));
+                                        }
+                                    }
+                                    None => {
+                                        let rendered = render_compact(&value);
+                                        missing.push((name, rendered));
+                                    }
                                 }
                             }
-                            None => {
-                                let rendered = render_compact(&value);
-                                missing.push((name, rendered));
-                            }
+                            inner_edits.extend(append_fields(
+                                &working,
+                                &current,
+                                &missing,
+                                &inner_indent,
+                            ));
+                            return Ok(apply_edits(&working, inner_edits));
                         }
                     }
-                    edits.extend(append_fields(text, &current, &missing, &inner_indent));
                 }
             }
         }
@@ -1147,15 +1389,26 @@ fn write_with_backup(path: &Path, contents: &str) -> Result<ApplyOutcome, String
     })
 }
 
-/// Add or refresh the sfoltire MCP entry in one JSON file.
+/// Add or refresh the sfoltire MCP entry (stdio transport) in one JSON file.
 pub fn apply_json_file(
     path: &Path,
     exe: &Path,
     schema: Schema,
     dry_run: bool,
 ) -> Result<ApplyOutcome, String> {
+    apply_json_file_with_transport(path, exe, schema, Transport::Stdio, dry_run)
+}
+
+/// Add or refresh the sfoltire MCP entry with an explicit [`Transport`] in one JSON file.
+pub fn apply_json_file_with_transport(
+    path: &Path,
+    exe: &Path,
+    schema: Schema,
+    transport: Transport<'_>,
+    dry_run: bool,
+) -> Result<ApplyOutcome, String> {
     let existing = read_optional(path)?;
-    let merged = merge_mcp_json(existing.as_deref(), exe, schema)?;
+    let merged = merge_mcp_json_with_transport(existing.as_deref(), exe, schema, transport)?;
     if existing.as_deref() == Some(merged.as_str()) {
         return Ok(ApplyOutcome::Unchanged);
     }
@@ -1287,23 +1540,41 @@ fn select_interactive(detected: &[Detected]) -> Vec<Harness> {
     picked
 }
 
-fn print_pi_snippet(ctx: &IntegrateContext) {
+fn print_pi_snippet(ctx: &IntegrateContext, project: Option<&str>) {
     println!(
         "    # Pi provider (pi config or {}):",
         ctx.pi_agent_dir().display()
     );
-    println!("    base_url: {LOCAL_URL}");
+    println!("    base_url: {}", ctx.openai_base_url(project));
     println!("    api_key: local");
     println!("    # model: <the model your upstream serves>");
     println!("    # no MCP adapter? use the CLI fallback:");
     println!("    #   sfoltire query \"text\" --project <name>");
 }
 
+fn print_gentle_shell_snippet(ctx: &IntegrateContext, project: Option<&str>) {
+    println!(
+        "    # Gentle Shell provider ({}):",
+        ctx.gentle_shell_agent_dir().display()
+    );
+    println!("    base_url: {}", ctx.openai_base_url(project));
+    println!("    api_key: local");
+}
+
+fn print_claude_snippet(ctx: &IntegrateContext, project: Option<&str>) {
+    println!("    # Optional: route Claude Code through sfoltire's Anthropic /v1/messages proxy:");
+    println!(
+        "    #   ANTHROPIC_BASE_URL={}",
+        ctx.anthropic_base_url(project)
+    );
+}
+
 /// Copy-ready OpenCode provider block. A *separate* provider is required:
 /// overriding the built-in `ollama` provider's `baseURL` makes OpenCode derive
 /// `/api/tags` discovery from the sfoltire proxy, which answers with
 /// `UnsupportedPackageError`.
-fn print_opencode_provider_snippet(_ctx: &IntegrateContext) {
+fn print_opencode_provider_snippet(ctx: &IntegrateContext, project: Option<&str>) {
+    let base_url = ctx.openai_base_url(project);
     println!("    # OpenCode: add a SEPARATE provider (keep the native ollama one untouched);");
     println!(
         "    # merge this into ~/.config/opencode/opencode.json (or a project opencode.json):"
@@ -1314,7 +1585,7 @@ fn print_opencode_provider_snippet(_ctx: &IntegrateContext) {
     println!("        \"sfoltire\": {{");
     println!("          \"name\": \"sfoltire\",");
     println!("          \"package\": \"@opencode/ai/providers/openai-compatible\",");
-    println!("          \"settings\": {{ \"baseURL\": \"{LOCAL_URL}\" }},");
+    println!("          \"settings\": {{ \"baseURL\": \"{base_url}\" }},");
     println!("          \"models\": {{ \"<model-id>\": {{}} }}");
     println!("        }}");
     println!("      }}");
@@ -1325,7 +1596,7 @@ fn print_opencode_provider_snippet(_ctx: &IntegrateContext) {
     println!("    #    switch with /models (or restart and pick sfoltire/<model-id>).");
 }
 
-fn print_hermes_snippet(ctx: &IntegrateContext) {
+fn print_hermes_snippet(ctx: &IntegrateContext, transport: Transport<'_>, project: Option<&str>) {
     let exe = ctx.exe.to_string_lossy();
     let quoted = serde_json::to_string(exe.as_ref()).unwrap_or_else(|_| "\"sfoltire\"".to_string());
     println!(
@@ -1334,10 +1605,18 @@ fn print_hermes_snippet(ctx: &IntegrateContext) {
     );
     println!("    mcp_servers:");
     println!("      sfoltire:");
-    println!("        command: {quoted}");
-    println!("        args: [\"mcp\"]");
+    match transport {
+        Transport::Stdio => {
+            println!("        command: {quoted}");
+            println!("        args: [\"mcp\"]");
+        }
+        Transport::Http { url } => {
+            let quoted_url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+            println!("        url: {quoted_url}");
+        }
+    }
     println!("    # route Hermes through sfoltire's OpenAI-compatible proxy:");
-    println!("    base_url: {LOCAL_URL}");
+    println!("    base_url: {}", ctx.openai_base_url(project));
     println!("    # raise or disable Hermes' internal compaction so it does not");
     println!("    # fight sfoltire's ReFold over the same context:");
     println!("    compaction:");
@@ -1349,13 +1628,14 @@ fn json_action(
     path: PathBuf,
     schema: Schema,
     exe: &Path,
+    transport: Transport<'_>,
     dry_run: bool,
     uninstall: bool,
 ) -> Result<(), String> {
     let outcome = if uninstall {
         remove_json_file(&path, schema, dry_run)?
     } else {
-        apply_json_file(&path, exe, schema, dry_run)?
+        apply_json_file_with_transport(&path, exe, schema, transport, dry_run)?
     };
     report(harness, &path, outcome);
     Ok(())
@@ -1381,17 +1661,23 @@ fn apply_skill(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_one(
     ctx: &IntegrateContext,
     harness: Harness,
+    transport: Transport<'_>,
+    project: Option<&str>,
     dry_run: bool,
     uninstall: bool,
     no_skill: bool,
     skill_done: &mut bool,
 ) -> Result<(), String> {
-    // OpenCode and Pi consume the portable Agent Skill, so selecting them
-    // installs it in the same run (opt out with --no-skill).
-    let bundles_skill = matches!(harness, Harness::Skill | Harness::OpenCode | Harness::Pi);
+    // OpenCode, Pi and Gentle Shell consume the portable Agent Skill, so
+    // selecting them installs it in the same run (opt out with --no-skill).
+    let bundles_skill = matches!(
+        harness,
+        Harness::Skill | Harness::OpenCode | Harness::Pi | Harness::GentleShell
+    );
     if bundles_skill && !(no_skill && harness != Harness::Skill) {
         apply_skill(ctx, dry_run, uninstall, skill_done)?;
     }
@@ -1399,7 +1685,21 @@ fn apply_one(
         Harness::Skill => {}
         Harness::Pi => {
             if !uninstall {
-                print_pi_snippet(ctx);
+                print_pi_snippet(ctx, project);
+            }
+        }
+        Harness::GentleShell => {
+            json_action(
+                harness,
+                ctx.gentle_shell_config(),
+                Schema::McpServers,
+                &ctx.exe,
+                transport,
+                dry_run,
+                uninstall,
+            )?;
+            if !uninstall {
+                print_gentle_shell_snippet(ctx, project);
             }
         }
         Harness::OpenCode => {
@@ -1408,26 +1708,34 @@ fn apply_one(
                 ctx.opencode_config(),
                 Schema::OpenCode,
                 &ctx.exe,
+                transport,
                 dry_run,
                 uninstall,
             )?;
             if !uninstall {
-                print_opencode_provider_snippet(ctx);
+                print_opencode_provider_snippet(ctx, project);
             }
         }
-        Harness::Claude => json_action(
-            harness,
-            ctx.claude_config(),
-            Schema::McpServers,
-            &ctx.exe,
-            dry_run,
-            uninstall,
-        )?,
+        Harness::Claude => {
+            json_action(
+                harness,
+                ctx.claude_config(),
+                Schema::McpServers,
+                &ctx.exe,
+                transport,
+                dry_run,
+                uninstall,
+            )?;
+            if !uninstall {
+                print_claude_snippet(ctx, project);
+            }
+        }
         Harness::Antigravity => json_action(
             harness,
             ctx.antigravity_config(),
-            Schema::McpServers,
+            Schema::Antigravity,
             &ctx.exe,
+            transport,
             dry_run,
             uninstall,
         )?,
@@ -1436,6 +1744,7 @@ fn apply_one(
             ctx.cursor_config(),
             Schema::McpServers,
             &ctx.exe,
+            transport,
             dry_run,
             uninstall,
         )?,
@@ -1444,6 +1753,7 @@ fn apply_one(
             ctx.lmstudio_config(),
             Schema::McpServers,
             &ctx.exe,
+            transport,
             dry_run,
             uninstall,
         )?,
@@ -1452,6 +1762,7 @@ fn apply_one(
             ctx.minagent_config(),
             Schema::McpServers,
             &ctx.exe,
+            transport,
             dry_run,
             uninstall,
         )?,
@@ -1466,7 +1777,7 @@ fn apply_one(
                     "  hermes       print only       {}",
                     ctx.hermes_config().display()
                 );
-                print_hermes_snippet(ctx);
+                print_hermes_snippet(ctx, transport, project);
             }
         }
     }
@@ -1480,10 +1791,28 @@ pub fn run(
     uninstall: bool,
     no_skill: bool,
     harness: Option<&str>,
+    http: bool,
+    project: Option<&str>,
 ) -> i32 {
+    let project = match project {
+        Some(raw) => match crate::proxy::server::validate_project_slug(raw) {
+            Ok(slug) => Some(slug),
+            Err(e) => {
+                eprintln!("sfoltire integrate: invalid --project {raw:?}: {e}");
+                return 2;
+            }
+        },
+        None => None,
+    };
     let Some(ctx) = IntegrateContext::from_env() else {
         eprintln!("sfoltire integrate: cannot locate the home directory (HOME / USERPROFILE)");
         return 1;
+    };
+    let mcp_http_url = ctx.mcp_http_url(project);
+    let transport = if http {
+        Transport::Http { url: &mcp_http_url }
+    } else {
+        Transport::Stdio
     };
     let detected = detect(&ctx);
 
@@ -1494,6 +1823,10 @@ pub fn run(
     );
     println!("  home:     {}", ctx.home.display());
     println!("  binary:   {}", ctx.exe.display());
+    println!("  gateway:  {}", ctx.gateway_origin);
+    if http {
+        println!("  mcp:      {mcp_http_url} (Streamable HTTP)");
+    }
     if detected.is_empty() {
         println!("  detected: nothing (use --harness <name> to target one explicitly)");
     } else {
@@ -1548,7 +1881,16 @@ pub fn run(
     let mut failures = 0;
     let mut skill_done = false;
     for harness in selected {
-        if let Err(e) = apply_one(&ctx, harness, dry_run, uninstall, no_skill, &mut skill_done) {
+        if let Err(e) = apply_one(
+            &ctx,
+            harness,
+            transport,
+            project,
+            dry_run,
+            uninstall,
+            no_skill,
+            &mut skill_done,
+        ) {
             eprintln!("  {:<12} error: {e}", harness.id());
             failures += 1;
         }
@@ -2140,6 +2482,7 @@ mod tests {
             cwd: home.clone(),
             exe: exe(),
             path_dirs: Vec::new(),
+            gateway_origin: DEFAULT_GATEWAY_ORIGIN.to_string(),
         };
         let found = detect(&ctx);
         let ids: Vec<&str> = found.iter().map(|item| item.harness.id()).collect();
@@ -2162,6 +2505,7 @@ mod tests {
             cwd: cwd.to_path_buf(),
             exe: exe(),
             path_dirs: Vec::new(),
+            gateway_origin: DEFAULT_GATEWAY_ORIGIN.to_string(),
         }
     }
 
@@ -2171,7 +2515,17 @@ mod tests {
         let ctx = test_ctx(&home, &home);
 
         let mut done = false;
-        apply_one(&ctx, Harness::OpenCode, false, false, false, &mut done).unwrap();
+        apply_one(
+            &ctx,
+            Harness::OpenCode,
+            Transport::Stdio,
+            None,
+            false,
+            false,
+            false,
+            &mut done,
+        )
+        .unwrap();
 
         assert!(ctx.skill_path().is_file(), "SKILL.md must be installed");
         assert_eq!(fs::read_to_string(ctx.skill_path()).unwrap(), SKILL_MD);
@@ -2186,7 +2540,17 @@ mod tests {
         let ctx = test_ctx(&home, &home);
 
         let mut done = false;
-        apply_one(&ctx, Harness::OpenCode, false, false, true, &mut done).unwrap();
+        apply_one(
+            &ctx,
+            Harness::OpenCode,
+            Transport::Stdio,
+            None,
+            false,
+            false,
+            true,
+            &mut done,
+        )
+        .unwrap();
 
         assert!(!ctx.skill_path().exists(), "SKILL.md must not be installed");
         assert!(ctx.opencode_config().is_file(), "opencode.json must exist");
@@ -2253,6 +2617,231 @@ mod tests {
         }
         assert_eq!(Harness::from_id("agents"), Some(Harness::Skill));
         assert_eq!(Harness::from_id("claude-code"), Some(Harness::Claude));
+        assert_eq!(Harness::from_id("gentle-shell"), Some(Harness::GentleShell));
+        assert_eq!(Harness::from_id("gentleshell"), Some(Harness::GentleShell));
+        assert_eq!(Harness::from_id("gentle"), Some(Harness::GentleShell));
+        assert_eq!(Harness::from_id("gentle-ai"), Some(Harness::GentleShell));
+        assert_eq!(Harness::from_id("gentle_shell"), Some(Harness::GentleShell));
         assert_eq!(Harness::from_id("nope"), None);
+    }
+
+    #[test]
+    fn gateway_origin_from_bind_projects_unspecified_and_derives_urls() {
+        assert_eq!(gateway_origin_from_bind(None), "http://127.0.0.1:8083");
+        assert_eq!(gateway_origin_from_bind(Some("")), "http://127.0.0.1:8083");
+        assert_eq!(
+            gateway_origin_from_bind(Some("not-a-socket")),
+            "http://127.0.0.1:8083"
+        );
+        assert_eq!(
+            gateway_origin_from_bind(Some("0.0.0.0:9123")),
+            "http://127.0.0.1:9123"
+        );
+        assert_eq!(
+            gateway_origin_from_bind(Some(" \"0.0.0.0:9123\" ")),
+            "http://127.0.0.1:9123"
+        );
+        assert_eq!(
+            gateway_origin_from_bind(Some("[::]:9123")),
+            "http://[::1]:9123"
+        );
+        assert_eq!(
+            gateway_origin_from_bind(Some("127.0.0.1:8084")),
+            "http://127.0.0.1:8084"
+        );
+        assert_eq!(
+            gateway_origin_from_bind(Some("[::1]:8084")),
+            "http://[::1]:8084"
+        );
+
+        let home = temp_dir("urls-home");
+        let mut ctx = test_ctx(&home, &home);
+        ctx.gateway_origin = gateway_origin_from_bind(Some("0.0.0.0:9123"));
+        assert_eq!(ctx.openai_base_url(None), "http://127.0.0.1:9123/v1");
+        assert_eq!(ctx.anthropic_base_url(None), "http://127.0.0.1:9123");
+        assert_eq!(ctx.mcp_http_url(None), "http://127.0.0.1:9123/mcp");
+        assert_eq!(
+            ctx.openai_base_url(Some("demo-proj")),
+            "http://127.0.0.1:9123/p/demo-proj/v1"
+        );
+        assert_eq!(
+            ctx.anthropic_base_url(Some("demo-proj")),
+            "http://127.0.0.1:9123/p/demo-proj"
+        );
+        assert_eq!(
+            ctx.mcp_http_url(Some("demo-proj")),
+            "http://127.0.0.1:9123/p/demo-proj/mcp"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn detection_and_application_for_gentle_shell_uses_home_and_bundles_skill() {
+        let home = temp_dir("gentle-shell-home");
+        fs::create_dir_all(home.join(".gentle-shell/agent")).unwrap();
+        let ctx = test_ctx(&home, &home);
+
+        let found = detect(&ctx);
+        let ids: Vec<&str> = found.iter().map(|item| item.harness.id()).collect();
+        assert!(ids.contains(&"gentle-shell"), "{ids:?}");
+        assert!(ids.contains(&"skill"), "{ids:?}");
+
+        let mut skill_done = false;
+        apply_one(
+            &ctx,
+            Harness::GentleShell,
+            Transport::Stdio,
+            None,
+            false,
+            false,
+            false,
+            &mut skill_done,
+        )
+        .unwrap();
+
+        assert!(ctx.skill_path().is_file());
+        assert_eq!(fs::read_to_string(ctx.skill_path()).unwrap(), SKILL_MD);
+        let cfg_path = ctx.gentle_shell_config();
+        assert_eq!(cfg_path, home.join(".gentle-shell/agent/mcp.json"));
+        let val: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(val["mcpServers"]["sfoltire"]["args"][0], "mcp");
+        assert_eq!(
+            val["mcpServers"]["sfoltire"]["command"],
+            Value::String(exe().to_string_lossy().into_owned())
+        );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn http_transport_merges_and_transitions_cleanly_for_all_schemas() {
+        let http_url = "http://127.0.0.1:9123/p/alpha/mcp";
+        let http = Transport::Http { url: http_url };
+
+        // 1. OpenCode: stdio -> http -> stdio preserving comments, CRLF, and custom user keys.
+        let opencode_init = "{\r\n  \"mcp\": {\r\n    \"sfoltire\": {\r\n      // keep user comment\r\n      \"type\": \"local\",\r\n      \"command\": [\"/old/sfoltire\", \"mcp\"],\r\n      \"cwd\": \"/old\",\r\n      \"enabled\": true,\r\n      \"environment\": { \"FOO\": \"bar\" },\r\n      \"timeout\": 30000\r\n    }\r\n  }\r\n}\r\n";
+        let oc_http =
+            merge_mcp_json_with_transport(Some(opencode_init), &exe(), Schema::OpenCode, http)
+                .unwrap();
+        assert!(oc_http.contains("// keep user comment"), "{oc_http}");
+        assert!(
+            !oc_http.replace("\r\n", "").contains('\n'),
+            "CRLF must be preserved: {oc_http:?}"
+        );
+        let oc_val: Value = serde_json::from_str(&strip_jsonc(&oc_http)).unwrap();
+        let oc_entry = &oc_val["mcp"]["sfoltire"];
+        assert_eq!(oc_entry["type"], "remote");
+        assert_eq!(oc_entry["url"], http_url);
+        assert_eq!(oc_entry["enabled"], true);
+        assert!(oc_entry.get("command").is_none());
+        assert!(oc_entry.get("cwd").is_none());
+        assert_eq!(oc_entry["environment"]["FOO"], "bar");
+        assert_eq!(oc_entry["timeout"], 30_000);
+        // Idempotent in HTTP mode.
+        assert_eq!(
+            merge_mcp_json_with_transport(Some(&oc_http), &exe(), Schema::OpenCode, http).unwrap(),
+            oc_http
+        );
+
+        // Transition back: http -> stdio.
+        let oc_stdio = merge_mcp_json_with_transport(
+            Some(&oc_http),
+            &exe(),
+            Schema::OpenCode,
+            Transport::Stdio,
+        )
+        .unwrap();
+        assert!(oc_stdio.contains("// keep user comment"), "{oc_stdio}");
+        let oc_back: Value = serde_json::from_str(&strip_jsonc(&oc_stdio)).unwrap();
+        let oc_back_entry = &oc_back["mcp"]["sfoltire"];
+        assert_eq!(oc_back_entry["type"], "local");
+        assert!(oc_back_entry.get("url").is_none());
+        assert_eq!(oc_back_entry["command"][1], "mcp");
+        assert_eq!(oc_back_entry["environment"]["FOO"], "bar");
+        assert_eq!(oc_back_entry["timeout"], 30_000);
+
+        // 2. Antigravity: http uses `{ "url": ... }` without `type`.
+        let ag_stdio = merge_mcp_json_with_transport(
+            Some(r#"{"mcpServers":{"sfoltire":{"command":"old","args":["mcp"],"cwd":".","headers":{"X-A":"1"}}}}"#),
+            &exe(),
+            Schema::Antigravity,
+            http,
+        )
+        .unwrap();
+        let ag_val: Value = serde_json::from_str(&ag_stdio).unwrap();
+        let ag_entry = &ag_val["mcpServers"]["sfoltire"];
+        assert_eq!(ag_entry["url"], http_url);
+        assert!(ag_entry.get("type").is_none());
+        assert!(ag_entry.get("command").is_none());
+        assert!(ag_entry.get("args").is_none());
+        assert!(ag_entry.get("cwd").is_none());
+        assert_eq!(ag_entry["headers"]["X-A"], "1");
+
+        // 3. McpServers (Claude / GentleShell): http uses `{ "type": "http", "url": ... }`,
+        //    and transitioning back to stdio removes `type: "http"` and `url`, preserving `headers`.
+        let dir = temp_dir("http-roundtrip");
+        let path = dir.join("mcp.json");
+        let original = "{\n  \"mcpServers\": {\n    \"sfoltire\": {\n      // custom header\n      \"command\": \"old\",\n      \"args\": [\"mcp\"],\n      \"cwd\": \".\",\n      \"headers\": { \"Authorization\": \"Bearer token\" }\n    }\n  }\n}\n";
+        fs::write(&path, original).unwrap();
+
+        assert_eq!(
+            apply_json_file_with_transport(&path, &exe(), Schema::McpServers, http, false).unwrap(),
+            ApplyOutcome::Updated
+        );
+        let backup = PathBuf::from(format!("{}.bak", path.display()));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+        let written_http = fs::read_to_string(&path).unwrap();
+        assert!(written_http.contains("// custom header"), "{written_http}");
+        let v_http: Value = serde_json::from_str(&strip_jsonc(&written_http)).unwrap();
+        let e_http = &v_http["mcpServers"]["sfoltire"];
+        assert_eq!(e_http["type"], "http");
+        assert_eq!(e_http["url"], http_url);
+        assert!(e_http.get("command").is_none());
+        assert!(e_http.get("args").is_none());
+        assert!(e_http.get("cwd").is_none());
+        assert_eq!(e_http["headers"]["Authorization"], "Bearer token");
+
+        // Idempotent second run.
+        assert_eq!(
+            apply_json_file_with_transport(&path, &exe(), Schema::McpServers, http, false).unwrap(),
+            ApplyOutcome::Unchanged
+        );
+
+        // Transition back to stdio.
+        assert_eq!(
+            apply_json_file_with_transport(
+                &path,
+                &exe(),
+                Schema::McpServers,
+                Transport::Stdio,
+                false
+            )
+            .unwrap(),
+            ApplyOutcome::Updated
+        );
+        let written_stdio = fs::read_to_string(&path).unwrap();
+        assert!(
+            written_stdio.contains("// custom header"),
+            "{written_stdio}"
+        );
+        let v_stdio: Value = serde_json::from_str(&strip_jsonc(&written_stdio)).unwrap();
+        let e_stdio = &v_stdio["mcpServers"]["sfoltire"];
+        assert!(e_stdio.get("url").is_none());
+        assert!(e_stdio.get("type").is_none());
+        assert_eq!(e_stdio["args"][0], "mcp");
+        assert_eq!(e_stdio["headers"]["Authorization"], "Bearer token");
+
+        // Uninstall removes the entry cleanly in HTTP mode too.
+        apply_json_file_with_transport(&path, &exe(), Schema::McpServers, http, false).unwrap();
+        assert_eq!(
+            remove_json_file(&path, Schema::McpServers, false).unwrap(),
+            ApplyOutcome::Removed
+        );
+        let v_removed: Value =
+            serde_json::from_str(&strip_jsonc(&fs::read_to_string(&path).unwrap())).unwrap();
+        assert!(v_removed["mcpServers"].get("sfoltire").is_none());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

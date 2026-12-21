@@ -55,6 +55,45 @@ impl ThinkingToggleMode {
     }
 }
 
+/// Optional per-upstream or global normalization policy for `reasoning_effort`
+/// (both at root and inside `chat_template_kwargs`).
+///
+/// Defaults to [`ReasoningEffortMap::Passthrough`], which performs zero mutation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReasoningEffortMap {
+    /// Leave `reasoning_effort` untouched (default).
+    #[default]
+    Passthrough,
+    /// Map `medium`/`minimal` -> `low` and `xhigh`/`max` -> `high`.
+    MediumToLow,
+    /// Map `medium`/`xhigh`/`max` -> `high` and `minimal` -> `low`.
+    MediumToHigh,
+    /// Apply `apply_thinking_off_mode` on `off`/`none`, and strip `reasoning_effort`
+    /// when `thinking_mode != ThinkingToggleMode::OpenAiEffort`.
+    Strip,
+}
+
+impl ReasoningEffortMap {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "passthrough" | "default" | "keep" => Some(Self::Passthrough),
+            "medium_to_low" | "medium-to-low" | "low" => Some(Self::MediumToLow),
+            "medium_to_high" | "medium-to-high" | "high" => Some(Self::MediumToHigh),
+            "strip" | "remove" => Some(Self::Strip),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passthrough => "passthrough",
+            Self::MediumToLow => "medium_to_low",
+            Self::MediumToHigh => "medium_to_high",
+            Self::Strip => "strip",
+        }
+    }
+}
+
 /// Validate an upstream alias carried in `/u/<alias>/v1/...`, `X-Sfoltire-Upstream`,
 /// `SFOLTIRE_UPSTREAMS`, or `POST /v1/settings`.
 /// Operates on raw bytes before percent-decoding so `%2e%2e`, `%2f`, `*`, etc.
@@ -157,6 +196,7 @@ pub struct UpstreamProfile {
     pub api_key: Option<String>,
     pub max_ctx: Option<usize>,
     pub thinking_toggle_mode: Option<ThinkingToggleMode>,
+    pub reasoning_effort_map: Option<ReasoningEffortMap>,
     pub default_model: Option<String>,
 }
 
@@ -169,6 +209,7 @@ impl fmt::Debug for UpstreamProfile {
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("max_ctx", &self.max_ctx)
             .field("thinking_toggle_mode", &self.thinking_toggle_mode)
+            .field("reasoning_effort_map", &self.reasoning_effort_map)
             .field("default_model", &self.default_model)
             .finish()
     }
@@ -214,6 +255,7 @@ impl UpstreamProfile {
             base_url: self.base_url.clone(),
             max_ctx: self.max_ctx,
             thinking_toggle_mode: self.thinking_toggle_mode.map(|m| m.as_str().to_string()),
+            reasoning_effort_map: self.reasoning_effort_map.map(|m| m.as_str().to_string()),
             default_model: self.default_model.clone(),
             api_key_env: self.api_key_env.clone(),
             has_api_key: self.resolve_api_key().is_some(),
@@ -232,6 +274,8 @@ pub struct UpstreamProfilePublic {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_toggle_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
@@ -248,6 +292,7 @@ pub struct ResolvedUpstream {
     pub base_url: String,
     pub max_ctx: Option<usize>,
     pub thinking_mode: ThinkingToggleMode,
+    pub reasoning_effort_map: ReasoningEffortMap,
     pub default_model: Option<String>,
     pub auth_header: Option<String>,
 }
@@ -259,6 +304,7 @@ impl fmt::Debug for ResolvedUpstream {
             .field("base_url", &self.base_url)
             .field("max_ctx", &self.max_ctx)
             .field("thinking_mode", &self.thinking_mode)
+            .field("reasoning_effort_map", &self.reasoning_effort_map)
             .field("default_model", &self.default_model)
             .field(
                 "auth_header",
@@ -279,6 +325,7 @@ impl ResolvedUpstream {
             base_url: cfg.upstream_url.clone(),
             max_ctx: cfg.upstream_max_ctx,
             thinking_mode: cfg.thinking_mode(),
+            reasoning_effort_map: cfg.reasoning_effort_map,
             default_model: None,
             auth_header: default_key.map(|k| format!("Bearer {k}")),
         }
@@ -330,6 +377,8 @@ pub struct Config {
     pub index_allowlist: Vec<PathBuf>,
     /// How to disable thinking for rescue/loop-break requests.
     pub thinking_toggle_mode: ThinkingToggleMode,
+    /// Optional `reasoning_effort` normalization policy (default `Passthrough`).
+    pub reasoning_effort_map: ReasoningEffortMap,
     /// OpenAI-compatible base URL *including* `/v1`.
     pub upstream_url: String,
     /// Optional explicit upstream context ceiling override (`n_ctx` / `max_seq_len`).
@@ -451,6 +500,7 @@ impl Default for Config {
             api_token: None,
             index_allowlist: Vec::new(),
             thinking_toggle_mode: ThinkingToggleMode::Auto,
+            reasoning_effort_map: ReasoningEffortMap::Passthrough,
             upstream_url: "http://127.0.0.1:8080/v1".to_string(),
             upstream_max_ctx: None,
             upstreams: BTreeMap::new(),
@@ -534,6 +584,16 @@ impl Config {
                     "SFOLTIRE_THINKING_TOGGLE_MODE={v:?}: expected auto|tabby|openai_effort|ollama|none"
                 ))
             })?;
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_REASONING_EFFORT_MAP") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.reasoning_effort_map = ReasoningEffortMap::parse(trimmed).ok_or_else(|| {
+                    GatewayError::Config(format!(
+                        "SFOLTIRE_REASONING_EFFORT_MAP={v:?}: expected passthrough|medium_to_low|medium_to_high|strip"
+                    ))
+                })?;
+            }
         }
         if let Ok(v) = std::env::var("SFOLTIRE_UPSTREAM") {
             cfg.upstream_url = normalize_v1_base_url(&v);
@@ -972,6 +1032,8 @@ struct RawUpstreamJson {
     #[serde(default)]
     thinking_toggle_mode: Option<String>,
     #[serde(default)]
+    reasoning_effort_map: Option<String>,
+    #[serde(default)]
     default_model: Option<String>,
 }
 
@@ -1048,6 +1110,16 @@ pub fn load_upstreams_from_env_pairs(
                 }
                 _ => None,
             };
+            let reasoning_effort_map = match item.reasoning_effort_map.as_deref() {
+                Some(m) if !m.trim().is_empty() => {
+                    Some(ReasoningEffortMap::parse(m).ok_or_else(|| {
+                        GatewayError::Config(format!(
+                            "SFOLTIRE_UPSTREAMS[{alias:?}] invalid reasoning_effort_map {m:?}"
+                        ))
+                    })?)
+                }
+                _ => None,
+            };
             let api_key_env = item
                 .api_key_env
                 .map(|s| s.trim().to_string())
@@ -1080,6 +1152,7 @@ pub fn load_upstreams_from_env_pairs(
                     api_key,
                     max_ctx: item.max_ctx.filter(|&c| c > 0),
                     thinking_toggle_mode,
+                    reasoning_effort_map,
                     default_model: item
                         .default_model
                         .map(|s| s.trim().to_string())
@@ -1126,6 +1199,7 @@ pub fn load_upstreams_from_env_pairs(
                         api_key: None,
                         max_ctx: None,
                         thinking_toggle_mode: None,
+                        reasoning_effort_map: None,
                         default_model: None,
                     });
                 entry.base_url = normalize_v1_base_url(trimmed_url);
@@ -1164,6 +1238,19 @@ pub fn load_upstreams_from_env_pairs(
                     GatewayError::Config(format!(
                     "{mode_var}={val:?}: expected auto|tabby|llamacpp|openai_effort|ollama|none"
                 ))
+                })?);
+        }
+        let effort_var = format!("{PREFIX}{env_key}_REASONING_EFFORT_MAP");
+        if let Some(val) = env_map
+            .get(effort_var.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            profile.reasoning_effort_map =
+                Some(ReasoningEffortMap::parse(val).ok_or_else(|| {
+                    GatewayError::Config(format!(
+                        "{effort_var}={val:?}: expected passthrough|medium_to_low|medium_to_high|strip"
+                    ))
                 })?);
         }
         let model_var = format!("{PREFIX}{env_key}_MODEL");
@@ -1320,5 +1407,98 @@ mod tests {
 
         let bad_default = r#"{"default":{"base_url":"http://127.0.0.1:9999"}}"#;
         assert!(load_upstreams_from_env_pairs(Some(bad_default), &[]).is_err());
+    }
+
+    #[test]
+    fn reasoning_effort_map_parses_global_json_and_per_upstream_env() {
+        assert_eq!(
+            ReasoningEffortMap::default(),
+            ReasoningEffortMap::Passthrough
+        );
+        assert_eq!(
+            ReasoningEffortMap::parse("passthrough"),
+            Some(ReasoningEffortMap::Passthrough)
+        );
+        assert_eq!(
+            ReasoningEffortMap::parse("default"),
+            Some(ReasoningEffortMap::Passthrough)
+        );
+        assert_eq!(
+            ReasoningEffortMap::parse("keep"),
+            Some(ReasoningEffortMap::Passthrough)
+        );
+        assert_eq!(
+            ReasoningEffortMap::parse("medium_to_low"),
+            Some(ReasoningEffortMap::MediumToLow)
+        );
+        assert_eq!(
+            ReasoningEffortMap::parse("low"),
+            Some(ReasoningEffortMap::MediumToLow)
+        );
+        assert_eq!(
+            ReasoningEffortMap::parse("medium_to_high"),
+            Some(ReasoningEffortMap::MediumToHigh)
+        );
+        assert_eq!(
+            ReasoningEffortMap::parse("high"),
+            Some(ReasoningEffortMap::MediumToHigh)
+        );
+        assert_eq!(
+            ReasoningEffortMap::parse("strip"),
+            Some(ReasoningEffortMap::Strip)
+        );
+        assert_eq!(
+            ReasoningEffortMap::parse("remove"),
+            Some(ReasoningEffortMap::Strip)
+        );
+        assert_eq!(ReasoningEffortMap::parse("invalid"), None);
+
+        let json_map = r#"{
+            "local-a": {"base_url": "http://127.0.0.1:8080", "reasoning_effort_map": "medium_to_low"},
+            "local-b": {"base_url": "http://127.0.0.1:8081"}
+        }"#;
+        let vars = vec![
+            (
+                "SFOLTIRE_UPSTREAM_LOCAL_B_REASONING_EFFORT_MAP".to_string(),
+                "medium_to_high".to_string(),
+            ),
+            (
+                "SFOLTIRE_UPSTREAM_STRICT_URL".to_string(),
+                "http://127.0.0.1:8085".to_string(),
+            ),
+            (
+                "SFOLTIRE_UPSTREAM_STRICT_REASONING_EFFORT_MAP".to_string(),
+                "strip".to_string(),
+            ),
+        ];
+        let map = load_upstreams_from_env_pairs(Some(json_map), &vars).unwrap();
+        assert_eq!(
+            map["local-a"].reasoning_effort_map,
+            Some(ReasoningEffortMap::MediumToLow)
+        );
+        assert_eq!(
+            map["local-b"].reasoning_effort_map,
+            Some(ReasoningEffortMap::MediumToHigh)
+        );
+        assert_eq!(
+            map["strict"].reasoning_effort_map,
+            Some(ReasoningEffortMap::Strip)
+        );
+        assert_eq!(
+            map["local-a"].to_public().reasoning_effort_map.as_deref(),
+            Some("medium_to_low")
+        );
+
+        let bad_vars = vec![
+            (
+                "SFOLTIRE_UPSTREAM_BAD_URL".to_string(),
+                "http://127.0.0.1:8086".to_string(),
+            ),
+            (
+                "SFOLTIRE_UPSTREAM_BAD_REASONING_EFFORT_MAP".to_string(),
+                "turbo".to_string(),
+            ),
+        ];
+        assert!(load_upstreams_from_env_pairs(None, &bad_vars).is_err());
     }
 }

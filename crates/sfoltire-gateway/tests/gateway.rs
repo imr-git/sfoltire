@@ -10028,6 +10028,7 @@ async fn multi_upstream_composable_routing_shares_project_blackboard(pool: PgPoo
             api_key: None,
             max_ctx: Some(128_000),
             thinking_toggle_mode: None,
+            reasoning_effort_map: None,
             default_model: Some("deepseek-chat".to_string()),
         },
     );
@@ -10245,6 +10246,7 @@ async fn multi_upstream_secure_credential_passthrough_and_zero_secret_leak(pool:
             api_key: Some(profile_secret.to_string()),
             max_ctx: Some(128_000),
             thinking_toggle_mode: None,
+            reasoning_effort_map: None,
             default_model: None,
         },
     );
@@ -10257,6 +10259,7 @@ async fn multi_upstream_secure_credential_passthrough_and_zero_secret_leak(pool:
             api_key: None,
             max_ctx: Some(128_000),
             thinking_toggle_mode: None,
+            reasoning_effort_map: None,
             default_model: None,
         },
     );
@@ -10534,6 +10537,7 @@ async fn multi_upstream_isolates_session_telemetry_max_ctx_and_loop_break(pool: 
             api_key: Some("ollama-tok-secret".to_string()),
             max_ctx: Some(16_384),
             thinking_toggle_mode: Some(sfoltire_gateway::config::ThinkingToggleMode::Ollama),
+            reasoning_effort_map: None,
             default_model: Some("gemma4".to_string()),
         },
     );
@@ -10563,6 +10567,7 @@ async fn multi_upstream_isolates_session_telemetry_max_ctx_and_loop_break(pool: 
         base_url: format!("{}/v1", ollama_mock.uri()),
         max_ctx: Some(16_384),
         thinking_mode: sfoltire_gateway::config::ThinkingToggleMode::Ollama,
+        reasoning_effort_map: sfoltire_gateway::config::ReasoningEffortMap::Passthrough,
         default_model: Some("gemma4".to_string()),
         auth_header: Some("Bearer ollama-tok-secret".to_string()),
     };
@@ -12373,6 +12378,7 @@ async fn openai_responses_end_to_end_scoped_streaming_tools_previous_id_and_inco
             api_key: None,
             max_ctx: Some(128_000),
             thinking_toggle_mode: None,
+            reasoning_effort_map: None,
             default_model: Some("cloud-coder".to_string()),
         },
     );
@@ -12702,4 +12708,136 @@ async fn truth_v2_block0_witness_file_path_stale_challenge_embeddings_and_author
         verd.verdict.as_ref().unwrap(),
         sfoltire_core::DualPassVerdict::RejectedSameFamily { .. }
     ));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn reasoning_effort_normalization_per_upstream_on_chat_and_responses(pool: PgPool) {
+    let default_mock = MockServer::start().await;
+    let low_mock = MockServer::start().await;
+    let high_mock = MockServer::start().await;
+
+    for (server, id, content) in [
+        (&default_mock, "chatcmpl-def", "from-default"),
+        (&low_mock, "chatcmpl-low", "from-low"),
+        (&high_mock, "chatcmpl-high", "from-high"),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": id,
+                "object": "chat.completion",
+                "model": "qwen4",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": content },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35 }
+            })))
+            .mount(server)
+            .await;
+    }
+
+    let mut upstreams = std::collections::BTreeMap::new();
+    upstreams.insert(
+        "lowmap".to_string(),
+        sfoltire_gateway::config::UpstreamProfile {
+            alias: "lowmap".to_string(),
+            base_url: format!("{}/v1", low_mock.uri()),
+            api_key_env: None,
+            api_key: None,
+            max_ctx: Some(131_072),
+            thinking_toggle_mode: None,
+            reasoning_effort_map: Some(sfoltire_gateway::config::ReasoningEffortMap::MediumToLow),
+            default_model: Some("qwen4".to_string()),
+        },
+    );
+    upstreams.insert(
+        "highmap".to_string(),
+        sfoltire_gateway::config::UpstreamProfile {
+            alias: "highmap".to_string(),
+            base_url: format!("{}/v1", high_mock.uri()),
+            api_key_env: None,
+            api_key: None,
+            max_ctx: Some(131_072),
+            thinking_toggle_mode: None,
+            reasoning_effort_map: Some(sfoltire_gateway::config::ReasoningEffortMap::MediumToHigh),
+            default_model: Some("qwen4".to_string()),
+        },
+    );
+
+    let cfg = Config {
+        project: "effort-test".to_string(),
+        embed_enabled: false,
+        upstream_url: format!("{}/v1", default_mock.uri()),
+        upstream_max_ctx: Some(131_072),
+        reasoning_effort_map: sfoltire_gateway::config::ReasoningEffortMap::Passthrough,
+        upstreams,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let addr = spawn_router(gw).await;
+    let client = reqwest::Client::new();
+
+    // 1. `/v1/chat/completions` across default (passthrough), lowmap, highmap.
+    for (url, expected_effort) in [
+        (format!("{addr}/v1/chat/completions"), "medium"),
+        (format!("{addr}/u/lowmap/v1/chat/completions"), "low"),
+        (format!("{addr}/u/highmap/v1/chat/completions"), "high"),
+    ] {
+        let resp = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "model": "qwen4",
+                "reasoning_effort": "medium",
+                "messages": [{"role": "user", "content": "ping"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "chat url={url} expected={expected_effort}"
+        );
+    }
+
+    // 2. `/v1/responses` across default (passthrough), lowmap, highmap.
+    for (url, expected_effort) in [
+        (format!("{addr}/v1/responses"), "medium"),
+        (format!("{addr}/u/lowmap/v1/responses"), "low"),
+        (format!("{addr}/u/highmap/v1/responses"), "high"),
+    ] {
+        let resp = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "model": "qwen4",
+                "reasoning": { "effort": "medium" },
+                "input": "ping"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "responses url={url} expected={expected_effort}"
+        );
+    }
+
+    for (server, expected) in [
+        (&default_mock, "medium"),
+        (&low_mock, "low"),
+        (&high_mock, "high"),
+    ] {
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2, "expected chat + responses for {expected}");
+        for req in reqs {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(
+                body["reasoning_effort"], expected,
+                "upstream received unexpected reasoning_effort: {body}"
+            );
+        }
+    }
 }

@@ -131,7 +131,7 @@
 18. - [x] **Commit 17** — **Traductores nativos `/v1/messages` (Anthropic) y `/v1/responses` (OpenAI Responses)**
     - Adaptadores streaming y no-streaming en Capa 1 hacia el pipeline unificado `ReFold` + `EpochPolicy` + `Blackboard`, permitiendo conectar **Claude Code** y **Codex CLI** directamente contra `sfoltire` (incluyendo `/p/<slug>/v1/messages` y `/p/<slug>/v1/responses`) respetando la integridad de `tools`, bloques `thinking`/`redacted_thinking` y `stop_reason`.
 
-19. - [ ] **Commit 18** — **Harnesses & Adapters (`sfoltire integrate` y normalización de `reasoning_effort`)**
+19. - [x] **Commit 18** — **Harnesses & Adapters (`sfoltire integrate` y normalización de `reasoning_effort`)**
     - Autodetección de Gentle Shell (`~/.gentle-shell/agent/` resuelto vía `IntegrateContext.home`) y soporte de URL HTTP MCP (`:8083/mcp`) en `sfoltire integrate`; respeto dinámico de `SFOLTIRE_BIND` al generar snippets (en lugar de `LOCAL_URL` fijo); normalización opcional de `reasoning_effort` (`medium -> low/high`) según capacidades del upstream.
 
 ---

@@ -150,14 +150,23 @@ fn extract_anthropic_system(system: Option<&Value>) -> Option<String> {
     }
 }
 
-fn flatten_tool_result_content(content: Option<&Value>, is_error: bool) -> String {
+fn flatten_tool_result_content(
+    content: Option<&Value>,
+    is_error: bool,
+    extracted_images: &mut Vec<Value>,
+) -> String {
     let raw = match content {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(blocks)) => {
             let mut parts = Vec::new();
             for block in blocks {
-                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                if block.get("type").and_then(Value::as_str) == Some("image") {
+                    if let Some(img) = anthropic_image_block_to_openai(block) {
+                        extracted_images.push(img);
+                    }
+                    parts.push("[attached image]".to_string());
+                } else if let Some(text) = block.get("text").and_then(Value::as_str) {
                     parts.push(text.to_string());
                 } else if let Some(s) = block.as_str() {
                     parts.push(s.to_string());
@@ -354,8 +363,16 @@ pub fn translate_anthropic_request(
                                         .get("is_error")
                                         .and_then(Value::as_bool)
                                         .unwrap_or(false);
-                                    let result_text =
-                                        flatten_tool_result_content(block.get("content"), is_error);
+                                    let mut tool_images = Vec::new();
+                                    let result_text = flatten_tool_result_content(
+                                        block.get("content"),
+                                        is_error,
+                                        &mut tool_images,
+                                    );
+                                    if !tool_images.is_empty() {
+                                        all_text = false;
+                                        user_parts.extend(tool_images);
+                                    }
                                     tool_msgs.push(json!({
                                         "role": "tool",
                                         "tool_call_id": tool_use_id,
@@ -1330,5 +1347,63 @@ mod tests {
         assert!(joined.contains("upstream boom"));
         assert!(!joined.contains("end_turn"));
         assert!(!joined.contains("message_stop"));
+    }
+
+    #[test]
+    fn tool_result_extracts_base64_image_into_following_user_message() {
+        let fake_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let req = json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 256,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "toolu_img", "name": "screenshot", "input": {}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_img",
+                            "content": [
+                                {"type": "text", "text": "Captured viewport."},
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "image/png",
+                                        "data": fake_b64
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let (oai, _) = translate_anthropic_request(&req, ThinkingToggleMode::Tabby).unwrap();
+        let msgs = oai["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["tool_call_id"], "toolu_img");
+        let tool_text = msgs[1]["content"].as_str().unwrap();
+        assert!(tool_text.contains("Captured viewport."));
+        assert!(tool_text.contains("[attached image]"));
+        assert!(!tool_text.contains(fake_b64));
+        assert!(!tool_text.contains("\"base64\""));
+
+        assert_eq!(msgs[2]["role"], "user");
+        let parts = msgs[2]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["type"], "image_url");
+        assert_eq!(
+            parts[0]["image_url"]["url"],
+            format!("data:image/png;base64,{fake_b64}")
+        );
     }
 }

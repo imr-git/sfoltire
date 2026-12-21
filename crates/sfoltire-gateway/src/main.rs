@@ -86,13 +86,19 @@ enum Command {
         /// Remove the sfoltire entries instead of adding them.
         #[arg(long)]
         uninstall: bool,
-        /// Target one harness by id (skill, opencode, claude, pi, hermes,
-        /// antigravity, cursor, lmstudio, minagent).
+        /// Target one harness by id (skill, opencode, claude, pi, gentle-shell,
+        /// hermes, antigravity, cursor, lmstudio, minagent).
         #[arg(long, value_name = "NAME", conflicts_with = "all")]
         harness: Option<String>,
-        /// Do not install the universal Agent Skill bundled with opencode/pi.
+        /// Do not install the universal Agent Skill bundled with opencode/pi/gentle-shell.
         #[arg(long)]
         no_skill: bool,
+        /// Configure Streamable HTTP MCP (`http://<bind>/mcp`) instead of stdio (`sfoltire mcp`).
+        #[arg(long)]
+        http: bool,
+        /// Scope generated MCP HTTP URLs (`/p/<slug>/mcp`) and provider snippets (`/p/<slug>/v1`) to a project slug.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
     },
     /// Index a project with tree-sitter.
     Index {
@@ -281,6 +287,8 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
         uninstall,
         no_skill,
         harness,
+        http,
+        project,
     } = &cli.command
     {
         return Ok(sfoltire_gateway::integrate::run(
@@ -289,6 +297,8 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
             *uninstall,
             *no_skill,
             harness.as_deref(),
+            *http,
+            project.as_deref(),
         ));
     }
     let mut cfg = Config::from_env()?;

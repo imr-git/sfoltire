@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::config::{
     normalize_v1_base_url, same_origin, validate_settings_api_key_env, validate_upstream_alias,
-    Config, ThinkingToggleMode, UpstreamProfile,
+    Config, ReasoningEffortMap, ThinkingToggleMode, UpstreamProfile,
 };
 use crate::db::store;
 use crate::error::GatewayError;
@@ -76,6 +76,8 @@ pub struct SettingsPatch {
     pub max_video_tokens: Option<usize>,
     #[serde(default)]
     pub max_image_edge: Option<u32>,
+    #[serde(default)]
+    pub reasoning_effort_map: Option<String>,
     /// Named upstream profiles (non-secret fields only; raw API keys are never accepted or persisted).
     #[serde(default)]
     pub upstreams: Option<Vec<UpstreamProfilePatch>>,
@@ -92,6 +94,8 @@ pub struct UpstreamProfilePatch {
     pub max_ctx: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_toggle_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort_map: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,6 +213,11 @@ impl SettingsPatch {
         if let Some(mie) = self.max_image_edge {
             cfg.max_image_edge = if mie == 0 { 0 } else { mie.clamp(256, 4096) };
         }
+        if let Some(rem) = &self.reasoning_effort_map {
+            if let Some(parsed) = ReasoningEffortMap::parse(rem) {
+                cfg.reasoning_effort_map = parsed;
+            }
+        }
         if let Some(list) = &self.upstreams {
             let mut next_map = std::collections::BTreeMap::new();
             for item in list {
@@ -246,6 +255,10 @@ impl SettingsPatch {
                     .thinking_toggle_mode
                     .as_deref()
                     .and_then(ThinkingToggleMode::parse);
+                let reasoning_effort_map = item
+                    .reasoning_effort_map
+                    .as_deref()
+                    .and_then(ReasoningEffortMap::parse);
                 next_map.insert(
                     alias.clone(),
                     UpstreamProfile {
@@ -255,6 +268,7 @@ impl SettingsPatch {
                         api_key: existing_key,
                         max_ctx: item.max_ctx.filter(|&c| c > 0),
                         thinking_toggle_mode,
+                        reasoning_effort_map,
                         default_model: item
                             .default_model
                             .as_deref()
@@ -269,6 +283,13 @@ impl SettingsPatch {
     }
 
     pub fn validate_upstreams(&self) -> Result<(), GatewayError> {
+        if let Some(ref rem) = self.reasoning_effort_map {
+            if ReasoningEffortMap::parse(rem).is_none() {
+                return Err(GatewayError::bad_request(format!(
+                    "invalid reasoning_effort_map {rem:?}"
+                )));
+            }
+        }
         let Some(list) = &self.upstreams else {
             return Ok(());
         };
@@ -296,6 +317,14 @@ impl SettingsPatch {
                 if !mode.trim().is_empty() && ThinkingToggleMode::parse(mode).is_none() {
                     return Err(GatewayError::bad_request(format!(
                         "upstream '{alias}' invalid thinking_toggle_mode {mode:?}"
+                    )));
+                }
+            }
+            if let Some(ref effort_map) = item.reasoning_effort_map {
+                if !effort_map.trim().is_empty() && ReasoningEffortMap::parse(effort_map).is_none()
+                {
+                    return Err(GatewayError::bad_request(format!(
+                        "upstream '{alias}' invalid reasoning_effort_map {effort_map:?}"
                     )));
                 }
             }
@@ -391,6 +420,7 @@ pub fn view_from_config(cfg: &Config, detected_max_ctx: Option<usize>) -> Value 
         "keep_recent_visuals": cfg.keep_recent_visuals,
         "max_video_tokens": cfg.max_video_tokens,
         "max_image_edge": cfg.max_image_edge,
+        "reasoning_effort_map": cfg.reasoning_effort_map.as_str(),
         "upstreams": cfg.upstream_public_views(),
     })
 }
@@ -481,5 +511,56 @@ mod tests {
         assert!(validate_hysteresis(&cfg).is_err());
         cfg.refold.target_low_pct = 0.10;
         assert!(validate_hysteresis(&cfg).is_ok());
+    }
+
+    #[test]
+    fn settings_validation_rejects_invalid_reasoning_effort_map() {
+        let bad_global = SettingsPatch {
+            reasoning_effort_map: Some("ultra".to_string()),
+            ..Default::default()
+        };
+        assert!(bad_global.validate_upstreams().is_err());
+
+        let empty_global = SettingsPatch {
+            reasoning_effort_map: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert!(empty_global.validate_upstreams().is_err());
+
+        let bad_upstream = SettingsPatch {
+            upstreams: Some(vec![UpstreamProfilePatch {
+                alias: "local".to_string(),
+                base_url: "http://127.0.0.1:8080/v1".to_string(),
+                max_ctx: None,
+                thinking_toggle_mode: None,
+                reasoning_effort_map: Some("bogus".to_string()),
+                default_model: None,
+                api_key_env: None,
+            }]),
+            ..Default::default()
+        };
+        assert!(bad_upstream.validate_upstreams().is_err());
+
+        let ok_patch = SettingsPatch {
+            reasoning_effort_map: Some("medium_to_low".to_string()),
+            upstreams: Some(vec![UpstreamProfilePatch {
+                alias: "local".to_string(),
+                base_url: "http://127.0.0.1:8080/v1".to_string(),
+                max_ctx: None,
+                thinking_toggle_mode: None,
+                reasoning_effort_map: Some("medium_to_high".to_string()),
+                default_model: None,
+                api_key_env: None,
+            }]),
+            ..Default::default()
+        };
+        assert!(ok_patch.validate_upstreams().is_ok());
+        let mut cfg = Config::default();
+        ok_patch.apply_to(&mut cfg);
+        assert_eq!(cfg.reasoning_effort_map, ReasoningEffortMap::MediumToLow);
+        assert_eq!(
+            cfg.upstreams["local"].reasoning_effort_map,
+            Some(ReasoningEffortMap::MediumToHigh)
+        );
     }
 }

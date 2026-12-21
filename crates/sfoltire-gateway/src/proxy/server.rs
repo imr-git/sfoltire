@@ -222,40 +222,45 @@ pub(crate) fn resolve_upstream(
     headers: &HeaderMap,
 ) -> Result<ResolvedUpstream, GatewayError> {
     let alias = requested_alias.unwrap_or("default");
-    let (base_url, max_ctx, thinking_mode, default_model, profile_api_key) = if alias == "default" {
-        let default_key = std::env::var("SFOLTIRE_UPSTREAM_DEFAULT_API_KEY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        (
-            cfg.upstream_url.clone(),
-            cfg.upstream_max_ctx,
-            cfg.thinking_mode(),
-            None,
-            default_key,
-        )
-    } else if let Some(profile) = cfg.upstreams.get(alias) {
-        let mode = Config::thinking_mode_for_url(
-            profile
-                .thinking_toggle_mode
-                .unwrap_or(ThinkingToggleMode::Auto),
-            &profile.base_url,
-        );
-        (
-            profile.base_url.clone(),
-            profile.max_ctx,
-            mode,
-            profile.default_model.clone(),
-            profile.resolve_api_key(),
-        )
-    } else {
-        let mut available = vec!["default".to_string()];
-        available.extend(cfg.upstreams.keys().cloned());
-        return Err(GatewayError::NotFound(format!(
-            "unknown upstream alias '{alias}' (available: {})",
-            available.join(", ")
-        )));
-    };
+    let (base_url, max_ctx, thinking_mode, reasoning_effort_map, default_model, profile_api_key) =
+        if alias == "default" {
+            let default_key = std::env::var("SFOLTIRE_UPSTREAM_DEFAULT_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            (
+                cfg.upstream_url.clone(),
+                cfg.upstream_max_ctx,
+                cfg.thinking_mode(),
+                cfg.reasoning_effort_map,
+                None,
+                default_key,
+            )
+        } else if let Some(profile) = cfg.upstreams.get(alias) {
+            let mode = Config::thinking_mode_for_url(
+                profile
+                    .thinking_toggle_mode
+                    .unwrap_or(ThinkingToggleMode::Auto),
+                &profile.base_url,
+            );
+            (
+                profile.base_url.clone(),
+                profile.max_ctx,
+                mode,
+                profile
+                    .reasoning_effort_map
+                    .unwrap_or(cfg.reasoning_effort_map),
+                profile.default_model.clone(),
+                profile.resolve_api_key(),
+            )
+        } else {
+            let mut available = vec!["default".to_string()];
+            available.extend(cfg.upstreams.keys().cloned());
+            return Err(GatewayError::NotFound(format!(
+                "unknown upstream alias '{alias}' (available: {})",
+                available.join(", ")
+            )));
+        };
 
     let auth_header = if let Some(key) = profile_api_key {
         Some(format!("Bearer {key}"))
@@ -284,6 +289,7 @@ pub(crate) fn resolve_upstream(
         base_url,
         max_ctx,
         thinking_mode,
+        reasoning_effort_map,
         default_model,
         auth_header,
     })
@@ -1667,6 +1673,11 @@ pub(crate) async fn prepare_chat_request(
             body["model"] = json!(model);
         }
     }
+    crate::proxy::thinking::normalize_reasoning_effort(
+        resolved_upstream.thinking_mode,
+        resolved_upstream.reasoning_effort_map,
+        &mut body,
+    );
     let reasoning_off = reasoning_off(&body);
     if clean && reasoning_off && !gw.config().hanzi_ban_ids.is_empty() {
         body["banned_tokens"] = json!(gw.config().hanzi_ban_ids);
