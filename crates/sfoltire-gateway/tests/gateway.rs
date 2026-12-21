@@ -12841,3 +12841,271 @@ async fn reasoning_effort_normalization_per_upstream_on_chat_and_responses(pool:
         }
     }
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn switching_embedder_bge_m3_to_harrier_invalidates_vectors_and_uses_instruct_query_only(
+    pool: PgPool,
+) {
+    struct DeterministicEmbedResponder;
+    impl Respond for DeterministicEmbedResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: serde_json::Value =
+                serde_json::from_slice(&req.body).unwrap_or_else(|_| serde_json::json!({}));
+            let n = body
+                .get("input")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(1);
+            let mut unit = vec![0.0f32; 1024];
+            unit[0] = 1.0;
+            let data: Vec<serde_json::Value> = (0..n)
+                .map(|idx| serde_json::json!({ "index": idx, "embedding": unit }))
+                .collect();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": "list",
+                "data": data
+            }))
+        }
+    }
+
+    // 1. Start with a TEI-style BAAI/bge-m3 server.
+    let bge_mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(""))
+        .mount(&bge_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "model_id": "BAAI/bge-m3",
+            "max_input_length": 8192
+        })))
+        .mount(&bge_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(DeterministicEmbedResponder)
+        .mount(&bge_mock)
+        .await;
+
+    let cfg_bge = Config {
+        project: "embed-switch".to_string(),
+        embed_enabled: true,
+        embed_url: bge_mock.uri(),
+        embed_model: "auto".to_string(),
+        embed_dim: 1024,
+        ..Config::default()
+    };
+    let gw_bge = Gateway::for_tests(cfg_bge, pool.clone());
+    let _ = gw_bge.reconcile_embed_space().await.expect("reconcile bge");
+
+    // Seed a memory block + chunks, a truth_topic_cluster centroid, and a truth_fact embedding.
+    let block = NewMemoryBlock {
+        mem_id: "mem-switch-1".to_string(),
+        project: "embed-switch".to_string(),
+        source_kind: "read".to_string(),
+        path: "src/auth.rs".to_string(),
+        symbol: "verify_token".to_string(),
+        line_start: 1,
+        line_end: 1,
+        raw_content: "pub fn verify_token(tok: &str) -> bool { !tok.is_empty() }".to_string(),
+        folded_summary: "Bearer token auth middleware".to_string(),
+        content_sha256: Sha256::digest(b"hash-switch-1").to_vec(),
+        embedding: None,
+        priority: 1.0,
+        session_id: None,
+    };
+    store::upsert_memory_blocks(&pool, std::slice::from_ref(&block))
+        .await
+        .expect("insert block");
+    let bge_client = gw_bge.embed_client().expect("bge client");
+    let job = sfoltire_gateway::embed::EmbedJob::from_new_block(&block);
+    sfoltire_gateway::embed::embed_batch(&pool, &bge_client, &[job])
+        .await
+        .expect("embed block");
+
+    let hv = HalfVector::from_f32_slice(&{
+        let mut v = vec![0.0f32; 1024];
+        v[0] = 1.0;
+        v
+    });
+    sqlx::query(
+        "INSERT INTO truth_topic_clusters (project, canonical_label, centroid) VALUES ($1, $2, $3)",
+    )
+    .bind("embed-switch")
+    .bind("auth-cluster")
+    .bind(&hv)
+    .execute(&pool)
+    .await
+    .expect("insert cluster");
+
+    sqlx::query(
+        "INSERT INTO truth_facts (project, subject, predicate, value_json, truth_status, embedding)          VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind("embed-switch")
+    .bind("auth")
+    .bind("mechanism")
+    .bind(serde_json::json!("bearer"))
+    .bind("VERIFIED_TRUE")
+    .bind(&hv)
+    .execute(&pool)
+    .await
+    .expect("insert fact");
+
+    let chunks_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_block_chunks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let blocks_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_blocks WHERE embedding IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let facts_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM truth_facts WHERE embedding IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let clusters_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM truth_topic_clusters WHERE centroid IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(chunks_before > 0);
+    assert!(blocks_before > 0);
+    assert!(facts_before > 0);
+    assert!(clusters_before > 0);
+
+    // 2. Switch to a Harrier-OSS-0.6B server. Mount /health + /info first so
+    // background re-embed cannot race before we assert clean invalidation.
+    let harrier_mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "ok",
+            "model": "microsoft/harrier-oss-v1-0.6b",
+            "dimensions": 1024,
+            "max_tokens": 512
+        })))
+        .mount(&harrier_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "model_id": "microsoft/harrier-oss-v1-0.6b",
+            "max_input_length": 512
+        })))
+        .mount(&harrier_mock)
+        .await;
+
+    let cfg_harrier = Config {
+        project: "embed-switch".to_string(),
+        embed_enabled: true,
+        embed_url: harrier_mock.uri(),
+        embed_model: "auto".to_string(),
+        embed_dim: 1024,
+        ..Config::default()
+    };
+    let gw_harrier = Gateway::for_tests(cfg_harrier, pool.clone());
+    let invalidated = gw_harrier
+        .reconcile_embed_space()
+        .await
+        .expect("reconcile harrier");
+    assert!(invalidated > 0, "expected vectors to be invalidated");
+
+    let chunks_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_block_chunks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let blocks_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_blocks WHERE embedding IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let facts_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM truth_facts WHERE embedding IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let clusters_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM truth_topic_clusters WHERE centroid IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(chunks_after, 0);
+    assert_eq!(blocks_after, 0);
+    assert_eq!(facts_after, 0);
+    assert_eq!(clusters_after, 0);
+
+    let stored_sig: serde_json::Value = sqlx::query_scalar(
+        "SELECT value_json FROM gateway_settings WHERE key = 'embed_space_signature'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_sig.as_str(), Some("harrier-oss-v1-0.6b"));
+
+    // 3. Verify InstructQueryOnly wire contract: `instruction` sent ONLY for query,
+    // never for document.
+    let wire_mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "ok",
+            "model": "microsoft/harrier-oss-v1-0.6b",
+            "dimensions": 1024,
+            "max_tokens": 512
+        })))
+        .mount(&wire_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(DeterministicEmbedResponder)
+        .mount(&wire_mock)
+        .await;
+
+    let wire_cfg = Config {
+        embed_url: wire_mock.uri(),
+        embed_model: "auto".to_string(),
+        embed_dim: 1024,
+        ..Config::default()
+    };
+    let wire_client =
+        sfoltire_gateway::embed::EmbedClient::from_config(&wire_cfg).expect("wire client");
+    let _ = wire_client
+        .embed_documents(&["pub fn verify_token() {}".to_string()])
+        .await
+        .expect("embed doc");
+    let _ = wire_client
+        .embed_query("find auth verification")
+        .await
+        .expect("embed query");
+
+    let reqs = wire_mock.received_requests().await.unwrap();
+    let embed_reqs: Vec<serde_json::Value> = reqs
+        .into_iter()
+        .filter(|r| r.url.path() == "/v1/embeddings")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(embed_reqs.len(), 2);
+
+    let doc_req = embed_reqs
+        .iter()
+        .find(|b| b["input_type"] == "document")
+        .expect("document request");
+    assert!(
+        doc_req.get("instruction").is_none(),
+        "document request must NOT carry instruction: {doc_req}"
+    );
+
+    let query_req = embed_reqs
+        .iter()
+        .find(|b| b["input_type"] == "query")
+        .expect("query request");
+    assert_eq!(
+        query_req.get("instruction").and_then(|v| v.as_str()),
+        Some(sfoltire_gateway::embed::CODE_QUERY_INSTRUCTION),
+        "query request must carry CODE_QUERY_INSTRUCTION: {query_req}"
+    );
+}

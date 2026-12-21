@@ -3786,6 +3786,7 @@ async function openConnectModal() {
   const gatewayUrl = originProxy || runtime.gateway_url || "";
   const endpoint = gatewayUrl.replace(/^https?:\/\//, "").replace(/\/v1$/, "");
   const inDocker = runtime.in_docker === true;
+  const containerName = (runtime && runtime.container_name) || "sfoltire";
   const exe = runtime.exe_path || "<path to sfoltire>";
   // JD-A-002: prefer exe_dir over cwd — the MCP JSON must pin the directory
   // holding sfoltire.exe and .env (matching integrate.rs), even when `serve`
@@ -3797,7 +3798,7 @@ async function openConnectModal() {
 
   const mcpJson = JSON.stringify(
     inDocker
-      ? { mcpServers: { sfoltire: { command: "docker", args: ["exec", "-i", "sfoltire", "sfoltire", "mcp"] } } }
+      ? { mcpServers: { sfoltire: { command: "docker", args: ["exec", "-i", containerName, "sfoltire", "mcp"] } } }
       : { mcpServers: { sfoltire: { command: exe, args: ["mcp"], cwd } } },
     null,
     2
@@ -3805,7 +3806,7 @@ async function openConnectModal() {
   const openCodeJson = JSON.stringify(
     {
       mcp: inDocker
-        ? { sfoltire: { type: "local", command: ["docker", "exec", "-i", "sfoltire", "sfoltire", "mcp"], enabled: true } }
+        ? { sfoltire: { type: "local", command: ["docker", "exec", "-i", containerName, "sfoltire", "mcp"], enabled: true } }
         : { sfoltire: { type: "local", command: [exe, "mcp"], cwd } },
       providers: {
         sfoltire: {

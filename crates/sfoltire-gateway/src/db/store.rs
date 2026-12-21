@@ -1755,12 +1755,12 @@ pub async fn sync_embed_space_signature(
                     .bind(sig)
                     .execute(&mut *tx)
                     .await?;
-                sqlx::query(
+                let clusters_res = sqlx::query(
                     "UPDATE truth_topic_clusters SET centroid = NULL, csls_rk = 0.0 WHERE centroid IS NOT NULL",
                 )
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(
+                let facts_res = sqlx::query(
                     "UPDATE truth_facts SET embedding = NULL, negation_embedding = NULL, csls_rk = 0.0 WHERE embedding IS NOT NULL OR negation_embedding IS NOT NULL",
                 )
                 .execute(&mut *tx)
@@ -1770,7 +1770,11 @@ pub async fn sync_embed_space_signature(
                 )
                 .execute(&mut *tx)
                 .await?;
-                invalidated = res.rows_affected().max(chunks_res.rows_affected());
+                invalidated = res
+                    .rows_affected()
+                    .max(chunks_res.rows_affected())
+                    .max(facts_res.rows_affected())
+                    .max(clusters_res.rows_affected());
                 tracing::warn!(
                     previous = %prev_str,
                     current = %sig,

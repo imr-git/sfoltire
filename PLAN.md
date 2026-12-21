@@ -138,7 +138,7 @@
 
 ## Hito 4 — Docker Multi-Arch Liviano, Web UI, Mantenimiento y Release `v0.2.0` (Commits 19–22)
 
-20. - [ ] **Commit 19** — **Embedder Docker liviano multi-arch y resiliencia de autodetección**
+20. - [x] **Commit 19** — **Embedder Docker liviano multi-arch y resiliencia de autodetección**
     - Evaluar y empaquetar perfil liviano multi-arch (`amd64` + `arm64`, Harrier-0.6B cuantizado ~373 MB vs `~2.3 GB` de `bge-m3` en TEI) verificando paridad de prefijos `InstructQueryOnly` (`1024d`) e invalidación limpia vía `sync_embed_space_signature`; mostrar nombre real del contenedor en el modal *Connect Clients* y cubrir fallback `/info` con tests `wiremock`.
 
 21. - [ ] **Commit 20** — **Correcciones Web UI, observabilidad y endurecimiento de `/health`**

@@ -1358,6 +1358,25 @@ async fn settings_get(State(gw): State<Gateway>) -> Result<Response, GatewayErro
     Ok(Json(crate::settings::view_from_config(&cfg, detected_max_ctx)).into_response())
 }
 
+/// Resolve the Docker container name/ID to display in the Connect Clients modal
+/// (`docker exec -i <name> sfoltire mcp`). Returns `None` outside Docker.
+pub(crate) fn resolve_docker_container_name(
+    in_docker: bool,
+    env_container: Option<&str>,
+    env_hostname: Option<&str>,
+) -> Option<String> {
+    if !in_docker {
+        return None;
+    }
+    if let Some(name) = env_container.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(name.to_string());
+    }
+    if let Some(host) = env_hostname.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(host.to_string());
+    }
+    Some("sfoltire".to_string())
+}
+
 /// Host/runtime details for the Connect modal. Deliberately NOT in
 /// `public_path`: it leaks filesystem paths, so it stays behind the bearer
 /// token while `/health` remains the unauthenticated minimal payload.
@@ -1376,11 +1395,16 @@ async fn runtime_info(State(gw): State<Gateway>) -> Response {
         || std::env::var("SFOLTIRE_IN_DOCKER")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+    let env_container = std::env::var("SFOLTIRE_CONTAINER_NAME").ok();
+    let env_hostname = std::env::var("HOSTNAME").ok();
+    let container_name =
+        resolve_docker_container_name(in_docker, env_container.as_deref(), env_hostname.as_deref());
     Json(json!({
         "exe_path": exe_path.map(|p| p.to_string_lossy().into_owned()),
         "exe_dir": exe_dir,
         "cwd": cwd,
         "in_docker": in_docker,
+        "container_name": container_name,
         "gateway_url": format!("http://127.0.0.1:{}/v1", cfg.bind.port()),
         "mcp_url": format!("http://127.0.0.1:{}/mcp", cfg.bind.port()),
         "skill_url": "/skills/sfoltire/SKILL.md",
@@ -3413,5 +3437,29 @@ mod tests {
         ] {
             assert!(validate_project_slug(bad).is_err(), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn resolve_docker_container_name_handles_env_hostname_and_non_docker() {
+        assert_eq!(
+            resolve_docker_container_name(false, Some("custom"), Some("deadbeef1234")),
+            None
+        );
+        assert_eq!(
+            resolve_docker_container_name(true, Some("  my-sfoltire  "), Some("deadbeef1234")),
+            Some("my-sfoltire".to_string())
+        );
+        assert_eq!(
+            resolve_docker_container_name(true, Some("   "), Some("deadbeef1234")),
+            Some("deadbeef1234".to_string())
+        );
+        assert_eq!(
+            resolve_docker_container_name(true, None, Some("  ")),
+            Some("sfoltire".to_string())
+        );
+        assert_eq!(
+            resolve_docker_container_name(true, None, None),
+            Some("sfoltire".to_string())
+        );
     }
 }

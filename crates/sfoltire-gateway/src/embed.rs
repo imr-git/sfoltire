@@ -159,9 +159,41 @@ pub fn embed_space_signature(model_id: &str) -> String {
     let tail = trimmed.rsplit('/').next().unwrap_or(trimmed);
     let mut s = tail.to_ascii_lowercase();
     const QUANT_SUFFIXES: &[&str] = &[
-        "-onnx", "_onnx", "-gguf", "_gguf", "-int8", "_int8", "-uint8", "_uint8", "-int4", "_int4",
-        "-fp16", "_fp16", "-bf16", "_bf16", "-fp32", "_fp32", "-q4_k_m", "-q5_k_m", "-q6_k",
-        "-q8_0", "-q4", "-q8",
+        ":latest",
+        ":fp16",
+        ":bf16",
+        ":fp32",
+        ":int8",
+        ":q8_0",
+        ":q4_k_m",
+        ":q5_k_m",
+        ":q6_k",
+        ":q4",
+        ":q8",
+        "-quantized",
+        "_quantized",
+        "-onnx",
+        "_onnx",
+        "-gguf",
+        "_gguf",
+        "-int8",
+        "_int8",
+        "-uint8",
+        "_uint8",
+        "-int4",
+        "_int4",
+        "-fp16",
+        "_fp16",
+        "-bf16",
+        "_bf16",
+        "-fp32",
+        "_fp32",
+        "-q4_k_m",
+        "-q5_k_m",
+        "-q6_k",
+        "-q8_0",
+        "-q4",
+        "-q8",
     ];
     loop {
         let mut changed = false;
@@ -490,8 +522,9 @@ impl EmbedClient {
         body
     }
 
-    /// HuggingFace TEI has no `/v1/models`; it serves `GET /info` with `model_id`.
-    async fn probe_tei_info(&self) -> Option<String> {
+    /// HuggingFace TEI has no `/v1/models`; it serves `GET /info` with `model_id`
+    /// and optional `max_input_length`.
+    async fn probe_tei_info(&self) -> Option<(String, Option<usize>)> {
         let resp = self
             .http
             .get(format!("{}/info", self.root_url))
@@ -499,8 +532,21 @@ impl EmbedClient {
             .send()
             .await
             .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
         let v = resp.json::<Value>().await.ok()?;
-        v.get("model_id")?.as_str().map(str::to_string)
+        let model_id = v
+            .get("model_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let max_input_length = v
+            .get("max_input_length")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        Some((model_id, max_input_length))
     }
 
     async fn discover_remote_model(&self) -> Option<(String, Option<usize>)> {
@@ -563,7 +609,7 @@ impl EmbedClient {
                 }
             }
         }
-        self.probe_tei_info().await.map(|m| (m, None))
+        self.probe_tei_info().await.map(|(m, _)| (m, None))
     }
 
     async fn embed_chunk(
@@ -772,7 +818,8 @@ impl EmbedClient {
                     }
                 }
                 if tel.model.is_none() {
-                    if let Some(m) = self.probe_tei_info().await {
+                    if let Some((m, max_tok)) = self.probe_tei_info().await {
+                        tel.max_tokens = tel.max_tokens.or(max_tok);
                         if !explicit {
                             self.set_resolved_model(&m);
                             tel.resolved_model = Some(m.clone());
@@ -833,6 +880,20 @@ impl EmbedClient {
                 }
                 if tel.last_error.is_some() {
                     tel.ok = false;
+                }
+            }
+        }
+        if !tel.ok {
+            if let Some((m, max_tok)) = self.probe_tei_info().await {
+                tel.ok = tel.last_error.is_none();
+                tel.max_tokens = tel.max_tokens.or(max_tok);
+                if !explicit {
+                    self.set_resolved_model(&m);
+                    tel.resolved_model = Some(m.clone());
+                    tel.model_family =
+                        Some(EmbedModelFamily::from_model_id(&m).as_str().to_string());
+                    tel.space_signature = Some(embed_space_signature(&m));
+                    tel.model = Some(m);
                 }
             }
         }
@@ -985,6 +1046,7 @@ async fn embed_worker_loop(
 ) {
     let batch_size = 16;
     let mut cached_bank: Option<Arc<crate::csls::QueryBank>> = None;
+    let mut last_synced_sig: Option<String> = None;
     while let Some(first) = rx.recv().await {
         let mut jobs = vec![first];
         while jobs.len() < batch_size {
@@ -999,6 +1061,16 @@ async fn embed_worker_loop(
         };
         defer_while_llm_active(&activity, &runtime).await;
         let current_sig = client.space_signature();
+        if current_sig != "auto" && last_synced_sig.as_deref() != Some(current_sig.as_str()) {
+            match store::sync_embed_space_signature(&pool, &current_sig).await {
+                Ok(_) => last_synced_sig = Some(current_sig.clone()),
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    sig = %current_sig,
+                    "failed to sync embed space signature; will retry on next batch"
+                ),
+            }
+        }
         let need_refresh = cached_bank
             .as_ref()
             .is_none_or(|b| b.space_signature() != current_sig);
@@ -1390,5 +1462,150 @@ mod tests {
         assert_eq!(tel.model_family.as_deref(), Some("nomic-asymmetric"));
         assert_eq!(client.resolved_model_name(), "nomic-embed-text");
         assert_eq!(tel.native_dim, Some(768));
+    }
+
+    #[test]
+    fn space_signature_normalizes_quantized_suffixes_and_ollama_tags() {
+        assert_eq!(
+            embed_space_signature("microsoft/harrier-oss-v1-0.6b"),
+            "harrier-oss-v1-0.6b"
+        );
+        assert_eq!(
+            embed_space_signature("onnx-community/harrier-oss-v1-0.6b-ONNX-quantized"),
+            "harrier-oss-v1-0.6b"
+        );
+        assert_eq!(
+            embed_space_signature("harrier-oss-v1-0.6b:latest"),
+            "harrier-oss-v1-0.6b"
+        );
+        assert_eq!(
+            embed_space_signature("harrier-oss-v1-0.6b:q8_0"),
+            "harrier-oss-v1-0.6b"
+        );
+        assert_eq!(embed_space_signature("bge-m3_quantized:fp16"), "bge-m3");
+    }
+
+    #[tokio::test]
+    async fn tei_style_empty_health_falls_back_to_info_for_telemetry_and_discovery() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model_id": "BAAI/bge-m3",
+                "max_input_length": 8192
+            })))
+            .mount(&server)
+            .await;
+
+        let cfg = Config {
+            embed_url: server.uri(),
+            embed_model: "auto".to_string(),
+            embed_dim: 1024,
+            ..Config::default()
+        };
+        let client = EmbedClient::from_config(&cfg).expect("client");
+
+        let tel = client.probe_telemetry().await;
+        assert!(tel.ok);
+        assert_eq!(tel.model.as_deref(), Some("BAAI/bge-m3"));
+        assert_eq!(tel.resolved_model.as_deref(), Some("BAAI/bge-m3"));
+        assert_eq!(tel.model_family.as_deref(), Some("symmetric"));
+        assert_eq!(tel.space_signature.as_deref(), Some("bge-m3"));
+        assert_eq!(tel.max_tokens, Some(8192));
+
+        let discovered = client.discover_remote_model().await;
+        assert_eq!(discovered, Some(("BAAI/bge-m3".to_string(), None)));
+    }
+
+    #[tokio::test]
+    async fn info_only_endpoint_recovers_telemetry_when_health_and_models_404() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model_id": "microsoft/harrier-oss-v1-0.6b",
+                "max_input_length": 512
+            })))
+            .mount(&server)
+            .await;
+
+        let cfg = Config {
+            embed_url: server.uri(),
+            embed_model: "auto".to_string(),
+            embed_dim: 1024,
+            ..Config::default()
+        };
+        let client = EmbedClient::from_config(&cfg).expect("client");
+
+        let tel = client.probe_telemetry().await;
+        assert!(tel.ok);
+        assert_eq!(tel.model.as_deref(), Some("microsoft/harrier-oss-v1-0.6b"));
+        assert_eq!(tel.model_family.as_deref(), Some("instruct-query-only"));
+        assert_eq!(tel.space_signature.as_deref(), Some("harrier-oss-v1-0.6b"));
+        assert_eq!(tel.max_tokens, Some(512));
+    }
+
+    #[tokio::test]
+    async fn probe_telemetry_reports_not_ok_when_info_returns_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for status in [404u16, 500u16] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/health"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/models"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/info"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+
+            let cfg = Config {
+                embed_url: server.uri(),
+                embed_model: "auto".to_string(),
+                embed_dim: 1024,
+                ..Config::default()
+            };
+            let client = EmbedClient::from_config(&cfg).expect("client");
+            let tel = client.probe_telemetry().await;
+            assert!(
+                !tel.ok,
+                "status {status} on /info must keep tel.ok == false"
+            );
+        }
     }
 }
