@@ -1353,6 +1353,48 @@ impl Gateway {
         };
 
         let subtask_analysis = sfoltire_core::ast_eviction::analyze_subtasks(messages);
+        let mut effective_closed_paths = subtask_analysis.closed_paths.clone();
+        let recent_tool_paths = sfoltire_core::extract_recent_tool_call_paths(
+            messages,
+            ctx.refold_cfg.keep_recent.max(3),
+            subtask_analysis
+                .latest_boundary
+                .as_ref()
+                .map(|b| b.boundary_msg_idx()),
+        );
+
+        let mut pinned_reread_paths: HashSet<String> = HashSet::new();
+        let mut reread_tail_notice: Option<String> = None;
+        let mut reread_soft_faults = 0usize;
+        if let Some(sess) = session {
+            if let Ok(folded_hist) =
+                crate::db::session_events::recent_folded_paths(&self.pool, project, sess.id).await
+            {
+                for rp in &recent_tool_paths {
+                    let mut single_set = HashSet::with_capacity(1);
+                    single_set.insert(rp.clone());
+                    if let Some(hit) = folded_hist.iter().find(|h| {
+                        sfoltire_core::ast_eviction::path_matches_set(&h.target_ref, &single_set)
+                    }) {
+                        if pinned_reread_paths.insert(rp.clone()) {
+                            reread_soft_faults += 1;
+                            effective_closed_paths.retain(|cp| {
+                                !sfoltire_core::ast_eviction::path_matches_set(cp, &single_set)
+                            });
+                            if hit.fold_count >= 2 && reread_tail_notice.is_none() {
+                                let base = rp.rsplit('/').next().unwrap_or(rp.as_str());
+                                let base_short = sfoltire_core::truncate_chars(base, 36);
+                                reread_tail_notice = Some(format!(
+                                    "[sfoltire_reread: {base_short} stays pinned inline (archived: {}); act or call recall_memory instead of re-reading]",
+                                    hit.latest_block_id
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut frontier_paths: Vec<String> = Vec::new();
         for p in &subtask_analysis.active_edited_paths {
             if !frontier_paths.contains(p) {
@@ -1383,6 +1425,21 @@ impl Gateway {
                 }
             }
         }
+        // Pillar 2 Active Frontier Signal #4: files referenced by recent
+        // post-boundary assistant tool calls. Causal signals (edits, errors,
+        // unresolved attempts, query paths) dominate recency (CWL Principle 4),
+        // so recent reads seed the frontier only when no causal signal exists
+        // (e.g. read-only audits) — plus any re-read pinned by a soft page-fault.
+        let causal_frontier_empty = frontier_paths.is_empty();
+        for p in &recent_tool_paths {
+            let pinned = pinned_reread_paths.contains(p);
+            if (causal_frontier_empty || pinned)
+                && !sfoltire_core::ast_eviction::path_matches_set(p, &effective_closed_paths)
+                && !frontier_paths.contains(p)
+            {
+                frontier_paths.push(p.clone());
+            }
+        }
 
         let ast_distances = store::ast_distances_from_frontier(
             &self.pool,
@@ -1393,7 +1450,7 @@ impl Gateway {
         .await
         .unwrap_or_default();
 
-        let recent_soft_faults = if let Some(sess) = session {
+        let mcp_recall_faults = if let Some(sess) = session {
             let prior_folded_raw = raw_mem_ids_from_committed(&committed_mem_ids, &[]);
             crate::db::session_events::count_recent_soft_page_faults(
                 &self.pool,
@@ -1406,6 +1463,14 @@ impl Gateway {
         } else {
             0
         };
+        let recent_soft_faults = mcp_recall_faults.saturating_add(reread_soft_faults);
+
+        let extra_reclaimable_cot_chars = estimate_reclaimable_cot_chars(
+            messages,
+            &*self.adapter,
+            &committed_mem_ids,
+            ctx.refold_cfg.keep_recent.max(2),
+        );
 
         let mut plan = plan_text_refold(
             messages,
@@ -1414,7 +1479,9 @@ impl Gateway {
             &committed_mem_ids,
             visual_saved_chars,
             &ast_distances,
-            &subtask_analysis.closed_paths,
+            &effective_closed_paths,
+            &pinned_reread_paths,
+            extra_reclaimable_cot_chars,
             recent_soft_faults,
         );
         plan.pre_pruned_reasoning_chars = monotonic_cot_saved;
@@ -1466,12 +1533,17 @@ impl Gateway {
         let (mut outcome, mut newly_committed) =
             apply_prune_plan(messages, &plan, &new_block_ids, new_blocks_persisted);
 
-        // Phase 4.5: Active-epoch CoT pruning evaluated against the true
-        // post-replay live prompt size. Below watermark, active-epoch CoTs stay
-        // 100% intact across Epochs 1, 2, 3+; at/above watermark, older CoTs
-        // are stripped and committed as `cot:<sha16>` keys.
-        let (active_cot_saved, newly_committed_cots) =
-            prune_active_epoch_cot(messages, &*self.adapter, &ctx, &committed_mem_ids);
+        // Phase 4.5: Active-epoch CoT pruning synchronized onto the unified
+        // closed-form EOQ Epoch Sweep gate. Between sweeps (`!physical_sweep_opened`
+        // and `live_est_tokens <= h_dyn`), active-epoch CoTs stay 100% untouched
+        // so `cached_tokens` grows monotonically across turns.
+        let (active_cot_saved, newly_committed_cots) = prune_active_epoch_cot(
+            messages,
+            &*self.adapter,
+            &ctx,
+            &committed_mem_ids,
+            plan.physical_sweep_opened && new_blocks_persisted,
+        );
         outcome.saved_chars += active_cot_saved;
         for cot_key in newly_committed_cots {
             if !newly_committed.contains(&cot_key) {
@@ -1537,6 +1609,10 @@ impl Gateway {
                     &swept_ids,
                 ));
             }
+        }
+
+        if let Some(notice) = reread_tail_notice {
+            tail.step.push(notice);
         }
 
         // Emit compact sub-task closure tombstone (<= 48 tokens) exclusively in
@@ -2103,6 +2179,8 @@ fn is_injected_tail_marker_line(block: &str) -> bool {
         "[contract_guard:",
         "[syntax_alert:",
         "[epoch_tombstone:",
+        "[sfoltire_archive:",
+        "[sfoltire_reread:",
         "[subtask_closed:",
     ];
     BRACKETED_PREFIXES
@@ -2513,6 +2591,7 @@ struct PrunePlan {
     visual_mutations: Vec<VisualMutation>,
     visual_new_blocks: Vec<NewMemoryBlock>,
     episode_plans: Vec<sfoltire_core::rollup::EpisodeBatchPlan>,
+    physical_sweep_opened: bool,
     epoch_sweep_triggered: bool,
     effective_l_work: usize,
     kept_large_blocks: usize,
@@ -2740,19 +2819,92 @@ fn prune_committed_cot(
     saved
 }
 
-/// Phase 4.5: Active-epoch CoT pruning evaluated against the post-replay live
-/// prompt size (after visual, ReFold, Near-Dup, and Episodic Rollup replays).
-/// Below `watermark_tokens`, active-epoch CoTs stay 100% intact across Epochs
-/// 1, 2, 3+; at/above `watermark_tokens`, older CoTs are stripped and committed
-/// as `cot:<sha16>` keys for monotonic replay in subsequent epochs.
+fn calibrated_cpt_and_compat(ctx: &PruneContext<'_>) -> (usize, bool) {
+    let telemetry_compatible = ctx.session.is_some_and(|s| {
+        ctx.effective_model
+            .map(|m| {
+                if s.model == m {
+                    return true;
+                }
+                let base_a = s.model.split(':').next().unwrap_or(&s.model);
+                let base_b = m.split(':').next().unwrap_or(m);
+                base_a == base_b
+            })
+            .unwrap_or(true)
+    });
+    let cpt = if telemetry_compatible {
+        ctx.session
+            .and_then(|s| {
+                if s.last_prompt_chars > 400 && s.last_prompt_tokens > 100 {
+                    Some(
+                        ((s.last_prompt_chars as usize).saturating_mul(100)
+                            / (s.last_prompt_tokens as usize))
+                            .clamp(140, 550),
+                    )
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    (cpt, telemetry_compatible)
+}
+
+fn assistant_cot_chars(msg: &Value, adapter: &dyn ReasoningAdapter) -> usize {
+    let mut chars = 0usize;
+    for field in ["reasoning_content", "reasoning"] {
+        if let Some(s) = msg.get(field).and_then(|v| v.as_str()) {
+            chars += s.len();
+        }
+    }
+    if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
+        let ex = adapter.extract(c);
+        if ex.style == ReasoningStyle::InlineTags {
+            if let Some(r) = ex.reasoning {
+                chars += r.len();
+            }
+        }
+    }
+    chars
+}
+
+fn estimate_reclaimable_cot_chars(
+    messages: &[Value],
+    adapter: &dyn ReasoningAdapter,
+    committed_mem_ids: &HashSet<String>,
+    keep_tail: usize,
+) -> usize {
+    let uncommitted: Vec<usize> = collect_cot_indices(messages, adapter)
+        .into_iter()
+        .filter(|(_, key)| !committed_mem_ids.contains(key))
+        .map(|(mi, _)| mi)
+        .collect();
+    if uncommitted.len() <= keep_tail {
+        return 0;
+    }
+    uncommitted[..uncommitted.len() - keep_tail]
+        .iter()
+        .filter_map(|&mi| messages.get(mi))
+        .map(|m| assistant_cot_chars(m, adapter))
+        .sum()
+}
+
+/// Phase 4.5: Active-epoch CoT pruning synchronized with the closed-form EOQ
+/// `EpochPolicy` dynamic sweep threshold (`h_dyn`).
+///
+/// Between Epoch Sweeps (`!physical_sweep_opened && live_est_tokens <= h_dyn`),
+/// active-epoch CoTs stay 100% untouched so upstream KV prefix hits climb
+/// monotonically across turns instead of thrashing on high-baseline sessions.
 fn prune_active_epoch_cot(
     messages: &mut [Value],
     adapter: &dyn ReasoningAdapter,
     ctx: &PruneContext<'_>,
     committed_mem_ids: &HashSet<String>,
+    physical_sweep_opened: bool,
 ) -> (usize, Vec<String>) {
-    const MAX_ACTIVE_STEP_THINK_CHARS: usize = 12_000;
-    const MAX_ANCHOR_THINK_CHARS: usize = 1_600;
+    const MAX_EMERGENCY_THINK_CHARS: usize = 16_000;
 
     if ctx.active_cfg.strip_reasoning {
         return (0, Vec::new());
@@ -2762,21 +2914,124 @@ fn prune_active_epoch_cot(
         return (0, Vec::new());
     }
 
-    let live_est_tokens = (estimate_messages_prompt_chars(messages) + ctx.tools_chars) / 3;
+    // Legacy mode: prefix preservation explicitly disabled, unknown upstream
+    // window, or watermark gating disabled -> strip all but the newest 2 CoTs
+    // and cap the kept ones (original v0.1.x semantics).
+    let eoq_gated = ctx.active_cfg.preserve_prefix_below_watermark
+        && ctx.refold_cfg.max_ctx_tokens > 0
+        && ctx.refold_cfg.activate_pct > 0.0;
+    if !eoq_gated {
+        return prune_active_epoch_cot_legacy(messages, adapter, ctx, committed_mem_ids);
+    }
+
+    let (raw_cpt, _) = calibrated_cpt_and_compat(ctx);
+    let cpt = if raw_cpt > 0 { raw_cpt } else { 355 };
+    let keep_tail = ctx.refold_cfg.keep_recent.max(2);
+    let live_chars = estimate_messages_prompt_chars(messages).saturating_add(ctx.tools_chars);
+    let live_est_tokens = (live_chars.saturating_mul(100)) / cpt;
     let watermark_tokens = sfoltire_core::compute_watermark_tokens(
         ctx.refold_cfg.max_ctx_tokens,
         ctx.reserve_output_tokens,
         ctx.fixed_prefix_tokens,
         ctx.refold_cfg.activate_pct,
     );
-    let preserve_prefix = ctx.active_cfg.preserve_prefix_below_watermark
-        && ctx.refold_cfg.max_ctx_tokens > 0
-        && ctx.refold_cfg.activate_pct > 0.0
-        && live_est_tokens < watermark_tokens;
-    if preserve_prefix {
+    let low_watermark_tokens = sfoltire_core::compute_watermark_tokens(
+        ctx.refold_cfg.max_ctx_tokens,
+        ctx.reserve_output_tokens,
+        ctx.fixed_prefix_tokens,
+        ctx.refold_cfg.target_low_pct,
+    );
+
+    let reclaimable_cot_chars =
+        estimate_reclaimable_cot_chars(messages, adapter, committed_mem_ids, keep_tail);
+    let reclaimable_cot_tokens = (reclaimable_cot_chars.saturating_mul(100)) / cpt;
+    let l_floor_tokens = live_est_tokens.saturating_sub(reclaimable_cot_tokens);
+    let assistant_turns = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+        .count()
+        .max(1);
+    let d_turn =
+        (live_est_tokens.saturating_sub(ctx.fixed_prefix_tokens) / assistant_turns).max(256);
+    let backend = sfoltire_core::BackendKind::infer_from_upstream(
+        &ctx.effective_upstream_url,
+        &format!("{:?}", ctx.effective_thinking_mode),
+    );
+    let base_l_work = low_watermark_tokens
+        .saturating_sub(ctx.fixed_prefix_tokens)
+        .max(1_024);
+    let epoch_policy = sfoltire_core::EpochPolicy::compute(
+        backend,
+        ctx.refold_cfg.max_ctx_tokens,
+        ctx.reserve_output_tokens,
+        ctx.fixed_prefix_tokens,
+        base_l_work,
+        d_turn,
+    );
+    let h_dyn = epoch_policy.dynamic_sweep_threshold(
+        watermark_tokens,
+        low_watermark_tokens,
+        l_floor_tokens,
+        d_turn,
+    );
+
+    if !physical_sweep_opened && live_est_tokens <= h_dyn {
+        return (0, Vec::new());
+    }
+    if physical_sweep_opened && low_watermark_tokens > 0 && live_est_tokens < low_watermark_tokens {
         return (0, Vec::new());
     }
 
+    let tail_cot_keep: HashSet<usize> = all_cot_indices
+        .iter()
+        .filter(|(_, key)| !committed_mem_ids.contains(key))
+        .rev()
+        .take(keep_tail)
+        .map(|(mi, _)| *mi)
+        .collect();
+    let emergency_pressure = epoch_policy.c_safe > 0
+        && live_est_tokens
+            > epoch_policy
+                .c_safe
+                .saturating_sub(d_turn.max(epoch_policy.align_quantum));
+
+    let mut saved = 0usize;
+    let mut newly_committed_cots = Vec::new();
+    for (mi, cot_key) in all_cot_indices {
+        let Some(map) = messages.get_mut(mi).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if !tail_cot_keep.contains(&mi) {
+            let stripped = strip_assistant_cot(map, adapter);
+            saved += stripped;
+            if stripped > 0 {
+                newly_committed_cots.push(cot_key);
+            }
+            continue;
+        }
+        // Keep the latest `keep_tail` active CoTs 100% byte-identical across
+        // normal sweeps (avoiding two-stage KV invalidation on recent assistant
+        // turns); only collapse kept CoTs under true ceiling emergency pressure.
+        if emergency_pressure {
+            saved += collapse_kept_assistant_cot(map, adapter, MAX_EMERGENCY_THINK_CHARS, 2_400);
+        }
+    }
+    (saved, newly_committed_cots)
+}
+
+/// Original v0.1.x active-epoch CoT pruning, used when EOQ prefix gating is
+/// disabled (`preserve_prefix_below_watermark = false`, unknown `max_ctx`, or
+/// `activate_pct = 0`).
+fn prune_active_epoch_cot_legacy(
+    messages: &mut [Value],
+    adapter: &dyn ReasoningAdapter,
+    ctx: &PruneContext<'_>,
+    committed_mem_ids: &HashSet<String>,
+) -> (usize, Vec<String>) {
+    const MAX_ACTIVE_STEP_THINK_CHARS: usize = 12_000;
+    const MAX_ANCHOR_THINK_CHARS: usize = 1_600;
+
+    let all_cot_indices = collect_cot_indices(messages, adapter);
     let tail_cot_keep: HashSet<usize> = all_cot_indices
         .iter()
         .filter(|(_, key)| !committed_mem_ids.contains(key))
@@ -2819,12 +3074,39 @@ fn plan_text_refold(
     visual_saved_chars: usize,
     ast_distances: &sfoltire_core::ast_eviction::AstDistanceMap,
     closed_subtask_paths: &HashSet<String>,
+    pinned_reread_paths: &HashSet<String>,
+    extra_reclaimable_cot_chars: usize,
     recent_soft_faults: usize,
 ) -> PrunePlan {
     let mut effective_refold_cfg = ctx.refold_cfg.clone();
     if recent_soft_faults >= 2 {
         effective_refold_cfg.keep_recent = effective_refold_cfg.keep_recent.saturating_add(1);
     }
+    let (chars_per_token_x100, telemetry_compatible) = calibrated_cpt_and_compat(ctx);
+    let cpt = if chars_per_token_x100 > 0 {
+        chars_per_token_x100
+    } else {
+        355
+    };
+    let protected_tool_turns = effective_refold_cfg.keep_recent.max(2).saturating_mul(3);
+    let tool_call_msg_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.get("role").and_then(|r| r.as_str()) == Some("assistant")
+                && m.get("tool_calls")
+                    .and_then(|c| c.as_array())
+                    .is_some_and(|a| !a.is_empty())
+        })
+        .map(|(mi, _)| mi)
+        .collect();
+    let recent_tool_arg_cutoff = if tool_call_msg_indices.len() > protected_tool_turns {
+        tool_call_msg_indices[tool_call_msg_indices.len() - protected_tool_turns]
+    } else {
+        usize::MAX
+    };
+    let emergency_exec_arg_chars =
+        ((effective_refold_cfg.max_ctx_tokens.max(16_384) * cpt) / (100 * 6)).max(24_000);
     let total_messages_chars =
         estimate_messages_prompt_chars(messages).saturating_sub(visual_saved_chars);
     let mut inputs: Vec<RefoldInput> = Vec::new();
@@ -2893,7 +3175,27 @@ fn plan_text_refold(
                                 continue;
                             }
                             if let Some(text) = arguments.get(key).and_then(|v| v.as_str()) {
-                                if text.len() > budget || text.starts_with("[folded:") {
+                                if sfoltire_core::is_folded_stub(text)
+                                    || mi >= recent_tool_arg_cutoff
+                                {
+                                    continue;
+                                }
+                                let is_exec_arg = matches!(
+                                    key.as_str(),
+                                    "code"
+                                        | "script"
+                                        | "command"
+                                        | "cmd"
+                                        | "query"
+                                        | "pattern"
+                                        | "regex"
+                                );
+                                let min_arg_chars = if is_exec_arg {
+                                    emergency_exec_arg_chars
+                                } else {
+                                    budget
+                                };
+                                if text.len() > min_arg_chars {
                                     slots.push(Slot::ToolArg {
                                         msg_idx: mi,
                                         call_idx: ci,
@@ -3040,41 +3342,17 @@ fn plan_text_refold(
         .saturating_sub(total_input_chars)
         + ctx.tools_chars;
 
-    let telemetry_compatible = ctx.session.is_some_and(|s| {
-        ctx.effective_model
-            .map(|m| {
-                if s.model == m {
-                    return true;
-                }
-                let base_a = s.model.split(':').next().unwrap_or(&s.model);
-                let base_b = m.split(':').next().unwrap_or(m);
-                base_a == base_b
-            })
-            .unwrap_or(true)
-    });
-    let chars_per_token_x100 = if telemetry_compatible {
-        ctx.session
-            .and_then(|s| {
-                if s.last_prompt_chars > 400 && s.last_prompt_tokens > 100 {
-                    Some(
-                        ((s.last_prompt_chars as usize).saturating_mul(100)
-                            / (s.last_prompt_tokens as usize))
-                            .clamp(140, 550),
-                    )
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let backend = sfoltire_core::BackendKind::infer_from_upstream(
+        &ctx.effective_upstream_url,
+        &format!("{:?}", ctx.effective_thinking_mode),
+    );
     let cold_cache = telemetry_compatible
         && ctx.session.is_some_and(|s| {
             s.last_prompt_tokens > 4_096
                 && s.last_cached_tokens == 0
                 && (chrono::Utc::now() - s.updated_at).num_seconds() > 300
         });
+    let extra_reclaimable_tokens = (extra_reclaimable_cot_chars.saturating_mul(100)) / cpt;
     let session_opts = RefoldSessionOptions {
         query: (!ctx.query_text.is_empty()).then_some(ctx.query_text),
         links,
@@ -3087,6 +3365,9 @@ fn plan_text_refold(
         has_recall_tool: ctx.has_recall_tool,
         ast_distances: (!ast_distances.is_empty()).then_some(ast_distances),
         closed_subtask_paths: (!closed_subtask_paths.is_empty()).then_some(closed_subtask_paths),
+        epoch_backend: Some(backend),
+        extra_reclaimable_tokens,
+        pinned_paths: (!pinned_reread_paths.is_empty()).then_some(pinned_reread_paths),
     };
 
     let input_occ_keys = compute_occurrence_keys(refold_inputs, &effective_refold_cfg);
@@ -3412,17 +3693,16 @@ fn plan_text_refold(
     let post_refold_chars = total_messages_chars
         .saturating_sub(refold_saved_chars)
         .saturating_add(ctx.tools_chars);
-    let cpt = if chars_per_token_x100 > 0 {
-        chars_per_token_x100
-    } else {
-        355
-    };
     let post_refold_tokens = (post_refold_chars.saturating_mul(100)) / cpt;
+    let pre_est_tokens = ((total_messages_chars + ctx.tools_chars).saturating_mul(100)) / cpt;
+    let assistant_turns = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+        .count()
+        .max(1);
+    let d_turn =
+        (pre_est_tokens.saturating_sub(ctx.fixed_prefix_tokens) / assistant_turns).max(256);
 
-    let backend = sfoltire_core::BackendKind::infer_from_upstream(
-        &ctx.effective_upstream_url,
-        &format!("{:?}", ctx.effective_thinking_mode),
-    );
     let base_l_work = sfoltire_core::compute_watermark_tokens(
         effective_refold_cfg.max_ctx_tokens,
         ctx.reserve_output_tokens,
@@ -3441,24 +3721,34 @@ fn plan_text_refold(
         ctx.reserve_output_tokens,
         ctx.fixed_prefix_tokens,
         l_work,
-        1_024,
+        d_turn,
     );
     plan.effective_l_work = epoch_policy.l_work;
-    let high_wm = sfoltire_core::compute_watermark_tokens(
-        ctx.refold_cfg.max_ctx_tokens,
-        ctx.reserve_output_tokens,
-        ctx.fixed_prefix_tokens,
-        ctx.refold_cfg.activate_pct,
-    );
+
+    let mut swept_count = 0usize;
+    let mut swept_saved_chars = 0usize;
+    for m in &plan.mutations {
+        if !m.is_monotonic
+            && m.record.as_ref().is_some_and(|r| {
+                !matches!(r.reason.as_str(), "FoldedAtAdmission" | "FoldedNearDup")
+            })
+        {
+            swept_count += 1;
+            swept_saved_chars += m.saved_chars;
+        }
+    }
+    plan.physical_sweep_opened = swept_count > 0;
+    let swept_saved_tokens = (swept_saved_chars.saturating_mul(100)) / cpt;
+    let min_tombstone_tokens = if epoch_policy.c_safe > 0 {
+        (epoch_policy.stride_tokens / 3)
+            .max(epoch_policy.align_quantum)
+            .min((epoch_policy.c_safe / 16).max(512))
+    } else {
+        2_048
+    };
     if ctx.refold_cfg.max_ctx_tokens > 0
-        && high_wm > 0
-        && (post_refold_tokens >= high_wm
-            || plan.mutations.iter().any(|m| {
-                !m.is_monotonic
-                    && m.record.as_ref().is_some_and(|r| {
-                        !matches!(r.reason.as_str(), "FoldedAtAdmission" | "FoldedNearDup")
-                    })
-            }))
+        && (swept_count >= effective_refold_cfg.stride.max(2)
+            || (swept_count > 0 && swept_saved_tokens >= min_tombstone_tokens))
     {
         plan.epoch_sweep_triggered = true;
     }
@@ -3490,6 +3780,7 @@ fn plan_text_refold(
         );
         for ep in &episodes {
             if !ep.is_monotonic {
+                plan.physical_sweep_opened = true;
                 plan.epoch_sweep_triggered = true;
                 if planned_new_ids.insert(ep.mem_id.clone()) {
                     plan.new_blocks.push(NewMemoryBlock {

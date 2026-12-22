@@ -240,6 +240,14 @@ pub struct RefoldSessionOptions<'a> {
     /// exit 0` or `git commit/checkout/switch exit 0`), queued for highest
     /// eviction priority on the next Epoch Sweep.
     pub closed_subtask_paths: Option<&'a std::collections::HashSet<String>>,
+    /// Upstream backend class for closed-form EOQ dynamic sweep alignment.
+    pub epoch_backend: Option<crate::epoch::BackendKind>,
+    /// Additional tokens (e.g. uncommitted prior-turn CoTs) reclaimable on the
+    /// same coordinated Epoch Sweep.
+    pub extra_reclaimable_tokens: usize,
+    /// File paths currently pinned inline due to an inter-turn soft page-fault
+    /// re-read (`Read` after prior session fold).
+    pub pinned_paths: Option<&'a std::collections::HashSet<String>>,
 }
 
 impl<'a> RefoldSessionOptions<'a> {
@@ -261,8 +269,20 @@ impl<'a> RefoldSessionOptions<'a> {
             has_recall_tool: true,
             ast_distances: None,
             closed_subtask_paths: None,
+            epoch_backend: None,
+            extra_reclaimable_tokens: 0,
+            pinned_paths: None,
         }
     }
+}
+
+/// True when `text` is already a compact gateway stub (`[folded:...`,
+/// `[DELTA vs mem:...`, `[IDENTICAL to mem:...`) and must never be re-folded.
+pub fn is_folded_stub(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("[folded:")
+        || trimmed.starts_with("[DELTA vs mem:")
+        || trimmed.starts_with("[IDENTICAL to mem:")
 }
 
 /// Compute a token watermark (`activate_pct` or `target_low_pct`) relative to
@@ -354,10 +374,20 @@ pub fn plan_refold_session(
 
     let query_terms = opts.query.map(significant_terms).unwrap_or_default();
     let graph_guard = cfg.query_guard && cfg.query_guard_graph;
+    let is_pinned_reread = |input: &RefoldInput| -> bool {
+        opts.pinned_paths.is_some_and(|pins| {
+            !pins.is_empty()
+                && input
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| crate::ast_eviction::path_matches_set(p, pins))
+        })
+    };
     let protected = |input: &RefoldInput| {
-        cfg.query_guard
-            && (query_protects(&input.content, &query_terms, cfg)
-                || (graph_guard && opts.links.protects(input)))
+        is_pinned_reread(input)
+            || (cfg.query_guard
+                && (query_protects(&input.content, &query_terms, cfg)
+                    || (graph_guard && opts.links.protects(input))))
     };
 
     let cpt_x100 = if opts.chars_per_token_x100 > 0 {
@@ -390,39 +420,48 @@ pub fn plan_refold_session(
         cfg.admission_crush_chars
     };
 
+    let mut oversized_rank = vec![0usize; inputs.len()];
+    let mut total_oversized = 0usize;
+
     for (idx, input) in inputs.iter().enumerate() {
-        let is_already_folded = input.content.starts_with("[folded:");
-        let budget = input.kind.inline_budget(cfg);
-        let admission_kind_ok = !is_already_folded
-            && (input.kind == BlockKind::Bash
-                || (input.kind == BlockKind::Tool
-                    && input.content.trim_start().starts_with('[')
-                    && crate::canonical::summarize_json_array(
-                        &canonicalize_terminal(&input.content),
-                        cfg.summary_chars,
-                    )
-                    .is_some()));
-
-        let could_ever_fold = !is_already_folded
-            && (input.content.len() > budget
-                || (cfg.admission_crush_chars > 0
-                    && input.content.len() > cfg.admission_crush_chars
-                    && admission_kind_ok));
-
-        if !could_ever_fold {
-            if !is_already_folded && input.content.len() <= budget {
-                decisions[idx] = Some(FoldingDecision {
-                    original_index: idx,
-                    reason: FoldReason::UnderBudget,
-                    replacement: None,
-                    block: None,
-                    query_matched: false,
-                });
-            } else {
-                by_kind[kind_slot(input.kind)].push(idx);
-            }
+        oversized_rank[idx] = total_oversized;
+        if is_folded_stub(&input.content) {
+            decisions[idx] = Some(FoldingDecision {
+                original_index: idx,
+                reason: FoldReason::UnderBudget,
+                replacement: None,
+                block: None,
+                query_matched: false,
+            });
             continue;
         }
+        let budget = input.kind.inline_budget(cfg);
+        let admission_kind_ok = input.kind == BlockKind::Bash
+            || (input.kind == BlockKind::Tool
+                && input.content.trim_start().starts_with('[')
+                && crate::canonical::summarize_json_array(
+                    &canonicalize_terminal(&input.content),
+                    cfg.summary_chars,
+                )
+                .is_some());
+
+        let could_ever_fold = input.content.len() > budget
+            || (cfg.admission_crush_chars > 0
+                && input.content.len() > cfg.admission_crush_chars
+                && admission_kind_ok);
+
+        if !could_ever_fold {
+            decisions[idx] = Some(FoldingDecision {
+                original_index: idx,
+                reason: FoldReason::UnderBudget,
+                replacement: None,
+                block: None,
+                query_matched: false,
+            });
+            continue;
+        }
+        total_oversized += 1;
+        oversized_rank[idx] = total_oversized;
 
         let canonical = canonicalize_terminal(&input.content);
         let mem_id = FoldedBlock::mem_id_for_salted(&canonical, &cfg.salt);
@@ -472,9 +511,13 @@ pub fn plan_refold_session(
         by_kind[kind_slot(input.kind)].push(idx);
     }
 
-    // High/low-watermark hysteresis gating:
+    // High/low-watermark + closed-form EOQ dynamic floor gating:
     // Estimate live prompt tokens after admission crushing + monotonic folds
-    // using calibrated `chars_per_token_x100` (falling back to 3.55 chars/tok).
+    // using calibrated `chars_per_token_x100` (falling back to 3.55 chars/tok),
+    // and decompose `est_tokens = l_floor_tokens + total_reclaimable` so an
+    // external compaction baseline (`l_floor >= watermark`) accumulates an
+    // EOQ-sized reclaimable batch instead of thrashing the KV prefix every turn.
+    let horizon_oversized = (cfg.keep_recent.max(1) * 4).max(8);
     let mut watermark_compaction_epoch = false;
     if cfg.max_ctx_tokens > 0 && cfg.activate_pct > 0.0 {
         let live_chars: usize = opts.base_prompt_chars
@@ -491,7 +534,62 @@ pub fn plan_refold_session(
         let est_tokens = (live_chars.saturating_mul(100)).div_ceil(cpt_x100);
         let cold_opportunistic = opts.cold_cache && low_target > 0 && est_tokens > low_target;
 
-        if est_tokens <= watermark && !cold_opportunistic {
+        let mut reclaimable_chars = 0usize;
+        for (slot, indices) in by_kind.iter().enumerate() {
+            let total = indices.len();
+            if total == 0 {
+                continue;
+            }
+            let mut keep_est = total.min(cfg.keep_recent);
+            let keep_single_floor = (slot == kind_slot(BlockKind::Prose)
+                && cfg.prose_floor_max_chars > 0
+                && inputs[indices[total - 1]].content.len() <= cfg.prose_floor_max_chars)
+                || (slot == kind_slot(BlockKind::Read)
+                    && total_oversized.saturating_sub(oversized_rank[indices[total - 1]])
+                        < (cfg.keep_recent.max(1) * 8).max(24));
+            let min_k = if keep_single_floor {
+                1.min(cfg.keep_recent)
+            } else {
+                0
+            };
+            if cfg.target_low_pct > 0.0 {
+                while keep_est > min_k
+                    && total_oversized.saturating_sub(oversized_rank[indices[total - keep_est]])
+                        >= horizon_oversized
+                {
+                    keep_est -= 1;
+                }
+            }
+            for &idx in &indices[..total - keep_est] {
+                if !protected(&inputs[idx]) {
+                    reclaimable_chars += inputs[idx].content.len().saturating_sub(96);
+                }
+            }
+        }
+        let reclaimable_refold_tokens = (reclaimable_chars.saturating_mul(100)) / cpt_x100;
+        let total_reclaimable =
+            reclaimable_refold_tokens.saturating_add(opts.extra_reclaimable_tokens);
+        let l_floor_tokens = est_tokens.saturating_sub(total_reclaimable);
+        let est_turns = (inputs.len() / 2).max(1);
+        let d_turn = (est_tokens.saturating_sub(opts.fixed_prefix_tokens) / est_turns).max(256);
+        let backend = opts
+            .epoch_backend
+            .unwrap_or(crate::epoch::BackendKind::LocalExl3);
+        let base_l_work = low_target
+            .saturating_sub(opts.fixed_prefix_tokens)
+            .max(1_024);
+        let epoch_policy = crate::epoch::EpochPolicy::compute(
+            backend,
+            cfg.max_ctx_tokens,
+            opts.reserve_output_tokens,
+            opts.fixed_prefix_tokens,
+            base_l_work,
+            d_turn,
+        );
+        let h_dyn =
+            epoch_policy.dynamic_sweep_threshold(watermark, low_target, l_floor_tokens, d_turn);
+
+        if est_tokens <= h_dyn && !cold_opportunistic {
             for indices in &by_kind {
                 for &idx in indices {
                     decisions[idx] = Some(FoldingDecision {
@@ -519,11 +617,7 @@ pub fn plan_refold_session(
         cfg.stride.max(1)
     };
     let keep = cfg.keep_recent;
-    let tail_horizon = if watermark_compaction_epoch && cfg.target_low_pct > 0.0 {
-        inputs.len().saturating_sub((keep.max(1) * 4).max(8))
-    } else {
-        0
-    };
+    let check_tail_horizon = watermark_compaction_epoch && cfg.target_low_pct > 0.0;
     let mut kind_folded = [false; 6];
 
     let has_ast_distances = opts.ast_distances.is_some_and(|m| !m.is_empty());
@@ -576,19 +670,26 @@ pub fn plan_refold_session(
         };
         // Working-state preservation: keep at least the latest substantial `Prose`
         // assistant deliverable inline past `tail_horizon` unless it exceeds
-        // `prose_floor_max_chars`, so bursts of file reads never erase the active code state.
-        let min_keep = if slot == kind_slot(BlockKind::Prose)
-            && total > 0
-            && cfg.prose_floor_max_chars > 0
-            && inputs[ordered[total - 1]].content.len() <= cfg.prose_floor_max_chars
-        {
+        // `prose_floor_max_chars`, and preserve at least the latest active non-closed
+        // `Read` across multi-tool turns so bursts of `bash`/chat slots never drop
+        // `Read` `keep_count` to 0 two turns after reading a file.
+        let preserve_latest_floor = total > 0
+            && ((slot == kind_slot(BlockKind::Prose)
+                && cfg.prose_floor_max_chars > 0
+                && inputs[ordered[total - 1]].content.len() <= cfg.prose_floor_max_chars)
+                || (slot == kind_slot(BlockKind::Read)
+                    && (!has_ast_priority || eviction_rank(&inputs[ordered[total - 1]]) > 0)
+                    && total_oversized.saturating_sub(oversized_rank[ordered[total - 1]])
+                        < (keep.max(1) * 8).max(24)));
+        let min_keep = if preserve_latest_floor {
             1.min(keep)
         } else {
             0
         };
-        if tail_horizon > 0 {
+        if check_tail_horizon {
             while keep_count > min_keep
-                && ordered[total - keep_count] < tail_horizon
+                && total_oversized.saturating_sub(oversized_rank[ordered[total - keep_count]])
+                    >= horizon_oversized
                 && (!has_ast_priority || eviction_rank(&inputs[ordered[total - keep_count]]) <= 2)
             {
                 keep_count -= 1;
@@ -2193,17 +2294,8 @@ mod tests {
         let empty = std::collections::HashSet::new();
         let links = QueryLinks::default();
         let opts = RefoldSessionOptions {
-            query: None,
-            links: &links,
-            committed_mem_ids: &empty,
-            base_prompt_chars: 0,
             chars_per_token_x100: 400,
-            reserve_output_tokens: 0,
-            cold_cache: false,
-            fixed_prefix_tokens: 0,
-            has_recall_tool: true,
-            ast_distances: None,
-            closed_subtask_paths: None,
+            ..RefoldSessionOptions::basic(None, &links, &empty, 0)
         };
         let epoch_plan = plan_refold_session(&inputs, &cfg, &opts);
         // Ancient sparse prose at index 0 MUST fold in the same epoch (no hole left behind!),
@@ -2268,17 +2360,8 @@ mod tests {
         let empty = std::collections::HashSet::new();
         let links = QueryLinks::default();
         let opts = RefoldSessionOptions {
-            query: None,
-            links: &links,
-            committed_mem_ids: &empty,
-            base_prompt_chars: 0,
             chars_per_token_x100: 400,
-            reserve_output_tokens: 0,
-            cold_cache: false,
-            fixed_prefix_tokens: 0,
-            has_recall_tool: true,
-            ast_distances: None,
-            closed_subtask_paths: None,
+            ..RefoldSessionOptions::basic(None, &links, &empty, 0)
         };
         let plan = plan_refold_session(&inputs, &cfg, &opts);
         assert!(plan[0].is_folded(), "older prose before latest should fold");
@@ -2314,17 +2397,8 @@ mod tests {
         let empty = std::collections::HashSet::new();
         let links = QueryLinks::default();
         let opts = RefoldSessionOptions {
-            query: None,
-            links: &links,
-            committed_mem_ids: &empty,
-            base_prompt_chars: 0,
             chars_per_token_x100: 400,
-            reserve_output_tokens: 0,
-            cold_cache: false,
-            fixed_prefix_tokens: 0,
-            has_recall_tool: true,
-            ast_distances: None,
-            closed_subtask_paths: None,
+            ..RefoldSessionOptions::basic(None, &links, &empty, 0)
         };
         let plan = plan_refold_session(&inputs, &cfg, &opts);
         assert!(
@@ -2418,17 +2492,9 @@ mod tests {
         ];
         let links = QueryLinks::default();
         let opts = RefoldSessionOptions {
-            query: None,
-            links: &links,
-            committed_mem_ids: &committed,
-            base_prompt_chars: 0,
             chars_per_token_x100: 355,
-            reserve_output_tokens: 0,
-            cold_cache: false,
-            fixed_prefix_tokens: 0,
             has_recall_tool: false,
-            ast_distances: None,
-            closed_subtask_paths: None,
+            ..RefoldSessionOptions::basic(None, &links, &committed, 0)
         };
         let plan = plan_refold_session(&inputs, &cfg, &opts);
         assert_eq!(
@@ -2502,17 +2568,15 @@ mod tests {
 
         let links = QueryLinks::default();
         let opts = RefoldSessionOptions {
-            query: Some("explain special_token_validator"),
-            links: &links,
-            committed_mem_ids: &committed,
-            base_prompt_chars: 0,
             chars_per_token_x100: 355,
-            reserve_output_tokens: 0,
-            cold_cache: false,
-            fixed_prefix_tokens: 0,
-            has_recall_tool: true,
             ast_distances: Some(&ast),
             closed_subtask_paths: Some(&closed),
+            ..RefoldSessionOptions::basic(
+                Some("explain special_token_validator"),
+                &links,
+                &committed,
+                0,
+            )
         };
 
         let decisions = plan_refold_session(&inputs, &cfg, &opts);
@@ -2586,22 +2650,157 @@ mod tests {
         let empty = std::collections::HashSet::new();
         let links = QueryLinks::default();
         let opts = RefoldSessionOptions {
-            query: None,
-            links: &links,
-            committed_mem_ids: &empty,
-            base_prompt_chars: 0,
             chars_per_token_x100: 355,
-            reserve_output_tokens: 0,
-            cold_cache: false,
-            fixed_prefix_tokens: 0,
-            has_recall_tool: true,
             ast_distances: Some(&ast),
             closed_subtask_paths: Some(&closed),
+            ..RefoldSessionOptions::basic(None, &links, &empty, 0)
         };
         let decisions = plan_refold_session(&inputs, &cfg, &opts);
         assert!(
             decisions.iter().all(|d| !d.is_folded()),
             "below watermark, closed sub-task must NOT trigger a physical mid-epoch fold"
+        );
+    }
+
+    #[test]
+    fn already_folded_stubs_never_double_fold_even_with_stride_one() {
+        let cfg = RefoldConfig {
+            keep_recent: 0,
+            stride: 1,
+            max_inline_chars: 20,
+            query_guard: false,
+            ..Default::default()
+        };
+        let inputs = vec![
+            RefoldInput {
+                kind: BlockKind::Tool,
+                content: "[folded:tool 82L 5465C -> mem:7727c6d9f8000088]".to_string(),
+                path: None,
+                symbol: None,
+                line_start: None,
+                line_end: None,
+            },
+            RefoldInput {
+                kind: BlockKind::Bash,
+                content: "[DELTA vs mem:0123456789abcdef | +1/-1 lines]".to_string(),
+                path: None,
+                symbol: None,
+                line_start: None,
+                line_end: None,
+            },
+            RefoldInput {
+                kind: BlockKind::Read,
+                content: "[IDENTICAL to mem:fedcba9876543210]".to_string(),
+                path: None,
+                symbol: None,
+                line_start: None,
+                line_end: None,
+            },
+        ];
+        let decisions = plan_refold(&inputs, &cfg);
+        for (i, d) in decisions.iter().enumerate() {
+            assert!(
+                !d.is_folded() && d.replacement.is_none() && d.block.is_none(),
+                "stub #{i} must never be re-folded: {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_compaction_high_floor_freezes_prefix_until_eoq_reclaim_accumulates() {
+        // Reproduce gentle-pi + Qwen4 post-compaction state:
+        // max_ctx = 131,072, reserve_output = 32,768 -> c_safe = 98,304.
+        // Fixed prefix = 26,000 tokens; unfoldable compaction summary + chat = ~32,000 tokens
+        // -> l_floor ~ 58,000 tokens (already near/above 45% watermark = 58,537).
+        let cfg = RefoldConfig {
+            keep_recent: 3,
+            stride: 3,
+            max_ctx_tokens: 131_072,
+            activate_pct: 0.45,
+            target_low_pct: 0.25,
+            query_guard: false,
+            admission_crush_chars: 0,
+            ..Default::default()
+        };
+        let empty = std::collections::HashSet::new();
+        let links = QueryLinks::default();
+
+        // 4 fresh reads of truth.rs (~6,000 chars = ~1,500 tokens each) + 12 short chat/bash inputs.
+        let mut inputs = Vec::new();
+        for i in 0..4 {
+            inputs.push(RefoldInput {
+                kind: BlockKind::Read,
+                content: format!(
+                    "// truth.rs slice {i}\n{}",
+                    "pub fn check() {}\n".repeat(320)
+                ),
+                path: Some("src/db/truth.rs".to_string()),
+                symbol: None,
+                line_start: None,
+                line_end: None,
+            });
+            for j in 0..3 {
+                inputs.push(RefoldInput {
+                    kind: BlockKind::Prose,
+                    content: format!("short turn {i}.{j}"),
+                    path: None,
+                    symbol: None,
+                    line_start: None,
+                    line_end: None,
+                });
+            }
+        }
+
+        // Base prompt chars = 224,000 (~56,000 tokens including fixed prefix) -> live ~62,000 > 58,537 watermark,
+        // but reclaimable is only 1 slice (~1,500 tokens << ~14,336 EOQ batch).
+        let opts = RefoldSessionOptions {
+            chars_per_token_x100: 400,
+            reserve_output_tokens: 32_768,
+            fixed_prefix_tokens: 26_000,
+            epoch_backend: Some(crate::epoch::BackendKind::LocalExl3),
+            ..RefoldSessionOptions::basic(None, &links, &empty, 224_000)
+        };
+        let plan_frozen = plan_refold_session(&inputs, &cfg, &opts);
+        assert!(
+            plan_frozen.iter().all(|d| !d.is_folded()),
+            "must NOT thrash KV prefix for 1.5K reclaimable tokens above post-compaction floor"
+        );
+
+        // Once >= 15K reclaimable tokens (~12 older slices) accumulate (~76K live tokens),
+        // the dynamic EOQ sweep opens cleanly and folds older reads while keeping the latest 3!
+        for i in 4..15 {
+            inputs.push(RefoldInput {
+                kind: BlockKind::Read,
+                content: format!(
+                    "// truth.rs slice {i}\n{}",
+                    "pub fn check() {}\n".repeat(320)
+                ),
+                path: Some("src/db/truth.rs".to_string()),
+                symbol: None,
+                line_start: None,
+                line_end: None,
+            });
+        }
+        let plan_swept = plan_refold_session(&inputs, &cfg, &opts);
+        let folded_reads = plan_swept
+            .iter()
+            .enumerate()
+            .filter(|(idx, d)| inputs[*idx].kind == BlockKind::Read && d.is_folded())
+            .count();
+        let kept_reads = plan_swept
+            .iter()
+            .enumerate()
+            .filter(|(idx, d)| {
+                inputs[*idx].kind == BlockKind::Read && d.reason == FoldReason::KeptRecent
+            })
+            .count();
+        assert_eq!(
+            folded_reads, 12,
+            "expected 12 older reads swept in one EOQ batch"
+        );
+        assert_eq!(
+            kept_reads, 3,
+            "latest keep_recent=3 reads must remain inline"
         );
     }
 }

@@ -35,6 +35,56 @@ pub struct DoomLoopMatch {
     pub count: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldedPathHistory {
+    pub target_ref: String,
+    pub latest_block_id: String,
+    pub fold_count: i64,
+}
+
+/// Return file paths folded by `session_id` within the last 45 minutes so the
+/// proxy can detect inter-turn re-read soft page-faults (`Read` on an already
+/// folded file), elevate `l_work`, pin the re-read file inline, and emit a
+/// loop-breaking pointer to its existing `mem:<id>`.
+pub async fn recent_folded_paths(
+    pool: &PgPool,
+    project: &str,
+    session_id: Uuid,
+) -> Result<Vec<FoldedPathHistory>, GatewayError> {
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        r#"
+        SELECT target_ref,
+               (ARRAY_AGG(block_id ORDER BY event_id DESC))[1] AS latest_block_id,
+               COUNT(*)::bigint AS fold_count
+        FROM session_events
+        WHERE project = $1
+          AND session_id = $2
+          AND event_kind = 'fold'
+          AND target_ref <> ''
+          AND block_id <> ''
+          AND created_at >= NOW() - INTERVAL '45 minutes'
+        GROUP BY target_ref
+        ORDER BY MAX(event_id) DESC
+        LIMIT 32
+        "#,
+    )
+    .bind(project)
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(target_ref, latest_block_id, fold_count)| FoldedPathHistory {
+                target_ref,
+                latest_block_id,
+                fold_count,
+            },
+        )
+        .collect())
+}
+
 pub async fn record_event(pool: &PgPool, ev: &NewSessionEvent<'_>) -> Result<i64, GatewayError> {
     let target_ref = sfoltire_core::truncate_chars(ev.target_ref, 512);
     let error_sig = sfoltire_core::truncate_chars(ev.error_sig, 256);

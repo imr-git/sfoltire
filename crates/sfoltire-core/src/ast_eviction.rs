@@ -515,6 +515,63 @@ pub fn detect_subtask_boundary(messages: &[Value]) -> Option<SubtaskBoundary> {
     analyze_subtasks(messages).latest_boundary
 }
 
+/// Extract normalized file paths referenced by the last `max_assistant_turns`
+/// assistant messages containing `tool_calls` (strictly after `after_msg_idx`
+/// when a sub-task boundary closed earlier work).
+///
+/// Implements Pillar 2 Active Frontier Signal #4 ("files referenced by recent
+/// assistant tool calls") so actively inspected files (`read`, `grep`, `sed`,
+/// `code_inspect`) are protected at `d_AST = 0` before any edit occurs.
+pub fn extract_recent_tool_call_paths(
+    messages: &[Value],
+    max_assistant_turns: usize,
+    after_msg_idx: Option<usize>,
+) -> Vec<String> {
+    if max_assistant_turns == 0 {
+        return Vec::new();
+    }
+    let min_idx = after_msg_idx.map_or(0, |idx| idx.saturating_add(1));
+    let mut out = Vec::new();
+    let mut seen_turns = 0usize;
+
+    for (mi, msg) in messages.iter().enumerate().rev() {
+        if mi < min_idx {
+            break;
+        }
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) else {
+            continue;
+        };
+        if calls.is_empty() {
+            continue;
+        }
+        seen_turns += 1;
+        for call in calls {
+            let Some(args) = parse_tool_arguments(call) else {
+                continue;
+            };
+            for p in extract_edit_paths_from_args(&args) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+            if let Some(cmd) = extract_shell_command_from_args(&args) {
+                for p in extract_paths_from_text(&cmd) {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        if seen_turns >= max_assistant_turns {
+            break;
+        }
+    }
+    out
+}
+
 /// Format a compact, append-only logical tombstone (`<= 48` tokens, `<= 160`
 /// chars) for emission in `tail.step` between sweeps (never mutating the KV
 /// prefix).

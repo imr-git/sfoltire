@@ -8117,6 +8117,9 @@ async fn ndup_replay_survives_episodic_rollup_and_gateway_restart(pool: PgPool) 
         .as_str()
         .unwrap();
     let stub1_base = stub1
+        .split("\n\n[sfoltire_archive:")
+        .next()
+        .unwrap_or(&stub1)
         .split("\n\n[epoch_tombstone:")
         .next()
         .unwrap_or(&stub1);
@@ -13742,5 +13745,169 @@ async fn gc_reclaims_expired_sessions_events_and_ephemeral_blocks_while_preservi
     assert_eq!(
         surviving_cache, 1,
         "recent semantic_map_cache row must survive"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn post_compaction_eoq_gate_protects_codemode_cot_and_pins_rereads(pool: PgPool) {
+    let proj = "eoq-post-compact";
+    let mut cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        preserve_prefix_below_watermark: true,
+        strip_reasoning: false,
+        upstream_max_ctx: Some(131_072),
+        ..Config::default()
+    };
+    cfg.refold.keep_recent = 3;
+    cfg.refold.stride = 3;
+    cfg.refold.activate_pct = 0.45;
+    cfg.refold.target_low_pct = 0.25;
+    cfg.refold.admission_crush_chars = 0;
+    cfg.refold.query_guard = false;
+
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let sess = gw.ensure_session(proj, "qwen4").await.unwrap();
+
+    // Simulate external harness compaction summary + heavy system prefix (~60K tokens > 45% watermark).
+    let heavy_system = format!("system prompt + tools\n{}", "rule line;\n".repeat(9_000));
+    let compaction_summary = format!(
+        "[compaction summary]\n{}",
+        "kept context anchor;\n".repeat(6_000)
+    );
+    let codemode_js = format!(
+        "const res = await Promise.allSettled([\n{}]);\nreturn res;",
+        "  tools.truth_query({ subject: 'fact' }),\n".repeat(110)
+    );
+    assert!(codemode_js.len() > 3_500);
+    let truth_slice = format!(
+        "// src/db/truth.rs\n{}",
+        "pub async fn adjudicate_witness() -> bool { true }\n".repeat(110)
+    );
+    let active_cot = format!(
+        "deep high-effort reasoning\n{}",
+        "step check;\n".repeat(1_300)
+    );
+    let fake_stub = "[folded:tool 82L 5465C -> mem:7727c6d9f8000088]";
+
+    let mut body = serde_json::json!({
+        "model": "qwen4",
+        "max_tokens": 32_768,
+        "messages": [
+            {"role": "system", "content": heavy_system},
+            {"role": "user", "content": compaction_summary},
+            {
+                "role": "assistant",
+                "reasoning_content": active_cot,
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tc_read_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read",
+                            "arguments": "{\"path\":\"crates/sfoltire-gateway/src/db/truth.rs\"}"
+                        }
+                    },
+                    {
+                        "id": "tc_code_1",
+                        "type": "function",
+                        "function": {
+                            "name": "codemode",
+                            "arguments": serde_json::json!({"code": codemode_js}).to_string()
+                        }
+                    }
+                ]
+            },
+            {"role": "tool", "tool_call_id": "tc_read_1", "content": truth_slice},
+            {"role": "tool", "tool_call_id": "tc_code_1", "content": fake_stub},
+            {
+                "role": "assistant",
+                "reasoning_content": "second recent reasoning chain",
+                "content": "Checking witness constraints.",
+                "tool_calls": [{
+                    "id": "tc_bash_2",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"echo ok\"}"}
+                }]
+            },
+            {"role": "tool", "tool_call_id": "tc_bash_2", "content": "ok"}
+        ]
+    });
+
+    let outcome = gw
+        .prune_chat_request_session(&mut body, proj, Some("lanzalas a ver"), Some(&sess))
+        .await
+        .unwrap();
+
+    // 1. Reclaimable mass (~2.5K tok) is far below dynamic EOQ batch (~14K tok): ZERO mid-prefix folds or CoT strips!
+    assert!(
+        outcome.folded.is_empty(),
+        "must not fold recent reads or double-fold stubs on post-compaction baseline: {:?}",
+        outcome.folded
+    );
+    let out_msgs = body["messages"].as_array().unwrap();
+    assert_eq!(
+        out_msgs[2]["reasoning_content"].as_str(),
+        Some(active_cot.as_str()),
+        "active CoT must stay 100% byte-identical between EOQ sweeps"
+    );
+    let code_args_after = out_msgs[2]["tool_calls"][1]["function"]["arguments"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !code_args_after.contains("[folded:"),
+        "codemode executable JS argument must never be replaced with [folded:...]"
+    );
+    assert_eq!(
+        out_msgs[4]["content"].as_str(),
+        Some(fake_stub),
+        "existing [folded:...] stub must stay untouched without double-folding"
+    );
+    let last_tail = out_msgs.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        !last_tail.contains("sfoltire_archive") && !last_tail.contains("compacted"),
+        "no archive tombstone should fire when zero sweep occurred: {last_tail}"
+    );
+
+    // 2. Record 2 prior fold events on truth.rs -> re-read must count as soft page-fault,
+    //    elevate `effective_l_work`, keep truth.rs pinned inline, and emit `[sfoltire_reread: ...]`.
+    let baseline_l_work = outcome.effective_l_work;
+    for blk in ["mem:1111222233334444", "mem:5555666677778888"] {
+        sfoltire_gateway::db::session_events::record_event(
+            &pool,
+            &sfoltire_gateway::db::session_events::NewSessionEvent {
+                project: proj,
+                session_id: Some(sess.id),
+                turn_idx: Some(1),
+                block_id: blk,
+                event_kind: "fold",
+                tool_name: "read",
+                target_ref: "crates/sfoltire-gateway/src/db/truth.rs",
+                error_sig: "",
+                outcome: "Folded",
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut body_reread = body.clone();
+    let outcome_reread = gw
+        .prune_chat_request_session(&mut body_reread, proj, Some("lanzalas a ver"), Some(&sess))
+        .await
+        .unwrap();
+    assert!(
+        outcome_reread.effective_l_work > baseline_l_work,
+        "re-reading a folded path must increment soft page-faults and raise l_work ({} -> {})",
+        baseline_l_work,
+        outcome_reread.effective_l_work
+    );
+    let tail_after_reread = body_reread["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        tail_after_reread.contains("[sfoltire_reread: truth.rs stays pinned inline"),
+        "expected loop-breaking sfoltire_reread notice in tail.step, got: {tail_after_reread}"
     );
 }

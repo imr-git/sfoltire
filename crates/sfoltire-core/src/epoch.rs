@@ -108,7 +108,8 @@ impl EpochPolicy {
         mean_turn_tokens: usize,
     ) -> Self {
         let align_quantum = backend.align_quantum().max(1);
-        let c_safe = max_ctx.saturating_sub(reserve_output);
+        let eff_reserve = reserve_output.min(max_ctx / 3);
+        let c_safe = max_ctx.saturating_sub(eff_reserve);
         if c_safe == 0 {
             return Self {
                 backend,
@@ -193,10 +194,70 @@ impl EpochPolicy {
         self.c_safe > 0 && current_tokens >= self.h_star
     }
 
-    /// Format a compact tombstone note (`<= 48` tokens, `<= 160` chars) for
-    /// emission exclusively in `tail.step` (never mutating the KV prefix).
+    /// Compute the closed-form dynamic sweep threshold `h_dyn` anchored on the
+    /// actual post-sweep irreducible floor `l_floor_tokens = live_tokens - reclaimable_tokens`.
+    ///
+    /// - When `l_floor_tokens <= low_watermark`, `l_floor_tokens + delta_req <= activate_watermark`,
+    ///   so `h_dyn == activate_watermark` (continuous with user-configured `activate_pct`).
+    /// - When an external harness compaction (e.g. `gentle-pi`) or long unfoldable
+    ///   dialogue leaves `l_floor_tokens >= activate_watermark`, `h_dyn` lifts by
+    ///   the backend-aligned EOQ batch `delta_req = align_q(min(delta_eoq, band, headroom / 2))`,
+    ///   eliminating per-turn prefix thrashing while strictly respecting `c_emergency <= c_safe`.
+    pub fn dynamic_sweep_threshold(
+        &self,
+        activate_watermark: usize,
+        low_watermark: usize,
+        l_floor_tokens: usize,
+        mean_turn_tokens: usize,
+    ) -> usize {
+        if self.c_safe == 0 || activate_watermark == 0 {
+            return activate_watermark;
+        }
+        let d_turn_clamped = mean_turn_tokens.max(128);
+        let safety_margin = d_turn_clamped
+            .max(self.align_quantum)
+            .min((self.c_safe / 8).max(1));
+        let c_emergency = self.c_safe.saturating_sub(safety_margin).max(1);
+        let clamped_floor = l_floor_tokens.min(self.c_safe);
+        let headroom = self.c_safe.saturating_sub(clamped_floor);
+        if headroom == 0 {
+            return activate_watermark.min(self.c_safe);
+        }
+
+        let l_eff = clamped_floor.max(self.l_min).max(1);
+        let (w_mult, r_mult) = self.backend.cost_multipliers();
+        let ratio = (w_mult / r_mult.max(1e-6)).max(1.0);
+        let raw_eoq = (2.0 * ratio * (l_eff as f64) * (d_turn_clamped as f64))
+            .sqrt()
+            .round() as usize;
+
+        let cfg_band = if low_watermark > 0 && activate_watermark > low_watermark {
+            activate_watermark - low_watermark
+        } else {
+            (headroom / 3).max(self.align_quantum.min(headroom))
+        };
+        let max_reclaim = (headroom / 2).max(self.align_quantum.min(headroom));
+        let target_reclaim = raw_eoq.min(cfg_band).min(max_reclaim);
+
+        let q = self.align_quantum.max(1);
+        let aligned_reclaim = if q <= 1 || target_reclaim < q {
+            target_reclaim
+        } else {
+            (target_reclaim / q) * q
+        };
+
+        let lifted = clamped_floor
+            .saturating_add(aligned_reclaim)
+            .min(c_emergency);
+        activate_watermark.max(lifted).min(self.c_safe)
+    }
+
+    /// Format a compact archive note (`<= 48` tokens, `<= 140` chars) for
+    /// emission exclusively in `tail.step` on consolidated sweeps (never
+    /// mutating the KV prefix and avoiding the word `compacted` so external
+    /// harnesses like `gentle-pi`/`engram` are never mistaken for re-compacting).
     pub fn format_tombstone(folded_count: usize, saved_chars: usize, mem_ids: &[String]) -> String {
-        let preview_ids: Vec<&str> = mem_ids.iter().take(3).map(String::as_str).collect();
+        let preview_ids: Vec<&str> = mem_ids.iter().take(2).map(String::as_str).collect();
         let more = mem_ids.len().saturating_sub(preview_ids.len());
         let id_list = if preview_ids.is_empty() {
             "none".to_string()
@@ -207,13 +268,13 @@ impl EpochPolicy {
         };
         let kb = (saved_chars as f64) / 1000.0;
         let raw = format!(
-            "[epoch_tombstone: compacted {folded_count} blocks (~{kb:.1}K chars) -> {id_list}; recall_memory available]"
+            "[sfoltire_archive: offloaded {folded_count} old blocks (~{kb:.1}K chars) -> {id_list}; NOT compacted, recall_memory]"
         );
-        // Hard cap at 160 chars (~<= 48 tokens even on dense punctuation).
-        if raw.chars().count() <= 160 {
+        // Hard cap at 140 chars (~<= 48 tokens even on dense punctuation).
+        if raw.chars().count() <= 140 {
             raw
         } else {
-            format!("{}…]", truncate_chars(&raw, 158))
+            format!("{}…]", truncate_chars(&raw, 138))
         }
     }
 }
@@ -317,13 +378,68 @@ mod tests {
 
     #[test]
     fn tombstone_stays_within_48_tokens() {
-        let ids: Vec<String> = (0..10).map(|i| format!("mem:abcdef{i:02}")).collect();
+        let ids: Vec<String> = (0..10)
+            .map(|i| format!("mem:0123456789abcd{i:02}"))
+            .collect();
         let note = EpochPolicy::format_tombstone(10, 48_500, &ids);
-        assert!(note.starts_with("[epoch_tombstone:"));
+        assert!(note.starts_with("[sfoltire_archive:"));
+        assert!(
+            !note.contains("compacted") || note.contains("NOT compacted"),
+            "must never imply external session compaction: {note}"
+        );
         assert!(
             estimate_tokens(&note) <= 48,
             "tombstone exceeded 48 tokens: {} ({note})",
             estimate_tokens(&note)
+        );
+    }
+
+    #[test]
+    fn dynamic_sweep_threshold_adapts_across_windows_and_post_compaction_floors() {
+        // 1. Oversized max_tokens (e.g. gentle-pi 32K maxTokens against a 32K model) never collapses c_safe to 0.
+        let p_32k = EpochPolicy::compute(BackendKind::LocalExl3, 32_768, 32_768, 8_000, 4_000, 900);
+        assert!(p_32k.c_safe >= 21_000, "c_safe collapsed: {p_32k:?}");
+
+        // 2. Normal regime (l_floor <= low_wm): h_dyn equals configured activate_wm continuously.
+        let p_131k = EpochPolicy::compute(
+            BackendKind::LocalExl3,
+            131_072,
+            32_768,
+            26_000,
+            18_000,
+            2_500,
+        );
+        let activate_wm = 58_537;
+        let low_wm = 44_076;
+        assert_eq!(
+            p_131k.dynamic_sweep_threshold(activate_wm, low_wm, 32_000, 2_500),
+            activate_wm
+        );
+        assert_eq!(
+            p_131k.dynamic_sweep_threshold(activate_wm, low_wm, low_wm, 2_500),
+            activate_wm
+        );
+
+        // 3. Post-compaction regime (l_floor = 57,500 >= activate_wm - band): lifts by quantum-aligned EOQ stride.
+        let h_dyn = p_131k.dynamic_sweep_threshold(activate_wm, low_wm, 57_500, 2_500);
+        assert!(
+            h_dyn >= 70_000 && h_dyn < p_131k.c_safe,
+            "expected lifted h_dyn in [70K, c_safe), got {h_dyn}"
+        );
+        assert_eq!(
+            (h_dyn - 57_500) % 256,
+            0,
+            "stride must align to EXL3 256 quantum"
+        );
+
+        // 4. Tight 16K Ollama GDN window (quantum = 2048) with high floor (9K) scales down safely below c_safe.
+        let p_16k =
+            EpochPolicy::compute(BackendKind::LocalLlamaGdn, 16_384, 2_048, 4_000, 2_048, 600);
+        let h_dyn_16k = p_16k.dynamic_sweep_threshold(6_500, 4_000, 9_000, 600);
+        assert!(
+            h_dyn_16k > 9_000 && h_dyn_16k < p_16k.c_safe,
+            "16K h_dyn must lift above floor and stay below c_safe ({}): {h_dyn_16k}",
+            p_16k.c_safe
         );
     }
 }

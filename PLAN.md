@@ -136,7 +136,7 @@
 
 ---
 
-## Hito 4 — Docker Multi-Arch Liviano, Web UI, Mantenimiento y Release `v0.2.0` (Commits 19–22)
+## Hito 4 — Docker Multi-Arch Liviano, Web UI, Mantenimiento, Hardening EOQ Dinámico y Release `v0.2.0` (Commits 19–24)
 
 20. - [x] **Commit 19** — **Embedder Docker liviano multi-arch y resiliencia de autodetección**
     - Evaluar y empaquetar perfil liviano multi-arch (`amd64` + `arm64`, Harrier-0.6B cuantizado ~373 MB vs `~2.3 GB` de `bge-m3` en TEI) verificando paridad de prefijos `InstructQueryOnly` (`1024d`) e invalidación limpia vía `sync_embed_space_signature`; mostrar nombre real del contenedor en el modal *Connect Clients* y cubrir fallback `/info` con tests `wiremock`.
@@ -147,8 +147,23 @@
 22. - [x] **Commit 21** — **Mantenimiento (`sfoltire gc`), Instaladores y CI**
     - Subcomando `sfoltire gc --older-than 30d` (limpieza segura de sesiones huérfanas, `session_events` antiguos y bloques efímeros no referenciados + `VACUUM (ANALYZE)`); enmascarado de credenciales en `sfoltire init`; flujo `Update sfoltire` + verificación estricta `SHA-256` en descargas de `install.ps1` / `install.sh`; auditoría de workflows GitHub Actions para compatibilidad total con runners Node 24.
 
-23. - [ ] **Commit 22** — **Benchmarks Finales, Identidad Visual y Release `v0.2.0`**
-    - Corridas finales verificadas (`Suite B1–B7` re-ingresadas por el pipeline `v0.2.0` con chunks + `CSLS`, `Pi B4 n=3` mediana, `FTS spanish` opcional), `CHANGELOG.md`, ícono definitivo `.svg`/`.ico` (`winres`), capturas reales actualizadas y actualización forense de `docs/index.html` → bump de versión `0.2.0` y tag de release.
+23. - [x] **Commit 22 (`21c11ad`)** — **Web UI: Tope dinámico de altura persistida en `#messages` y scroll independiente en `.sessions-detail`**
+    - Acotar valores sobredimensionados de `#messages` en `localStorage` (`sfoltire.panelHeights` > `max(960px, 1.15 * innerHeight)`) limpiando automáticamente alturas corruptas, y fijar `.sessions-detail .scrollbox` con `clamp(460px, calc(100vh - 210px), 760px)` + `overflow-y: auto` + `resize: vertical` (`align-items: start` en `.sessions-split`), manteniendo cero `.innerHTML` y validación `node --check`.
+
+24. - [x] **Commit 23** — **Unificación Matemática `EpochPolicy` EOQ sobre Piso Irreducible (`L_floor`), Frontera Activa de Tools y Anti-Bucle Inter-Turno**
+    - **Modelo cerrado EOQ dinámico sin constantes mágicas (`crates/sfoltire-core/src/epoch.rs` + `refold.rs` + `service.rs`):**
+      - Unificar `eff_reserve = reserve_output.min(max_ctx / 3)` en `EpochPolicy::compute` para que clientes con `max_tokens` alto (ej. `32,768`) nunca colapsen `c_safe` a `0` en ventanas menores (`32K`–`64K`), manteniendo identidad exacta cuando `reserve_output <= max_ctx / 3`.
+      - Derivar `mean_turn_tokens` ($d_{\text{turn}}$) dinámicamente de la densidad real de tokens por turno de la sesión (en lugar de `1_024` fijo) y evaluar el umbral de barrido dinámico $H_{\text{dyn}}$ sobre el **piso post-barrido irreducible real** $L_{\text{floor}} = E_{\text{live}} - S_{\text{reclaimable}}$ (donde $S_{\text{reclaimable}} = S_{\text{refold}} + S_{\text{cot}}$):
+        $$H_{\text{dyn}} = \min\!\left(C_{\text{emergency}},\; \max\!\big(H_{\text{activate}},\; L_{\text{floor}} + \Delta_{\text{req}}\big)\right)$$
+        con $\Delta_{\text{req}} = \text{align}_q\!\big(\min(\Delta^*_{\text{EOQ}}(L_{\text{eff}}, d_{\text{turn}}),\; \text{band},\; \text{headroom}/2)\big)$. Garantiza continuidad exacta en $H_{\text{activate}}$ cuando $L_{\text{floor}} \le L_{\text{low}}$ y elimina el *thrashing* turno a turno cuando un compactador externo (`gentle-pi` / `OpenCode`) o diálogo largo deja $L_{\text{floor}} \ge H_{\text{activate}}$, escalando automáticamente en cualquier ventana (`16K`..`1M`) y quantum (`256` EXL3, `2048` GDN `llama.cpp`, `1024` Cloud, `1` SGLang).
+      - Sincronizar `prune_active_epoch_cot` con la misma estimación calibrada `chars_per_token_x100` y el mismo borde de barrido de época (conservando íntegros los últimos `keep_recent.max(2)` CoTs sin doble truncamiento inter-turno).
+    - **Monotonicidad e inmunidad de stubs (`is_folded_stub`):** impedir en `plan_refold_session` (`refold.rs`) y `plan_text_refold` (`service.rs`) que stubs existentes (`[folded:...`, `[DELTA vs mem:...`, `[IDENTICAL to mem:...`) entren a `by_kind` o se re-plieguen.
+    - **Frontera Activa Señal #4 + `tail_horizon` medido en observaciones plegables (`ast_eviction.rs` + `refold.rs`):** incorporar paths referenciados en las últimas llamadas `tool_calls` del asistente posteriores al último `SubtaskBoundary` dentro del *Active Frontier* (`d_AST = 0`), medir `tail_horizon` en bloques elegibles para plegado (no mensajes cortos `UnderBudget`) y proteger `min_keep = 1` en `BlockKind::Read` no cerrados.
+    - **Preservación de código ejecutable en `assistant.tool_calls` (`Slot::ToolArg`):** no plegar argumentos recientes ni claves ejecutables (`code`, `script`, `command`, `cmd`, `query`, `pattern`, `regex`) salvo desborde extremo antiguo, evitando imitación few-shot de `[folded:...]` en `codemode`.
+    - **Tombstone sin colisión semántica y detector *soft page-fault* de re-lectura (`epoch.rs`, `session_events.rs`, `service.rs`):** reemplazar `[epoch_tombstone: compacted ...]` por `[sfoltire_archive: offloaded ...; session NOT compacted, use recall_memory]` emitido únicamente en barridos consolidados (conservando compatibilidad de prefijo con `[epoch_tombstone:` en el parser de sufijos), y contabilizar re-lecturas de archivos ya plegados (`recent_folded_paths`) como *soft page-faults* que elevan `l_work`, pinnean el archivo en la frontera activa e inyectan `[sfoltire_reread: ...]` (`<= 40` tok) en `tail.step` ante re-lecturas repetidas.
+
+25. - [ ] **Commit 24** — **Benchmarks Finales, Identidad Visual y Release `v0.2.0`**
+    - Completar corridas finales verificadas sobre el binario endurecido (`Qwen4` `B2`/`B4` re-validación + `RULER 32K` + `LongMemEval`, y batería completa `Qwen3.8-27B` vía `/p/<bench_slug>/v1` con `activate: false`), `CHANGELOG.md`, 4 `README`s sincronizados (`EN`, `ES`, `PT-BR`, `ZH`), ícono definitivo `.svg`/`.ico` (`winres`), capturas reales sobre KB limpia de showcase y actualización forense de `docs/index.html` → bump de versión `0.2.0` (`Cargo.toml` + `crates/sfoltire-tray/Cargo.toml` + `Cargo.lock`) y tag de release.
 
 ---
 

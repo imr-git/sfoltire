@@ -24,7 +24,8 @@ pub mod types;
 pub use adapters::{ReasoningAdapter, ReasoningStyle};
 pub use ast_eviction::{
     analyze_subtasks, compute_l_work_with_page_faults, detect_subtask_boundary,
-    format_subtask_tombstone, AstDistanceMap, SubtaskAnalysis, SubtaskBoundary,
+    extract_recent_tool_call_paths, format_subtask_tombstone, AstDistanceMap, SubtaskAnalysis,
+    SubtaskBoundary,
 };
 pub use canonical::{
     canonicalize_terminal, sanitize_json_nuls, strip_hanzi, strip_nul, summarize_json_array,
@@ -38,8 +39,8 @@ pub use epoch::{BackendKind, EpochPolicy};
 pub use fusion::{dbsf_fuse, rrf_fuse, WeightedRanking};
 pub use graph::{personalized_pagerank, CodeGraph, PprConfig};
 pub use refold::{
-    compute_watermark_tokens, is_error_signal_line, plan_refold, FoldingDecision, RefoldConfig,
-    RefoldInput,
+    compute_watermark_tokens, is_error_signal_line, is_folded_stub, plan_refold, FoldingDecision,
+    RefoldConfig, RefoldInput,
 };
 pub use semantic::{cosine, estimate_tokens, mmr_select, LexicalLoop, Segmenter, SemanticLoop};
 pub use truth_adjudication::{
