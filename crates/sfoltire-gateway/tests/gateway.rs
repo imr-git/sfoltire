@@ -14031,6 +14031,38 @@ async fn truth_v2_1_fail_closed_spans_dry_run_json_ptr_and_event_witness(pool: P
                 embedding: None,
                 priority: 1.0,
             },
+            NewMemoryBlock {
+                mem_id: "mem:v21_doc_c1".to_string(),
+                project: proj.to_string(),
+                session_id: None,
+                source_kind: "prose".to_string(),
+                path: "docs/multichunk.md".to_string(),
+                symbol: String::new(),
+                line_start: 1,
+                line_end: 2,
+                raw_content: "doc line 1\ndoc line 2".to_string(),
+                folded_summary: "doc c1".to_string(),
+                content_sha256: hex::decode(FoldedBlock::content_hash("doc line 1\ndoc line 2"))
+                    .unwrap(),
+                embedding: None,
+                priority: 1.0,
+            },
+            NewMemoryBlock {
+                mem_id: "mem:v21_doc_c2".to_string(),
+                project: proj.to_string(),
+                session_id: None,
+                source_kind: "prose".to_string(),
+                path: "docs/multichunk.md".to_string(),
+                symbol: String::new(),
+                line_start: 35,
+                line_end: 36,
+                raw_content: "doc line 35\ndoc line 36".to_string(),
+                folded_summary: "doc c2".to_string(),
+                content_sha256: hex::decode(FoldedBlock::content_hash("doc line 35\ndoc line 36"))
+                    .unwrap(),
+                embedding: None,
+                priority: 1.0,
+            },
         ],
     )
     .await
@@ -14125,6 +14157,8 @@ async fn truth_v2_1_fail_closed_spans_dry_run_json_ptr_and_event_witness(pool: P
     //    count_exact@session_blocks, and event:<event_id>
     for wref in [
         "mem:v21_span#L11-L12".to_string(),
+        "file:docs/multichunk.md#L1-L2".to_string(),
+        "file:docs/multichunk.md#L35-L36".to_string(),
         "file:bench/unique_summary_v21.json#json:/test4_needle_v1/data/peak_prompt_tokens=130687"
             .to_string(),
         "file:unique_summary_v21.json#json:/test4_needle_v1/data/mode=directo".to_string(),
@@ -14148,6 +14182,19 @@ async fn truth_v2_1_fail_closed_spans_dry_run_json_ptr_and_event_witness(pool: P
             .as_str()
             .is_some_and(|s| s.len() == 64));
     }
+
+    let bad_multichunk = call_mcp_tool(
+        &http,
+        &mcp_url,
+        2,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "dry_run",
+            "witness_ref": "file:docs/multichunk.md#L100-L105"
+        }),
+    )
+    .await;
+    assert_eq!(bad_multichunk["dry_run"]["valid"], false);
 
     // 4. Ambiguous file suffix, wrong JSON value, and error event fail closed in `dry_run`
     let amb_dry = call_mcp_tool(

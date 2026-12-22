@@ -3068,6 +3068,7 @@ async function openTruthDetail(factId, quiet) {
   try {
     const detail = await api(`/v1/truth/${encodeURIComponent(factId)}/detail${qs}`);
     if (state.selectedFactId !== Number(factId)) return;
+    if (quiet && unchanged("truth-detail:" + factId, { detail, lang: state.lang })) return;
     state.factDetail = detail;
     renderTruthDetail(detail);
     if (!quiet) {

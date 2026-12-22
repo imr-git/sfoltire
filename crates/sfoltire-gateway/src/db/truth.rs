@@ -699,6 +699,7 @@ pub async fn blackboard_stats(
             JOIN truth_facts f ON f.id = w.fact_id
             WHERE w.project = $1
               AND w.invalidated_at IS NULL
+              AND f.author_agent <> ''
               AND w.asserted_by_agent <> ''
               AND w.asserted_by_agent <> f.author_agent
             UNION
@@ -1268,28 +1269,34 @@ async fn probe_witness_ref(
             }
         };
 
-        let exact_block: Option<(String, String, i32, String)> = sqlx::query_as(
+        let exact_blocks: Vec<(String, String, i32, String)> = sqlx::query_as(
             r#"
             SELECT mem_id, path, line_start, raw_content
             FROM memory_blocks
             WHERE project = $1 AND path = $2
-            ORDER BY (symbol = '') DESC, (line_start = 1) DESC, created_at DESC
-            LIMIT 1
+            ORDER BY (symbol = '') DESC, (line_start = 1) DESC, line_start ASC, created_at DESC
             "#,
         )
         .bind(project)
         .bind(raw_path)
-        .fetch_optional(pool)
+        .fetch_all(pool)
         .await?;
 
-        if let Some((mem_id, path, line_start, raw_content)) = exact_block {
-            return Ok(apply_fragment_to_block(
-                mem_id,
-                path,
-                line_start,
-                &raw_content,
-                &fragment,
-            ));
+        if !exact_blocks.is_empty() {
+            let mut first_fail: Option<ProbeResult> = None;
+            for (mem_id, path, line_start, raw_content) in exact_blocks {
+                let res =
+                    apply_fragment_to_block(mem_id, path, line_start, &raw_content, &fragment);
+                if matches!(res, ProbeResult::Verified(_)) {
+                    return Ok(res);
+                }
+                if first_fail.is_none() {
+                    first_fail = Some(res);
+                }
+            }
+            if let Some(fail) = first_fail {
+                return Ok(fail);
+            }
         }
 
         if matches!(fragment, WitnessFragment::None) {
@@ -1336,28 +1343,34 @@ async fn probe_witness_ref(
             }
         };
 
-        let block_row: Option<(String, String, i32, String)> = sqlx::query_as(
+        let block_rows: Vec<(String, String, i32, String)> = sqlx::query_as(
             r#"
             SELECT mem_id, path, line_start, raw_content
             FROM memory_blocks
             WHERE project = $1 AND path = $2
-            ORDER BY (symbol = '') DESC, (line_start = 1) DESC, created_at DESC
-            LIMIT 1
+            ORDER BY (symbol = '') DESC, (line_start = 1) DESC, line_start ASC, created_at DESC
             "#,
         )
         .bind(project)
         .bind(&canonical_path)
-        .fetch_optional(pool)
+        .fetch_all(pool)
         .await?;
 
-        if let Some((mem_id, path, line_start, raw_content)) = block_row {
-            return Ok(apply_fragment_to_block(
-                mem_id,
-                path,
-                line_start,
-                &raw_content,
-                &fragment,
-            ));
+        if !block_rows.is_empty() {
+            let mut first_fail: Option<ProbeResult> = None;
+            for (mem_id, path, line_start, raw_content) in block_rows {
+                let res =
+                    apply_fragment_to_block(mem_id, path, line_start, &raw_content, &fragment);
+                if matches!(res, ProbeResult::Verified(_)) {
+                    return Ok(res);
+                }
+                if first_fail.is_none() {
+                    first_fail = Some(res);
+                }
+            }
+            if let Some(fail) = first_fail {
+                return Ok(fail);
+            }
         }
 
         if matches!(fragment, WitnessFragment::None) {
