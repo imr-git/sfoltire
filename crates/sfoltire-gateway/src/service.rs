@@ -1098,6 +1098,15 @@ impl Gateway {
         truth::blackboard_stats(&self.pool, &project).await
     }
 
+    pub async fn truth_fact_detail(
+        &self,
+        project: Option<String>,
+        id: i64,
+    ) -> Result<truth::TruthFactDetail, GatewayError> {
+        let project_opt = project.filter(|p| !p.trim().is_empty());
+        truth::get_truth_fact_detail(&self.pool, project_opt.as_deref(), id).await
+    }
+
     /// Unified AST/Graph/Similarity code inspection (`symbol`, `neighbors`,
     /// `outline`, `similar`) shared by `POST /v1/inspect`, MCP `code_inspect`,
     /// and the interactive Web UI Graph Inspector.

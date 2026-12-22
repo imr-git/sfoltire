@@ -127,7 +127,7 @@ impl QueryLinks {
     }
 }
 
-pub(crate) fn ends_with_segments(path: &str, suffix: &str) -> bool {
+pub fn ends_with_segments(path: &str, suffix: &str) -> bool {
     let suffix = suffix.trim_start_matches("./");
     if suffix.is_empty() {
         return false;

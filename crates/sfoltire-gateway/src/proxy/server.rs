@@ -378,6 +378,7 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/memory/{mem_id}", get(recall))
         .route("/v1/truth", get(truth_get).post(truth_report))
         .route("/v1/truth/adjudicate", post(truth_adjudicate))
+        .route("/v1/truth/{id}/detail", get(truth_detail_get))
         .route("/v1/truth/{id}", delete(truth_delete))
         .route("/v1/blackboard", get(blackboard_get))
         .route("/v1/index", post(index_project))
@@ -3224,15 +3225,54 @@ async fn truth_adjudicate(
     Ok(Json(resp).into_response())
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TruthDeleteQuery {
+    actor: Option<String>,
+    reason: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn truth_detail_get(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
+    Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, GatewayError> {
+    let project_opt = explicit_route_project(&headers, scoped.as_ref())?
+        .or_else(|| params.get("project").cloned())
+        .filter(|s| !s.trim().is_empty());
+    let detail = gw.truth_fact_detail(project_opt, id).await?;
+    Ok(Json(detail).into_response())
+}
+
 async fn truth_delete(
     State(gw): State<Gateway>,
+    headers: HeaderMap,
+    scoped: Option<Extension<ScopedProject>>,
     Path(id): Path<i64>,
+    Query(q): Query<TruthDeleteQuery>,
 ) -> Result<Response, GatewayError> {
-    if crate::db::store::delete_truth_fact(&gw.pool, id).await? {
-        Ok(Json(json!({ "deleted": true, "id": id })).into_response())
-    } else {
-        Err(GatewayError::NotFound(format!("truth fact #{id}")))
-    }
+    let project_opt = explicit_route_project(&headers, scoped.as_ref())?;
+    let actor = q.actor.as_deref().unwrap_or("web-ui");
+    let reason = q.reason.as_deref().unwrap_or("manual_revoke");
+    let revoked = crate::db::truth::revoke_truth_fact_audited(
+        &gw.pool,
+        project_opt.as_deref(),
+        id,
+        actor,
+        reason,
+        q.force,
+    )
+    .await?;
+    Ok(Json(json!({
+        "revoked": true,
+        "id": revoked.id,
+        "revoked_by": revoked.revoked_by,
+        "revoked_reason": revoked.revoked_reason,
+    }))
+    .into_response())
 }
 
 async fn blackboard_get(

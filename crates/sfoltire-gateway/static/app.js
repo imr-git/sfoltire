@@ -98,7 +98,7 @@ const I18N = {
     kpi_verified: "VERIFICADOS",
     kpi_verified_sub: "Verdades activas ({{pins}} pins en cola)",
     kpi_claimed: "HIPÓTESIS (CLAIMED)",
-    kpi_claimed_sub: "Pendientes de verificación determinista",
+    kpi_claimed_sub: "{{contested}} en disputa · {{consensus}} consenso T1",
     kpi_stale: "OBSOLETOS / REEMPLAZADOS",
     kpi_stale_sub: "Invalidados al editar archivo o reemplazar",
     kpi_falsified: "REFUTADOS (FALSIFIED)",
@@ -163,6 +163,40 @@ const I18N = {
     search_empty_err: "Ingresá una consulta o una expresión regular.",
     connect_tab_http_mcp: "HTTP MCP / Claude & Codex",
     connect_note_http_mcp: "Usá el endpoint nativo Streamable HTTP MCP o los traductores directos de Anthropic (/v1/messages) y OpenAI Responses (/v1/responses).",
+    connect_tab_cloud: "Cloud Upstreams (/u/<alias>/v1)",
+    connect_note_cloud: "Enrutá proveedores en la nube (OpenCode, OpenRouter, Anthropic, OpenAI) a través de sfoltire para activar ReFold, EpochPolicy, Pins Vivos y registro completo en Sesiones (solo MCP expone herramientas sin proxy de chat). Las cabeceras Authorization del cliente pasan en memoria sin tocar PostgreSQL.",
+    truth_include_revoked: "Incluir revocados",
+    truth_include_revoked_tip: "Mostrar hechos revocados lógicamente y reemplazados con metadatos de auditoría",
+    truth_detail_title: "Expediente Epistémico",
+    truth_detail_close: "Cerrar",
+    truth_detail_loading: "Cargando expediente…",
+    truth_detail_postulated: "Qué postula (Proposición y Alcance)",
+    truth_detail_witnesses: "Por qué se verificó (Testigos Deterministas)",
+    truth_detail_graph: "Debate / Refutaciones / Alcance y Veredictos Cross-Family",
+    truth_detail_no_witnesses: "Sin testigos deterministas adjuntos. Para promover a T3 adjuntá mem:<id>[#Lx-Ly|#json:/ptr=val], code:<id>[#Lx-Ly], file:<ruta>, event:<event_id> o count_exact:<modo>[@<scope>]:<patrón>:<N>.",
+    truth_detail_no_edges: "Sin aristas argumentativas ni veredictos registrados todavía.",
+    truth_detail_downgrade_label: "Motivo de degradación a CLAIMED",
+    truth_detail_revoked_label: "Baja lógica auditada",
+    truth_detail_entailment: "Afirmación de entailment",
+    truth_detail_open_mem: "Abrir bloque",
+    truth_detail_empty_value: "Valor JSON completo",
+    truth_detail_cluster: "Cluster",
+    truth_detail_confidence: "Confianza",
+    truth_detail_falsifier: "Falsador",
+    truth_detail_crux: "Comando crux",
+    truth_detail_deps: "Depende de",
+    truth_detail_scope: "Alcance ATMS",
+    truth_detail_edges: "Aristas del Grafo",
+    truth_detail_adjudications: "Veredictos Ciegos (Dual-Pass)",
+    truth_detail_verified_rust: "Verificado por Rust",
+    truth_detail_swap_ok: "Consistente (swap)",
+    truth_detail_swap_fail: "Rechazado / sesgo",
+    truth_detail_pending: "Pendiente",
+    truth_detail_inspect_peer: "Inspeccionar",
+    truth_detail_revoked_badge: "REVOCADO",
+    confirm_revoke_verified: "¿Revocar el hecho VERIFIED_TRUE (Tier >= 2) #{{id}}?\n\nSe marcará como SUPERSEDED mediante baja lógica auditada (force=true).",
+    truth_revoked_ok: "Hecho #{{id}} revocado lógicamente.",
+    ctx_inspect: "Inspeccionar expediente",
   },
   en: {
     tagline: "context gateway · 4-leg hybrid RAG · multi-agent blackboard",
@@ -254,7 +288,7 @@ const I18N = {
     kpi_verified: "VERIFIED_TRUE",
     kpi_verified_sub: "Active live truths ({{pins}} tail pins)",
     kpi_claimed: "CLAIMED",
-    kpi_claimed_sub: "Hypotheses pending verification",
+    kpi_claimed_sub: "{{contested}} contested · {{consensus}} T1 consensus",
     kpi_stale: "STALE / SUPERSEDED",
     kpi_stale_sub: "Auto-invalidated on file edit / update",
     kpi_falsified: "FALSIFIED",
@@ -319,6 +353,40 @@ const I18N = {
     search_empty_err: "Enter a query or a regex pattern.",
     connect_tab_http_mcp: "HTTP MCP / Claude & Codex",
     connect_note_http_mcp: "Use the native Streamable HTTP MCP endpoint or the direct Anthropic (/v1/messages) and OpenAI Responses (/v1/responses) protocol translators.",
+    connect_tab_cloud: "Cloud Upstreams (/u/<alias>/v1)",
+    connect_note_cloud: "Route cloud providers (OpenCode, OpenRouter, Anthropic, OpenAI) through sfoltire to unlock ReFold, EpochPolicy prompt-cache savings, Live Pins, and full session logging in Sessions (MCP alone only exposes tools). Client Authorization headers pass through in-memory without ever touching PostgreSQL.",
+    truth_include_revoked: "Include revoked",
+    truth_include_revoked_tip: "Show soft-revoked and superseded facts with audit metadata",
+    truth_detail_title: "Epistemic Dossier",
+    truth_detail_close: "Close",
+    truth_detail_loading: "Loading dossier…",
+    truth_detail_postulated: "What is Postulated (Proposition & Scope)",
+    truth_detail_witnesses: "Why it was Verified (Deterministic Witnesses)",
+    truth_detail_graph: "Argumentation Graph & Cross-Family Verdicts",
+    truth_detail_no_witnesses: "No deterministic witnesses attached. Promote to T3 using mem:<id>[#Lx-Ly|#json:/ptr=val], code:<id>[#Lx-Ly], file:<path>, event:<event_id>, or count_exact:<mode>[@<scope>]:<pattern>:<N>.",
+    truth_detail_no_edges: "No argumentation edges or dual-pass verdicts recorded yet.",
+    truth_detail_downgrade_label: "Downgrade reason (VERIFIED_TRUE -> CLAIMED)",
+    truth_detail_revoked_label: "Audited soft-revocation",
+    truth_detail_entailment: "Entailment claim",
+    truth_detail_open_mem: "Open block",
+    truth_detail_empty_value: "Full JSON value",
+    truth_detail_cluster: "Cluster",
+    truth_detail_confidence: "Confidence",
+    truth_detail_falsifier: "Falsifier",
+    truth_detail_crux: "Crux command",
+    truth_detail_deps: "Depends on",
+    truth_detail_scope: "ATMS Scope",
+    truth_detail_edges: "Graph Edges",
+    truth_detail_adjudications: "Blind Dual-Pass Verdicts",
+    truth_detail_verified_rust: "Verified by Rust",
+    truth_detail_swap_ok: "Swap-consistent",
+    truth_detail_swap_fail: "Rejected / bias",
+    truth_detail_pending: "Pending",
+    truth_detail_inspect_peer: "Inspect",
+    truth_detail_revoked_badge: "REVOKED",
+    confirm_revoke_verified: "Revoke active VERIFIED_TRUE (Tier >= 2) fact #{{id}}?\n\nIt will be marked SUPERSEDED via audited soft-revocation (force=true).",
+    truth_revoked_ok: "Fact #{{id}} soft-revoked.",
+    ctx_inspect: "Inspect dossier",
   },
   zh: {
     tagline: "上下文网关 · 四路混合 RAG · 多智能体黑板",
@@ -410,7 +478,7 @@ const I18N = {
     kpi_verified: "已验证真值",
     kpi_verified_sub: "当前有效事实 (含 {{pins}} 个尾部注入)",
     kpi_claimed: "待验证假设 (CLAIMED)",
-    kpi_claimed_sub: "等待脚本或测试验证",
+    kpi_claimed_sub: "{{contested}} 争议 · {{consensus}} T1 共识",
     kpi_stale: "过期 / 已替代",
     kpi_stale_sub: "文件修改或更新时自动失效",
     kpi_falsified: "已证伪 (FALSIFIED)",
@@ -475,6 +543,40 @@ const I18N = {
     search_empty_err: "请输入查询词或正则表达式。",
     connect_tab_http_mcp: "HTTP MCP / Claude & Codex",
     connect_note_http_mcp: "使用原生 Streamable HTTP MCP 端点，或直接使用 Anthropic（/v1/messages）和 OpenAI Responses（/v1/responses）协议转换器。",
+    connect_tab_cloud: "云端多上游 (/u/<alias>/v1)",
+    connect_note_cloud: "通过 sfoltire 路由云端提供商（OpenCode、OpenRouter、Anthropic、OpenAI），即可启用 ReFold、EpochPolicy 缓存节省、尾部实时注入以及会话完整记录（仅用 MCP 只能暴露工具）。客户端 Authorization 头仅在内存中透传，绝不写入 PostgreSQL。",
+    truth_include_revoked: "包含已撤销",
+    truth_include_revoked_tip: "显示带审计元数据的逻辑撤销与已替代记录",
+    truth_detail_title: "认识论档案",
+    truth_detail_close: "关闭",
+    truth_detail_loading: "正在加载档案…",
+    truth_detail_postulated: "主张内容（命题与作用域）",
+    truth_detail_witnesses: "验证依据（确定性见证）",
+    truth_detail_graph: "辩论图谱与跨模型家族裁决",
+    truth_detail_no_witnesses: "尚未附加确定性见证。可使用 mem:<id>[#Lx-Ly|#json:/ptr=val]、code:<id>[#Lx-Ly]、file:<path>、event:<event_id> 或 count_exact:<mode>[@<scope>]:<pattern>:<N> 晋升至 T3。",
+    truth_detail_no_edges: "暂无辩论边或双通盲审裁决记录。",
+    truth_detail_downgrade_label: "降级为 CLAIMED 的原因",
+    truth_detail_revoked_label: "已审计逻辑撤销",
+    truth_detail_entailment: "蕴含声明",
+    truth_detail_open_mem: "打开内存块",
+    truth_detail_empty_value: "完整 JSON 值",
+    truth_detail_cluster: "聚类",
+    truth_detail_confidence: "置信度",
+    truth_detail_falsifier: "证伪条件",
+    truth_detail_crux: "关键验证命令",
+    truth_detail_deps: "依赖路径",
+    truth_detail_scope: "ATMS 作用域",
+    truth_detail_edges: "图谱边",
+    truth_detail_adjudications: "双通盲审裁决",
+    truth_detail_verified_rust: "Rust 已验证",
+    truth_detail_swap_ok: "换位一致",
+    truth_detail_swap_fail: "已拒绝 / 偏差",
+    truth_detail_pending: "待决",
+    truth_detail_inspect_peer: "查看",
+    truth_detail_revoked_badge: "已撤销",
+    confirm_revoke_verified: "确认撤销生效中的 VERIFIED_TRUE（Tier >= 2）事实 #{{id}}？\n\n将通过已审计逻辑撤销标记为 SUPERSEDED（force=true）。",
+    truth_revoked_ok: "事实 #{{id}} 已逻辑撤销。",
+    ctx_inspect: "查看档案",
   },
 };
 
@@ -495,6 +597,8 @@ const state = {
   messages: [],
   blocks: [],
   facts: [],
+  selectedFactId: null,
+  factDetail: null,
   selectedSession: "",
   msgRoleFilter: "",
   msgOnlyPruned: false,
@@ -1146,10 +1250,12 @@ function wireContextMenu() {
         { label: t("ctx_delete"), danger: true, action: () => deleteBlock(id, false) },
       ]);
     } else if (kind === "fact") {
+      const factObj = (state.facts || []).find((f) => String(f.id) === String(id)) || null;
       showContextMenu(ev.clientX, ev.clientY, [
+        { label: t("ctx_inspect"), action: () => openTruthDetail(Number(id)) },
         { label: t("ctx_copy") + " subject", action: () => copyText(label, "Copied subject.") },
         "sep",
-        { label: t("ctx_delete") + ` #${id}`, danger: true, action: () => deleteTruthFact(Number(id)) },
+        { label: t("ctx_delete") + ` #${id}`, danger: true, action: () => deleteTruthFact(Number(id), factObj) },
       ]);
     } else if (kind === "kb") {
       showContextMenu(ev.clientX, ev.clientY, [
@@ -2878,9 +2984,12 @@ function renderBlackboardSummary() {
       !f.invalidated_at &&
       (f.predicate === "pin" || String(f.predicate || "").startsWith("live_"))
   ).length;
+  const claimedSub = t("kpi_claimed_sub")
+    .replace("{{contested}}", num(b.contested || 0))
+    .replace("{{consensus}}", num(b.consensus_supported || 0));
   host.replaceChildren(
     kpi(t("kpi_verified"), num(b.verified_true), t("kpi_verified_sub").replace("{{pins}}", num(pinsCount))),
-    kpi(t("kpi_claimed"), num(b.claimed), t("kpi_claimed_sub")),
+    kpi(t("kpi_claimed"), num(b.claimed), claimedSub),
     kpi(t("kpi_stale"), `${num(b.stale)} / ${num(b.superseded)}`, t("kpi_stale_sub")),
     kpi(t("kpi_falsified"), num(b.falsified), t("kpi_falsified_sub")),
     kpi(
@@ -2891,11 +3000,24 @@ function renderBlackboardSummary() {
   );
 }
 
-async function deleteTruthFact(id) {
-  await api(`/v1/truth/${encodeURIComponent(id)}`, { method: "DELETE" });
+async function deleteTruthFact(id, factArg) {
+  const fact = factArg || (state.facts || []).find((f) => Number(f.id) === Number(id)) || null;
+  const needsForce = Boolean(
+    fact && !fact.invalidated_at && fact.truth_status === "VERIFIED_TRUE" && Number(fact.evidence_tier) >= 2
+  );
+  if (needsForce) {
+    const ok = window.confirm(t("confirm_revoke_verified").replace("{{id}}", String(id)));
+    if (!ok) return;
+  }
+  const qs = new URLSearchParams({ actor: "web-ui", reason: "ui_revoke" });
+  if (needsForce) qs.set("force", "true");
+  await api(`/v1/truth/${encodeURIComponent(id)}?${qs.toString()}`, { method: "DELETE" });
   delete state.sigs.truth;
-  toast(`Deleted fact #${id}.`);
+  toast(t("truth_revoked_ok").replace("{{id}}", String(id)));
   await refreshTruth();
+  if (state.selectedFactId === Number(id)) {
+    openTruthDetail(Number(id), true).catch(() => {});
+  }
 }
 
 function formatEvidenceTier(raw) {
@@ -2909,10 +3031,340 @@ function formatEvidenceTier(raw) {
   return "";
 }
 
+function prettyJsonText(val) {
+  if (val === null || val === undefined) return "null";
+  if (typeof val === "string") return val;
+  try {
+    return JSON.stringify(val, null, 2);
+  } catch {
+    return String(val);
+  }
+}
+
+function closeTruthDetail() {
+  state.selectedFactId = null;
+  state.factDetail = null;
+  const panel = $("#truth-detail-panel");
+  if (panel) {
+    panel.hidden = true;
+    panel.replaceChildren();
+  }
+  $$("#truth-table tbody tr").forEach((tr) => tr.classList.remove("selected"));
+}
+
+async function openTruthDetail(factId, quiet) {
+  const panel = $("#truth-detail-panel");
+  if (!panel) return;
+  state.selectedFactId = Number(factId);
+  $$("#truth-table tbody tr").forEach((tr) => {
+    tr.classList.toggle("selected", Number(tr.dataset.ctxId) === state.selectedFactId);
+  });
+  panel.hidden = false;
+  if (!quiet) {
+    panel.replaceChildren(h("div", { class: "muted" }, t("truth_detail_loading")));
+  }
+  const proj = currentProject();
+  const qs = proj ? `?project=${encodeURIComponent(proj)}` : "";
+  try {
+    const detail = await api(`/v1/truth/${encodeURIComponent(factId)}/detail${qs}`);
+    if (state.selectedFactId !== Number(factId)) return;
+    state.factDetail = detail;
+    renderTruthDetail(detail);
+    if (!quiet) {
+      panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  } catch (err) {
+    if (quiet && err && err.status === 404) {
+      closeTruthDetail();
+      return;
+    }
+    if (!quiet) {
+      panel.replaceChildren(
+        h("div", { class: "truth-alert bad" }, err && err.message ? err.message : String(err))
+      );
+    }
+  }
+}
+
+function renderTruthDetail(detail) {
+  const panel = $("#truth-detail-panel");
+  if (!panel || !detail || !detail.fact) return;
+  const f = detail.fact;
+  const displayStatus =
+    f.adjudication_state === "CONTESTED" || f.adjudication_state === "CONSENSUS_SUPPORTED"
+      ? f.adjudication_state
+      : f.truth_status;
+  const tier = formatEvidenceTier(f.evidence_tier) || "T0";
+  const tierTip = t("tier_tip_" + tier);
+  const confPct = `${Math.round(Number(f.confidence || 0) * 100)}%`;
+  const authorParts = [f.author_agent || "—"];
+  if (f.author_model) authorParts.push(f.author_model);
+  if (f.author_family) authorParts.push(`(${f.author_family})`);
+
+  const headerChips = h(
+    "div",
+    { class: "truth-meta-chips" },
+    h("strong", { class: "mono" }, `${t("truth_detail_title")} #${f.id}`),
+    h("span", { class: "status-chip " + displayStatus, title: displayStatus }, statusLabel(displayStatus)),
+    h("span", { class: "tier-badge", title: tierTip }, `${tier} · ${tierTip}`),
+    badge(`${t("truth_detail_confidence")}: ${confPct}`),
+    badge(authorParts.join(" · "), "user"),
+    f.topic_cluster_id != null
+      ? badge(`${t("truth_detail_cluster")} #${f.topic_cluster_id}${detail.topic_label ? ": " + detail.topic_label : ""}`, "assistant")
+      : null
+  );
+  const header = h(
+    "div",
+    { class: "truth-detail-header" },
+    headerChips,
+    h(
+      "div",
+      { class: "row" },
+      h(
+        "button",
+        {
+          type: "button",
+          class: "sm danger",
+          onclick: () => deleteTruthFact(f.id, f).catch(report),
+        },
+        t("ctx_delete")
+      ),
+      h(
+        "button",
+        { type: "button", class: "sm", onclick: () => closeTruthDetail() },
+        t("truth_detail_close")
+      )
+    )
+  );
+
+  const alerts = [];
+  if (f.downgrade_reason) {
+    alerts.push(
+      h(
+        "div",
+        { class: "truth-alert" },
+        h("b", {}, `${t("truth_detail_downgrade_label")}: `),
+        f.downgrade_reason
+      )
+    );
+  }
+  if (f.revoked_by || f.revoked_reason || f.revoked_tag) {
+    const revParts = [];
+    if (f.revoked_tag) revParts.push(f.revoked_tag);
+    if (f.revoked_by) revParts.push(`by=${f.revoked_by}`);
+    if (f.revoked_reason) revParts.push(`reason=${f.revoked_reason}`);
+    alerts.push(
+      h(
+        "div",
+        { class: "truth-alert bad" },
+        h("b", {}, `${t("truth_detail_revoked_label")}: `),
+        revParts.join(" · ")
+      )
+    );
+  }
+
+  const scopeEntries =
+    f.scope_json && typeof f.scope_json === "object" && !Array.isArray(f.scope_json)
+      ? Object.entries(f.scope_json)
+      : [];
+  const deps = Array.isArray(f.depends_on_paths) ? f.depends_on_paths.filter(Boolean) : [];
+  const polarity = f.polarity || "AFFIRMS";
+  const postSection = h(
+    "div",
+    { class: "truth-section" },
+    h("div", { class: "truth-section-title" }, t("truth_detail_postulated")),
+    h(
+      "div",
+      { class: "truth-card-head" },
+      h("span", { class: "polarity-badge " + polarity }, polarity),
+      h("span", { class: "mono muted" }, `${f.subject} · ${f.predicate}`),
+      f.evidence_ref ? h("span", { class: "mono muted" }, `ref=${f.evidence_ref}`) : null
+    ),
+    h("div", { class: "truth-prop-text" }, f.proposition_text || `${f.subject} ${f.predicate}`),
+    scopeEntries.length
+      ? h(
+          "div",
+          { class: "truth-kv-row" },
+          h("span", { class: "truth-kv-label" }, `${t("truth_detail_scope")}:`),
+          ...scopeEntries.map(([k, v]) => h("span", { class: "truth-scope-chip" }, `${k}=${String(v)}`))
+        )
+      : null,
+    f.falsifier_text
+      ? h(
+          "div",
+          { class: "truth-kv-row" },
+          h("span", { class: "truth-kv-label" }, `${t("truth_detail_falsifier")}:`),
+          h("span", {}, f.falsifier_text)
+        )
+      : null,
+    f.crux_cmd
+      ? h(
+          "div",
+          { class: "truth-kv-row" },
+          h("span", { class: "truth-kv-label" }, `${t("truth_detail_crux")}:`),
+          h("span", { class: "mono" }, f.crux_cmd)
+        )
+      : null,
+    deps.length
+      ? h(
+          "div",
+          { class: "truth-kv-row" },
+          h("span", { class: "truth-kv-label" }, `${t("truth_detail_deps")}:`),
+          ...deps.map((p) => h("span", { class: "truth-scope-chip" }, p))
+        )
+      : null,
+    h("div", { class: "truth-kv-label mt-8" }, `${t("truth_detail_empty_value")}:`),
+    h("pre", { class: "truth-excerpt" }, prettyJsonText(f.value_json))
+  );
+
+  const witnesses = Array.isArray(detail.witnesses) ? detail.witnesses : [];
+  const witNodes = witnesses.length
+    ? witnesses.map((w) => {
+        const span =
+          w.span_start_line != null && w.span_end_line != null
+            ? `L${w.span_start_line}-L${w.span_end_line}`
+            : "";
+        const loc = [w.file_path || "", span].filter(Boolean).join(":");
+        const by = [w.asserted_by_agent, w.asserted_by_family].filter(Boolean).join(" / ");
+        return h(
+          "div",
+          { class: "truth-witness-card" },
+          h(
+            "div",
+            { class: "truth-card-head" },
+            badge(w.witness_kind, "assistant"),
+            w.verified_by_rust ? badge(t("truth_detail_verified_rust"), "assistant") : null,
+            badge(`T${w.granted_tier}`),
+            loc ? h("span", { class: "mono" }, loc) : null,
+            w.memory_block_id
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "sm",
+                    onclick: () => openMemory(w.memory_block_id).catch(report),
+                  },
+                  `${t("truth_detail_open_mem")} ${w.memory_block_id}`
+                )
+              : null,
+            w.source_event_id != null ? badge(`event:${w.source_event_id}`) : null,
+            h("span", { class: "muted" }, fmtTime(w.verified_at))
+          ),
+          w.content_sha256
+            ? h("div", { class: "truth-kv-row mono muted" }, `sha256=${w.content_sha256}`)
+            : null,
+          w.entailment_claim
+            ? h(
+                "div",
+                { class: "truth-kv-row" },
+                h("span", { class: "truth-kv-label" }, `${t("truth_detail_entailment")}${by ? " (" + by + ")" : ""}:`),
+                h("span", {}, w.entailment_claim)
+              )
+            : by
+              ? h("div", { class: "truth-kv-row muted" }, `asserted_by=${by}`)
+              : null,
+          w.verified_excerpt ? h("pre", { class: "truth-excerpt" }, w.verified_excerpt) : null
+        );
+      })
+    : [h("div", { class: "hint-box" }, t("truth_detail_no_witnesses"))];
+
+  const witSection = h(
+    "div",
+    { class: "truth-section" },
+    h("div", { class: "truth-section-title" }, `${t("truth_detail_witnesses")} (${witnesses.length})`),
+    ...witNodes
+  );
+
+  const edges = Array.isArray(detail.edges) ? detail.edges : [];
+  const adjs = Array.isArray(detail.adjudications) ? detail.adjudications : [];
+  const graphChildren = [];
+  if (!edges.length && !adjs.length) {
+    graphChildren.push(h("div", { class: "muted" }, t("truth_detail_no_edges")));
+  } else {
+    if (edges.length) {
+      graphChildren.push(h("div", { class: "truth-kv-label" }, `${t("truth_detail_edges")} (${edges.length}):`));
+      for (const e of edges) {
+        const peerMeta = [e.peer_agent, e.peer_model, e.peer_family].filter(Boolean).join(" / ");
+        const arrow = e.direction === "outgoing" ? "→" : "←";
+        graphChildren.push(
+          h(
+            "div",
+            { class: "truth-edge-card" + (e.invalidated_at ? " truth-revoked-row" : "") },
+            h(
+              "div",
+              { class: "truth-card-head" },
+              badge(`${arrow} ${e.edge_kind}`, e.edge_kind === "ATTACKS" ? "tool" : e.edge_kind === "QUALIFIES_SCOPE" ? "user" : "assistant"),
+              badge(e.detector_kind),
+              h("span", { class: "status-chip " + e.peer_state }, statusLabel(e.peer_state)),
+              badge(`T${e.peer_tier}`),
+              e.scope_compatible === false ? badge("disjoint-scope") : null,
+              e.invalidated_at ? badge(t("truth_detail_revoked_badge"), "pruned") : null,
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "link-btn",
+                  onclick: () => openTruthDetail(e.peer_fact_id).catch(report),
+                },
+                `${t("truth_detail_inspect_peer")} #${e.peer_fact_id}`
+              ),
+              peerMeta ? h("span", { class: "muted mono" }, peerMeta) : null
+            ),
+            h("div", { class: "mono muted" }, e.peer_subject),
+            h("div", {}, e.peer_proposition)
+          )
+        );
+      }
+    }
+    if (adjs.length) {
+      graphChildren.push(h("div", { class: "truth-kv-label mt-8" }, `${t("truth_detail_adjudications")} (${adjs.length}):`));
+      for (const a of adjs) {
+        const verdictBadge =
+          a.swap_consistent === true
+            ? badge(t("truth_detail_swap_ok"), "assistant")
+            : a.swap_consistent === false
+              ? badge(t("truth_detail_swap_fail"), "tool")
+              : badge(t("truth_detail_pending"));
+        graphChildren.push(
+          h(
+            "div",
+            { class: "truth-adj-card" },
+            h(
+              "div",
+              { class: "truth-card-head" },
+              h("span", { class: "mono" }, a.dossier_token),
+              verdictBadge,
+              a.judge_model ? badge(`${a.judge_model}${a.judge_family ? " (" + a.judge_family + ")" : ""}`, "user") : null,
+              h("span", { class: "muted" }, fmtTime(a.resolved_at || a.created_at))
+            ),
+            h(
+              "div",
+              { class: "truth-kv-row mono muted" },
+              `candidates=[${(a.candidate_fact_ids || []).join(", ")}] · pass1=${a.pass1_winner_fact_id ?? "—"} · pass2=${a.pass2_winner_fact_id ?? "—"}`
+            ),
+            a.proposed_crux_cmd
+              ? h("div", { class: "truth-kv-row mono" }, `crux: ${a.proposed_crux_cmd}`)
+              : null
+          )
+        );
+      }
+    }
+  }
+  const graphSection = h(
+    "div",
+    { class: "truth-section" },
+    h("div", { class: "truth-section-title" }, t("truth_detail_graph")),
+    ...graphChildren
+  );
+
+  panel.hidden = false;
+  panel.replaceChildren(header, ...alerts, postSection, witSection, graphSection);
+}
+
 function renderTruth() {
   const host = $("#truth-table");
   renderBlackboardSummary();
-  if (unchanged("truth", state.facts)) return;
+  if (unchanged("truth", { facts: state.facts, selectedFactId: state.selectedFactId, lang: state.lang })) return;
   if (!state.facts.length) {
     host.replaceChildren(h("div", { class: "empty" }, t("no_facts")));
     return;
@@ -2935,10 +3387,22 @@ function renderTruth() {
     const tierTip = tier ? t("tier_tip_" + tier) : "";
     const valStr = valueText(fact.value_json);
     const evStr = fact.evidence_ref || fact.evidence_type || "—";
-    return h(
+    const rowCls = [
+      "clickable",
+      state.selectedFactId === fact.id ? "selected" : "",
+      fact.invalidated_at ? "truth-revoked-row" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const row = h(
       "tr",
       {
-        title: fact.evidence_ref ? `Evidence: ${fact.evidence_ref}` : "",
+        class: rowCls,
+        title: fact.downgrade_reason
+          ? `${t("truth_detail_downgrade_label")}: ${fact.downgrade_reason}`
+          : fact.evidence_ref
+            ? `Evidence: ${fact.evidence_ref}`
+            : "",
         "data-ctx-kind": "fact",
         "data-ctx-id": String(fact.id),
         "data-ctx-label": fact.subject,
@@ -2968,12 +3432,20 @@ function renderTruth() {
             type: "button",
             class: "sm danger",
             title: t("ctx_delete"),
-            onclick: () => deleteTruthFact(fact.id).catch(report),
+            onclick: (ev) => {
+              ev.stopPropagation();
+              deleteTruthFact(fact.id, fact).catch(report);
+            },
           },
           "×"
         )
       )
     );
+    row.addEventListener("click", (ev) => {
+      if (ev.target.closest("button")) return;
+      openTruthDetail(fact.id).catch(report);
+    });
+    return row;
   });
   host.replaceChildren(
     table(["status", "subject", "predicate", "value", "agent", "evidence", "created", ""], rows, t("no_facts"), null, "truth")
@@ -2988,6 +3460,7 @@ async function refreshTruth() {
   if (subject) params.set("subject", subject);
   const status = $("#truth-status").value;
   if (status) params.set("status", status);
+  if ($("#truth-include-revoked")?.checked) params.set("include_revoked", "true");
   const bbParams = new URLSearchParams();
   if (project) bbParams.set("project", project);
 
@@ -2998,6 +3471,9 @@ async function refreshTruth() {
   state.facts = data.facts || [];
   state.blackboard = bb;
   renderTruth();
+  if (state.selectedFactId != null) {
+    openTruthDetail(state.selectedFactId, true).catch(() => {});
+  }
 }
 
 async function submitFact(event) {
@@ -3040,6 +3516,7 @@ function selectProject(project) {
   state.project = project;
   state.selectedSession = "";
   state.messages = [];
+  closeTruthDetail();
   state.sigs = {};
   localStorage.setItem("sfoltire.project", state.project);
   renderProjectSelect();
@@ -3260,6 +3737,7 @@ async function resetEntireDb() {
   state.messages = [];
   state.blocks = [];
   state.facts = [];
+  closeTruthDetail();
   state.selectedSession = "";
   state.sigs = {};
   toast("Database reset cleanly to zero.");
@@ -4242,6 +4720,36 @@ async function openConnectModal() {
     `OPENAI_BASE_URL=${baseOrigin}/v1`,
   ].join("\n");
 
+  const cloudSnippet = [
+    "# 1. Gateway environment (.env) — client Authorization headers also pass through in-memory",
+    "SFOLTIRE_UPSTREAMS='{\"openrouter\":{\"base_url\":\"https://openrouter.ai/api/v1\",\"max_ctx\":131072}}'",
+    "SFOLTIRE_UPSTREAM_OPENROUTER_API_KEY=CHANGE_ME",
+    "",
+    "# 2. OpenCode (opencode.json) — route cloud chat traffic through sfoltire",
+    JSON.stringify(
+      {
+        provider: {
+          "sfoltire-openrouter": {
+            npm: "@ai-sdk/openai-compatible",
+            name: "sfoltire → OpenRouter",
+            options: {
+              baseURL: `${baseOrigin}/u/openrouter/v1`,
+              apiKey: "CHANGE_ME",
+            },
+            models: {
+              "anthropic/claude-sonnet-4": { name: "Claude Sonnet 4 (via sfoltire)" },
+            },
+          },
+        },
+      },
+      null,
+      2
+    ),
+    "",
+    `# Project-scoped variant: ${baseOrigin}/p/your-project/u/openrouter/v1`,
+    "# (MCP alone only exposes tools; setting baseURL unlocks ReFold, EpochPolicy, Live Pins, and Sessions logs.)",
+  ].join("\n");
+
   const tabs = [
     {
       id: "mcp",
@@ -4254,6 +4762,12 @@ async function openConnectModal() {
       label: t("connect_tab_http_mcp"),
       note: t("connect_note_http_mcp"),
       json: httpMcpSnippet,
+    },
+    {
+      id: "cloud",
+      label: t("connect_tab_cloud"),
+      note: t("connect_note_cloud"),
+      json: cloudSnippet,
     },
     {
       id: "opencode",
@@ -4550,7 +5064,11 @@ async function refreshVisible() {
 
 function nextPollDelay() {
   const onSystem = $("#tab-system")?.classList.contains("active");
-  return isGatewayBusy() || onSystem ? REFRESH_MS.busy : REFRESH_MS.base;
+  const onTruth = $("#tab-truth")?.classList.contains("active");
+  if (isGatewayBusy() || onSystem || onTruth) {
+    return Math.min(REFRESH_MS.busy || 2000, 2500);
+  }
+  return REFRESH_MS.base;
 }
 
 function scheduleRefresh(delay) {
@@ -4720,6 +5238,7 @@ function wire() {
   $("#clear-search").addEventListener("click", clearSearchView);
   $("#truth-apply-filter").addEventListener("click", () => refreshTruth().catch(report));
   $("#truth-status").addEventListener("change", () => refreshTruth().catch(report));
+  $("#truth-include-revoked")?.addEventListener("change", () => refreshTruth().catch(report));
   ["#truth-subject", "#truth-limit"].forEach((sel) => {
     const el = $(sel);
     if (el) {

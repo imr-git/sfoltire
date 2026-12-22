@@ -381,7 +381,9 @@ pub async fn list_truth_with_options(
                author_agent, author_model, session_id, confidence,
                valid_from, invalidated_at, created_at,
                adjudication_state, evidence_tier, scope_json,
-               topic_cluster_id, proposition_text, polarity
+               topic_cluster_id, proposition_text, polarity,
+               falsifier_text, crux_cmd, author_family,
+               downgrade_reason, revoked_by, revoked_reason
         FROM truth_facts
         WHERE project = $1
           AND ($2::text IS NULL OR subject = $2)

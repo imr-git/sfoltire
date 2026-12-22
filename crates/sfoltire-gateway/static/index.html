@@ -273,12 +273,16 @@
               <option value="SUPERSEDED">SUPERSEDED</option>
             </select>
             <input id="truth-limit" type="number" min="1" max="500" value="100" class="xs-input">
+            <label class="toggle inline" data-i18n-title="truth_include_revoked_tip" title="Show soft-revoked and superseded facts with audit metadata">
+              <input id="truth-include-revoked" type="checkbox"> <span data-i18n="truth_include_revoked">Include revoked</span>
+            </label>
             <button id="truth-apply-filter" type="button" data-i18n="btn_filter">Filter</button>
             <button id="refresh-truth" type="button" title="Reload facts and Blackboard stats" data-i18n="btn_refresh">Refresh</button>
           </div>
         </div>
         <div id="truth-table" class="table-wrap wide-table"><div class="empty">Loading…</div></div>
       </article>
+      <div id="truth-detail-panel" class="panel mt-12" hidden></div>
     </section>
 
     <section id="tab-kbs" class="tab">

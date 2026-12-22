@@ -861,7 +861,9 @@ pub struct ReportFactInput {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TruthAdjudicateInput {
-    #[schemars(description = "Operation: propose | challenge | dossier | verdict | witness")]
+    #[schemars(
+        description = "Operation: dry_run | propose | challenge | dossier | verdict | witness"
+    )]
     pub op: String,
     #[serde(default)]
     pub project: Option<String>,
@@ -888,7 +890,9 @@ pub struct TruthAdjudicateInput {
     #[schemars(description = "For challenge: REFUTES | QUALIFIES_SCOPE | SUPPORTS")]
     pub stance: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Verified mem:<id>[#Lx-Ly] citations (<=6)")]
+    #[schemars(
+        description = "Verified mem:<id>[#Lx-Ly|#json:/ptr[=expected]] or code:<id>[#Lx-Ly] citations (<=6)"
+    )]
     pub citations: Option<Vec<String>>,
     #[serde(default)]
     pub falsifier: Option<String>,
@@ -896,9 +900,14 @@ pub struct TruthAdjudicateInput {
     pub crux_cmd: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "For witness: mem:<id>, code:<id>, file:<path>, event:<id>, or count_exact:<mode>:<pattern>:<expected>"
+        description = "For dry_run/witness: mem:<id>[#Lx-Ly|#json:/ptr[=expected]], code:<id>[#Lx-Ly], file:<path_or_suffix>[#Lx-Ly|#json:/ptr[=expected]], event:<event_id>, or count_exact:<mode>[@<scope>]:<pattern>:<expected>"
     )]
     pub witness_ref: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "For witness: explicit statement of why the verified witness entails the proposition"
+    )]
+    pub entailment_claim: Option<String>,
     #[serde(default, alias = "dossier_id")]
     pub dossier_token: Option<String>,
     #[serde(default)]
@@ -1106,7 +1115,7 @@ pub struct ProjectsOutput {
     pub projects: Vec<ProjectInfo>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Fact {
     pub id: i64,
     pub subject: String,
@@ -1127,6 +1136,8 @@ pub struct Fact {
     pub author_agent: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub author_model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub author_family: String,
     #[serde(skip_serializing_if = "is_one_f32")]
     pub confidence: f32,
     pub valid_from: String,
@@ -1142,6 +1153,16 @@ pub struct Fact {
     pub scope: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic_cluster_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub falsifier_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crux_cmd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downgrade_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_reason: Option<String>,
 }
 
 fn is_zero_i16(v: &i16) -> bool {
@@ -1160,6 +1181,10 @@ pub struct TruthOutput {
     pub history: Vec<Fact>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub contested: Vec<Fact>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scope_qualifications: Vec<Fact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_selection_rule: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1226,6 +1251,7 @@ impl From<TruthFact> for Fact {
             evidence_ref: f.evidence_ref,
             author_agent: f.author_agent,
             author_model: f.author_model,
+            author_family: f.author_family,
             confidence: f.confidence,
             valid_from: f.valid_from.to_rfc3339_opts(SecondsFormat::Secs, true),
             invalidated_at: f
@@ -1240,6 +1266,11 @@ impl From<TruthFact> for Fact {
                 Some(f.scope_json)
             },
             topic_cluster_id: f.topic_cluster_id,
+            falsifier_text: f.falsifier_text,
+            crux_cmd: f.crux_cmd,
+            downgrade_reason: f.downgrade_reason,
+            revoked_by: f.revoked_by,
+            revoked_reason: f.revoked_reason,
         }
     }
 }
@@ -1548,28 +1579,7 @@ impl SfoltireMcp {
                 let contested: Vec<Fact> = filtered
                     .iter()
                     .filter(|f| f.adjudication_state.eq_ignore_ascii_case("CONTESTED"))
-                    .map(|f| Fact {
-                        id: f.id,
-                        subject: f.subject.clone(),
-                        predicate: f.predicate.clone(),
-                        value: f.value.clone(),
-                        truth_status: f.truth_status.clone(),
-                        supersedes_id: f.supersedes_id,
-                        superseded_by: f.superseded_by,
-                        depends_on_paths: f.depends_on_paths.clone(),
-                        evidence_type: f.evidence_type.clone(),
-                        evidence_ref: f.evidence_ref.clone(),
-                        author_agent: f.author_agent.clone(),
-                        author_model: f.author_model.clone(),
-                        confidence: f.confidence,
-                        valid_from: f.valid_from.clone(),
-                        invalidated_at: f.invalidated_at.clone(),
-                        revoked_tag: f.revoked_tag.clone(),
-                        adjudication_state: f.adjudication_state.clone(),
-                        evidence_tier: f.evidence_tier,
-                        scope: f.scope.clone(),
-                        topic_cluster_id: f.topic_cluster_id,
-                    })
+                    .cloned()
                     .collect();
                 return json_result(&TruthOutput {
                     project,
@@ -1578,6 +1588,8 @@ impl SfoltireMcp {
                     stale_fact: None,
                     history: filtered,
                     contested,
+                    scope_qualifications: Vec::new(),
+                    current_selection_rule: None,
                 });
             }
 
@@ -1617,6 +1629,12 @@ impl SfoltireMcp {
                     .filter(matches_status)
                     .map(Fact::from)
                     .collect(),
+                scope_qualifications: answer
+                    .scope_qualifications
+                    .into_iter()
+                    .map(Fact::from)
+                    .collect(),
+                current_selection_rule: answer.current_selection_rule,
             })
         })
         .await
@@ -1663,7 +1681,7 @@ impl SfoltireMcp {
     }
 
     #[tool(
-        description = "Epistemic Truth Ledger v2 adjudication: propose|challenge|dossier|verdict|witness. Never self-verifies without a Rust-verified witness.",
+        description = "Epistemic Truth Ledger v2.1 adjudication: dry_run|propose|challenge|dossier|verdict|witness. Never self-verifies without a Rust-verified witness.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1696,6 +1714,7 @@ impl SfoltireMcp {
                     falsifier: input.falsifier,
                     crux_cmd: input.crux_cmd,
                     witness_ref: input.witness_ref,
+                    entailment_claim: input.entailment_claim,
                     dossier_token: input.dossier_token,
                     pass1_choice: input.pass1_choice,
                     pass2_choice: input.pass2_choice,

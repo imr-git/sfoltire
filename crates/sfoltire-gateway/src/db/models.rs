@@ -253,6 +253,24 @@ pub struct TruthFact {
     #[sqlx(default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polarity: Option<String>,
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub falsifier_text: Option<String>,
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crux_cmd: Option<String>,
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author_family: String,
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downgrade_reason: Option<String>,
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by: Option<String>,
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_reason: Option<String>,
 }
 
 fn default_confidence() -> f32 {
@@ -335,6 +353,10 @@ pub struct TruthAnswer {
     pub history: Vec<TruthFact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contested: Vec<TruthFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_qualifications: Vec<TruthFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_selection_rule: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -353,6 +375,8 @@ pub struct BlackboardStats {
     pub total_facts: i64,
     pub verified_true: i64,
     pub claimed: i64,
+    pub contested: i64,
+    pub consensus_supported: i64,
     pub falsified: i64,
     pub superseded: i64,
     pub stale: i64,

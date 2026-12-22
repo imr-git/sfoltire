@@ -51,7 +51,67 @@ const TRUTH_FACT_COLUMNS: &str = "id, project, subject, predicate, value_json, t
      author_agent, author_model, session_id, confidence, \
      valid_from, invalidated_at, created_at, \
      adjudication_state, evidence_tier, scope_json, \
-     topic_cluster_id, proposition_text, polarity";
+     topic_cluster_id, proposition_text, polarity, \
+     falsifier_text, crux_cmd, author_family, \
+     downgrade_reason, revoked_by, revoked_reason";
+
+const TRUTH_FACT_COLUMNS_F: &str =
+    "f.id, f.project, f.subject, f.predicate, f.value_json, f.truth_status, \
+     f.supersedes_id, f.depends_on_paths, f.evidence_type, f.evidence_ref, \
+     f.author_agent, f.author_model, f.session_id, f.confidence, \
+     f.valid_from, f.invalidated_at, f.created_at, \
+     f.adjudication_state, f.evidence_tier, f.scope_json, \
+     f.topic_cluster_id, f.proposition_text, f.polarity, \
+     f.falsifier_text, f.crux_cmd, f.author_family, \
+     f.downgrade_reason, f.revoked_by, f.revoked_reason";
+
+const WITNESS_COLUMNS: &str = "id, fact_id, witness_kind, granted_tier, source_event_id, \
+     memory_block_id, file_path, span_start_line, span_end_line, \
+     content_sha256, exit_code, verified_by_rust, \
+     entailment_claim, asserted_by_agent, asserted_by_family, \
+     verified_excerpt, verified_at";
+
+const MAX_VERIFIED_EXCERPT_CHARS: usize = 1200;
+const MAX_DRY_RUN_EXCERPT_CHARS: usize = 600;
+const CURRENT_SELECTION_RULE: &str =
+    "highest_active_tier: VERIFIED_TRUE > FALSIFIED > CONSENSUS_SUPPORTED > CLAIMED";
+
+/// Calibrate confidence strictly against the epistemic `EvidenceTier`.
+/// Callers omitting confidence pass the legacy sentinel `1.0`.
+pub fn calibrate_confidence_for_tier(tier: i16, requested: f32) -> f32 {
+    let is_sentinel_default =
+        !requested.is_finite() || requested <= 0.0 || (requested - 1.0).abs() < f32::EPSILON;
+    match tier {
+        0 => {
+            if is_sentinel_default {
+                0.40
+            } else {
+                requested.clamp(0.0, 0.50)
+            }
+        }
+        1 => {
+            if is_sentinel_default {
+                0.75
+            } else {
+                requested.clamp(0.55, 0.80)
+            }
+        }
+        2 => {
+            if is_sentinel_default {
+                0.90
+            } else {
+                requested.clamp(0.70, 0.95)
+            }
+        }
+        _ => {
+            if is_sentinel_default {
+                1.00
+            } else {
+                requested.clamp(0.95, 1.00)
+            }
+        }
+    }
+}
 
 pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, GatewayError> {
     let status = fact.truth_status.to_ascii_uppercase();
@@ -68,15 +128,11 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
         }
         _ => {}
     }
-    let confidence = if fact.confidence.is_finite() && fact.confidence > 0.0 {
-        fact.confidence.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
     let evidence_tier: i16 = match status.as_str() {
         "VERIFIED_TRUE" | "FALSIFIED" => EvidenceTier::HumanAdjudicated.as_i16(),
         _ => EvidenceTier::LlmAssertion.as_i16(),
     };
+    let confidence = calibrate_confidence_for_tier(evidence_tier, fact.confidence);
     let author_family = infer_model_family(&fact.author_model);
     let proposition_text = format!("{} {} = {}", fact.subject, fact.predicate, fact.value_json);
     let trgm_tokens = extract_trgm_tokens(&fact.subject, &fact.predicate, &proposition_text);
@@ -125,6 +181,8 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
             };
             let refreshed_family = infer_model_family(author_model);
             let session_id = fact.session_id.or(existing.session_id);
+            let eff_tier = existing.evidence_tier.max(evidence_tier);
+            let refreshed_confidence = calibrate_confidence_for_tier(eff_tier, fact.confidence);
             let update_sql = format!(
                 "UPDATE truth_facts \
                  SET evidence_type = $2, evidence_ref = $3, \
@@ -144,7 +202,7 @@ pub async fn report_fact(pool: &PgPool, fact: NewFact) -> Result<TruthFact, Gate
                 .bind(author_agent)
                 .bind(author_model)
                 .bind(session_id)
-                .bind(confidence)
+                .bind(refreshed_confidence)
                 .bind(&refreshed_family)
                 .bind(evidence_tier)
                 .fetch_one(&mut *tx)
@@ -403,6 +461,32 @@ pub async fn truth_query_with_options(
         None
     };
 
+    let active_ids: Vec<i64> = rows
+        .iter()
+        .filter(|f| f.invalidated_at.is_none())
+        .map(|f| f.id)
+        .collect();
+    let scope_qualifications = if active_ids.is_empty() {
+        Vec::new()
+    } else {
+        let qual_sql = format!(
+            "SELECT DISTINCT {TRUTH_FACT_COLUMNS_F} \
+             FROM truth_facts f \
+             JOIN truth_edges e ON e.src_fact_id = f.id \
+             WHERE e.project = $1 \
+               AND e.dst_fact_id = ANY($2::bigint[]) \
+               AND e.edge_kind = 'QUALIFIES_SCOPE' \
+               AND e.invalidated_at IS NULL \
+               AND f.invalidated_at IS NULL \
+             ORDER BY f.evidence_tier DESC, f.created_at DESC, f.id DESC"
+        );
+        sqlx::query_as::<_, TruthFact>(&qual_sql)
+            .bind(project)
+            .bind(&active_ids)
+            .fetch_all(pool)
+            .await?
+    };
+
     let history = rows
         .into_iter()
         .filter(|f| Some(f.id) != current.as_ref().map(|c| c.id))
@@ -413,6 +497,8 @@ pub async fn truth_query_with_options(
         stale_fact,
         history,
         contested,
+        scope_qualifications,
+        current_selection_rule: Some(CURRENT_SELECTION_RULE.to_string()),
     })
 }
 
@@ -543,11 +629,11 @@ pub async fn blackboard_stats(
             COUNT(*)::bigint AS total_facts,
             COUNT(*) FILTER (WHERE truth_status = 'VERIFIED_TRUE' AND invalidated_at IS NULL)::bigint AS verified_true,
             COUNT(*) FILTER (WHERE truth_status = 'CLAIMED' AND invalidated_at IS NULL)::bigint AS claimed,
+            COUNT(*) FILTER (WHERE adjudication_state = 'CONTESTED' AND invalidated_at IS NULL)::bigint AS contested,
+            COUNT(*) FILTER (WHERE adjudication_state = 'CONSENSUS_SUPPORTED' AND invalidated_at IS NULL)::bigint AS consensus_supported,
             COUNT(*) FILTER (WHERE truth_status = 'FALSIFIED' AND invalidated_at IS NULL)::bigint AS falsified,
             COUNT(*) FILTER (WHERE truth_status = 'SUPERSEDED')::bigint AS superseded,
-            COUNT(*) FILTER (WHERE truth_status = 'STALE')::bigint AS stale,
-            COUNT(DISTINCT NULLIF(author_agent, ''))::bigint AS distinct_agents,
-            COUNT(DISTINCT NULLIF(author_model, ''))::bigint AS distinct_models
+            COUNT(*) FILTER (WHERE truth_status = 'STALE')::bigint AS stale
         FROM truth_facts
         WHERE project = $1
         "#,
@@ -556,23 +642,83 @@ pub async fn blackboard_stats(
     .fetch_one(pool)
     .await?;
 
+    let distinct_agents = sqlx::query_scalar::<_, i64>(
+        r#"
+        SELECT COUNT(DISTINCT agent)::bigint
+        FROM (
+            SELECT NULLIF(author_agent, '') AS agent FROM truth_facts WHERE project = $1
+            UNION
+            SELECT NULLIF(asserted_by_agent, '') AS agent FROM truth_witnesses WHERE project = $1
+        ) a
+        WHERE agent IS NOT NULL
+        "#,
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await?;
+
+    let distinct_models = sqlx::query_scalar::<_, i64>(
+        r#"
+        SELECT COUNT(DISTINCT model)::bigint
+        FROM (
+            SELECT NULLIF(author_model, '') AS model FROM truth_facts WHERE project = $1
+            UNION
+            SELECT NULLIF(judge_model, '') AS model FROM truth_adjudications WHERE project = $1
+        ) m
+        WHERE model IS NOT NULL
+        "#,
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await?;
+
     let cross_agent_resolutions = sqlx::query_scalar::<_, i64>(
         r#"
-        SELECT COUNT(*)::bigint
-        FROM truth_facts cur
-        WHERE cur.project = $1
-          AND cur.truth_status IN ('VERIFIED_TRUE', 'FALSIFIED')
-          AND cur.author_agent <> ''
-          AND EXISTS (
-              SELECT 1
-              FROM truth_facts prev
-              WHERE prev.project = cur.project
-                AND prev.subject = cur.subject
-                AND prev.predicate = cur.predicate
-                AND prev.id < cur.id
-                AND prev.author_agent <> ''
-                AND prev.author_agent <> cur.author_agent
-          )
+        SELECT COUNT(DISTINCT fact_id)::bigint
+        FROM (
+            SELECT cur.id AS fact_id
+            FROM truth_facts cur
+            WHERE cur.project = $1
+              AND cur.truth_status IN ('VERIFIED_TRUE', 'FALSIFIED')
+              AND cur.author_agent <> ''
+              AND EXISTS (
+                  SELECT 1
+                  FROM truth_facts prev
+                  WHERE prev.project = cur.project
+                    AND prev.id <> cur.id
+                    AND (
+                          (prev.subject = cur.subject AND prev.predicate = cur.predicate AND prev.id < cur.id)
+                       OR (cur.topic_cluster_id IS NOT NULL AND prev.topic_cluster_id = cur.topic_cluster_id)
+                    )
+                    AND prev.author_agent <> ''
+                    AND prev.author_agent <> cur.author_agent
+              )
+            UNION
+            SELECT w.fact_id
+            FROM truth_witnesses w
+            JOIN truth_facts f ON f.id = w.fact_id
+            WHERE w.project = $1
+              AND w.invalidated_at IS NULL
+              AND w.asserted_by_agent <> ''
+              AND w.asserted_by_agent <> f.author_agent
+            UNION
+            SELECT unnest(a.candidate_fact_ids) AS fact_id
+            FROM truth_adjudications a
+            WHERE a.project = $1
+              AND a.swap_consistent IS NOT NULL
+            UNION
+            SELECT e.dst_fact_id AS fact_id
+            FROM truth_edges e
+            JOIN truth_facts src ON src.id = e.src_fact_id
+            JOIN truth_facts dst ON dst.id = e.dst_fact_id
+            WHERE e.project = $1
+              AND e.invalidated_at IS NULL
+              AND e.edge_kind IN ('ATTACKS', 'SUPPORTS', 'QUALIFIES_SCOPE')
+              AND (
+                    (src.author_agent <> '' AND dst.author_agent <> '' AND src.author_agent <> dst.author_agent)
+                 OR (src.author_family <> '' AND dst.author_family <> '' AND src.author_family <> dst.author_family)
+              )
+        ) r
         "#,
     )
     .bind(project)
@@ -604,11 +750,13 @@ pub async fn blackboard_stats(
         total_facts: counts.0,
         verified_true: counts.1,
         claimed: counts.2,
-        falsified: counts.3,
-        superseded: counts.4,
-        stale: counts.5,
-        distinct_agents: counts.6,
-        distinct_models: counts.7,
+        contested: counts.3,
+        consensus_supported: counts.4,
+        falsified: counts.5,
+        superseded: counts.6,
+        stale: counts.7,
+        distinct_agents,
+        distinct_models,
         cross_agent_resolutions,
         authors,
     })
@@ -653,6 +801,22 @@ pub struct WitnessRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     pub verified_by_rust: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entailment_claim: Option<String>,
+    #[serde(default)]
+    pub asserted_by_agent: String,
+    #[serde(default)]
+    pub asserted_by_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_excerpt: Option<String>,
+    pub verified_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WitnessMeta<'a> {
+    pub entailment_claim: Option<&'a str>,
+    pub asserted_by_agent: &'a str,
+    pub asserted_by_family: &'a str,
 }
 
 #[derive(Debug, Clone)]
@@ -663,49 +827,118 @@ pub struct McpReportOutcome {
     pub witness: Option<WitnessRecord>,
 }
 
-/// Parse `mem:<id>` / `code:<id>` with optional `#L<start>` or `#L<start>-L<end>`.
-fn parse_mem_citation(raw: &str) -> Option<(String, Option<i32>, Option<i32>)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WitnessFragment {
+    None,
+    LineSpan(i32, i32),
+    JsonPointer {
+        pointer: String,
+        expected: Option<String>,
+    },
+}
+
+fn parse_witness_fragment(frag: Option<&str>) -> Result<WitnessFragment, String> {
+    let Some(raw) = frag.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(WitnessFragment::None);
+    };
+    if let Some(rest) = raw
+        .strip_prefix("json:")
+        .or_else(|| raw.strip_prefix("JSON:"))
+    {
+        let (ptr_raw, expected) = match rest.split_once('=') {
+            Some((p, exp)) => (p.trim(), Some(exp.trim().to_string())),
+            None => (rest.trim(), None),
+        };
+        if !ptr_raw.starts_with('/') {
+            return Err(format!(
+                "invalid JSON pointer '#{raw}'; expected RFC 6901 pointer starting with '/' (e.g. #json:/path/to/field[=expected])"
+            ));
+        }
+        return Ok(WitnessFragment::JsonPointer {
+            pointer: ptr_raw.to_string(),
+            expected,
+        });
+    }
+    let cleaned = raw.trim_start_matches(['L', 'l']);
+    let parsed = if let Some((a, b)) = cleaned.split_once('-') {
+        let s = a.trim().trim_start_matches(['L', 'l']).parse::<i32>().ok();
+        let e = b.trim().trim_start_matches(['L', 'l']).parse::<i32>().ok();
+        match (s, e) {
+            (Some(start), Some(end)) => Some((start, end)),
+            _ => None,
+        }
+    } else {
+        cleaned.parse::<i32>().ok().map(|s| (s, s))
+    };
+    match parsed {
+        Some((s, e)) if s >= 1 && e >= 1 && s <= e => Ok(WitnessFragment::LineSpan(s, e)),
+        Some((s, e)) => Err(format!(
+            "invalid line span L{s}-L{e}; expected 1 <= start <= end"
+        )),
+        None => Err(format!(
+            "invalid fragment '#{raw}'; expected #L<start>[-L<end>] or #json:/pointer[=expected]"
+        )),
+    }
+}
+
+/// Parse `mem:<id>` / `code:<id>` with optional `#L<start>[-L<end>]` or `#json:/ptr[=expected]`.
+/// Returns `Ok(None)` when `raw` does not start with `mem:` or `code:`.
+fn parse_mem_citation_checked(raw: &str) -> Result<Option<(String, WitnessFragment)>, String> {
     let trimmed = raw.trim();
     if !(trimmed.starts_with("mem:") || trimmed.starts_with("code:")) {
-        return None;
+        return Ok(None);
     }
-    let (id_part, span_part) = match trimmed.split_once('#') {
+    let (id_part, frag_part) = match trimmed.split_once('#') {
         Some((id, sp)) => (id.trim(), Some(sp.trim())),
         None => (trimmed, None),
     };
-    if id_part.len() <= 4 {
-        return None;
+    let prefix_len = if id_part.starts_with("code:") { 5 } else { 4 };
+    if id_part.len() <= prefix_len {
+        return Err(format!(
+            "invalid citation '{trimmed}'; expected non-empty id after mem:/code:"
+        ));
     }
-    let (start, end) = match span_part {
-        None => (None, None),
-        Some(sp) => {
-            let cleaned = sp.trim_start_matches(['L', 'l']);
-            if let Some((a, b)) = cleaned.split_once('-') {
-                let s = a.trim().trim_start_matches(['L', 'l']).parse::<i32>().ok();
-                let e = b.trim().trim_start_matches(['L', 'l']).parse::<i32>().ok();
-                (s, e.or(s))
-            } else {
-                let s = cleaned.parse::<i32>().ok();
-                (s, s)
-            }
-        }
-    };
-    Some((id_part.to_string(), start, end))
+    let frag = parse_witness_fragment(frag_part)?;
+    Ok(Some((id_part.to_string(), frag)))
 }
 
-fn slice_lines_for_span(raw: &str, base_line: i32, start: Option<i32>, end: Option<i32>) -> String {
-    let (Some(s), Some(e)) = (start, end) else {
-        return raw.to_string();
-    };
-    let lo = s.min(e);
-    let hi = s.max(e);
+/// Fail-closed line-span slicer. Never returns the full block when a requested
+/// `#Lx-Ly` span falls outside `[base, base + line_count - 1]`.
+pub fn slice_lines_for_span_checked(
+    raw: &str,
+    base_line: i32,
+    start: Option<i32>,
+    end: Option<i32>,
+) -> Result<(String, i32, i32), String> {
     let base = base_line.max(1);
+    let line_count = raw.lines().count().max(1) as i32;
+    let block_end = base + line_count - 1;
+    let (s, e) = match (start, end) {
+        (None, None) => return Ok((raw.to_string(), base, block_end)),
+        (Some(s), Some(e)) => (s, e),
+        (Some(s), None) => (s, s),
+        (None, Some(_)) => {
+            return Err(format!(
+                "invalid line span: missing start line for block covering L{base}-L{block_end}"
+            ));
+        }
+    };
+    if s < 1 || e < 1 || s > e {
+        return Err(format!(
+            "invalid line span L{s}-L{e}; expected 1 <= start <= end for block covering L{base}-L{block_end}"
+        ));
+    }
+    if s < base || e > block_end {
+        return Err(format!(
+            "requested span L{s}-L{e} is out of bounds for block covering L{base}-L{block_end}"
+        ));
+    }
     let selected: Vec<&str> = raw
         .lines()
         .enumerate()
         .filter_map(|(idx, line)| {
             let abs = base + idx as i32;
-            if abs >= lo && abs <= hi {
+            if abs >= s && abs <= e {
                 Some(line)
             } else {
                 None
@@ -713,10 +946,47 @@ fn slice_lines_for_span(raw: &str, base_line: i32, start: Option<i32>, end: Opti
         })
         .collect();
     if selected.is_empty() {
-        raw.to_string()
-    } else {
-        selected.join("\n")
+        return Err(format!(
+            "requested span L{s}-L{e} is out of bounds for block covering L{base}-L{block_end}"
+        ));
     }
+    Ok((selected.join("\n"), s, e))
+}
+
+fn eval_json_pointer(
+    raw: &str,
+    pointer: &str,
+    expected: Option<&str>,
+) -> Result<(String, String), String> {
+    let doc: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("content is not valid JSON for selector '#json:{pointer}': {e}"))?;
+    let Some(val) = doc.pointer(pointer) else {
+        return Err(format!("JSON pointer '{pointer}' not found in content"));
+    };
+    let canonical = match val {
+        serde_json::Value::String(s) => s.clone(),
+        _ => serde_json::to_string(val).unwrap_or_else(|_| val.to_string()),
+    };
+    if let Some(exp) = expected {
+        let matched = val.as_str().is_some_and(|s| s == exp)
+            || serde_json::to_string(val).ok().as_deref() == Some(exp);
+        if !matched {
+            return Err(format!(
+                "JSON pointer '{pointer}' value mismatch: actual={canonical}, expected={exp}"
+            ));
+        }
+    }
+    let hash_payload = format!("{pointer}={canonical}");
+    let sha = hex::encode(Sha256::digest(hash_payload.as_bytes()));
+    let excerpt =
+        sfoltire_core::truncate_chars(&format!("{pointer} = {canonical}"), 800).to_string();
+    Ok((sha, excerpt))
+}
+
+fn block_line_bounds(raw: &str, base_line: i32) -> (i32, i32) {
+    let base = base_line.max(1);
+    let line_count = raw.lines().count().max(1) as i32;
+    (base, base + line_count - 1)
 }
 
 enum VerifiedProbe {
@@ -726,14 +996,197 @@ enum VerifiedProbe {
         source_event_id: Option<i64>,
         memory_block_id: Option<String>,
         file_path: Option<String>,
+        available_line_range: Option<(i32, i32)>,
         span_start_line: Option<i32>,
         span_end_line: Option<i32>,
         content_sha256: String,
         exit_code: Option<i32>,
+        verified_excerpt: String,
     },
     VerifiedParentFact {
         parent_fact_id: i64,
     },
+}
+
+enum ProbeResult {
+    Verified(VerifiedProbe),
+    NotWitnessSyntax,
+    Failed {
+        reason: String,
+        resolved_block_id: Option<String>,
+        resolved_file_path: Option<String>,
+        available_line_range: Option<(i32, i32)>,
+    },
+}
+
+fn apply_fragment_to_block(
+    found_id: String,
+    path: String,
+    line_start: i32,
+    raw_content: &str,
+    fragment: &WitnessFragment,
+) -> ProbeResult {
+    let (base, block_end) = block_line_bounds(raw_content, line_start);
+    let file_path = if path.is_empty() { None } else { Some(path) };
+    match fragment {
+        WitnessFragment::None => {
+            let sha = hex::encode(Sha256::digest(raw_content.as_bytes()));
+            let excerpt =
+                sfoltire_core::truncate_chars(raw_content, MAX_VERIFIED_EXCERPT_CHARS).to_string();
+            ProbeResult::Verified(VerifiedProbe::Witness {
+                witness_kind: "AST_SPAN_SHA256",
+                granted_tier: EvidenceTier::DeterministicWitness.as_i16(),
+                source_event_id: None,
+                memory_block_id: Some(found_id),
+                file_path,
+                available_line_range: Some((base, block_end)),
+                span_start_line: Some(base),
+                span_end_line: Some(block_end),
+                content_sha256: sha,
+                exit_code: None,
+                verified_excerpt: excerpt,
+            })
+        }
+        WitnessFragment::LineSpan(s, e) => {
+            match slice_lines_for_span_checked(raw_content, line_start, Some(*s), Some(*e)) {
+                Ok((sliced, sel_s, sel_e)) => {
+                    let sha = hex::encode(Sha256::digest(sliced.as_bytes()));
+                    let excerpt =
+                        sfoltire_core::truncate_chars(&sliced, MAX_VERIFIED_EXCERPT_CHARS)
+                            .to_string();
+                    ProbeResult::Verified(VerifiedProbe::Witness {
+                        witness_kind: "AST_SPAN_SHA256",
+                        granted_tier: EvidenceTier::DeterministicWitness.as_i16(),
+                        source_event_id: None,
+                        memory_block_id: Some(found_id),
+                        file_path,
+                        available_line_range: Some((base, block_end)),
+                        span_start_line: Some(sel_s),
+                        span_end_line: Some(sel_e),
+                        content_sha256: sha,
+                        exit_code: None,
+                        verified_excerpt: excerpt,
+                    })
+                }
+                Err(reason) => ProbeResult::Failed {
+                    reason,
+                    resolved_block_id: Some(found_id),
+                    resolved_file_path: file_path,
+                    available_line_range: Some((base, block_end)),
+                },
+            }
+        }
+        WitnessFragment::JsonPointer { pointer, expected } => {
+            match eval_json_pointer(raw_content, pointer, expected.as_deref()) {
+                Ok((sha, excerpt)) => ProbeResult::Verified(VerifiedProbe::Witness {
+                    witness_kind: "AST_SPAN_SHA256",
+                    granted_tier: EvidenceTier::DeterministicWitness.as_i16(),
+                    source_event_id: None,
+                    memory_block_id: Some(found_id),
+                    file_path,
+                    available_line_range: Some((base, block_end)),
+                    span_start_line: Some(base),
+                    span_end_line: Some(block_end),
+                    content_sha256: sha,
+                    exit_code: None,
+                    verified_excerpt: excerpt,
+                }),
+                Err(reason) => ProbeResult::Failed {
+                    reason,
+                    resolved_block_id: Some(found_id),
+                    resolved_file_path: file_path,
+                    available_line_range: Some((base, block_end)),
+                },
+            }
+        }
+    }
+}
+
+async fn resolve_canonical_file_path(
+    pool: &PgPool,
+    project: &str,
+    raw_path: &str,
+) -> Result<Result<String, String>, GatewayError> {
+    let query_norm = sfoltire_core::ast_eviction::normalize_ast_path(raw_path);
+    if query_norm.is_empty() {
+        return Ok(Err(format!("invalid empty file witness path '{raw_path}'")));
+    }
+    let candidates: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT path FROM (
+            SELECT path FROM memory_blocks WHERE project = $1 AND path <> '' AND symbol = ''
+            UNION
+            SELECT path FROM indexed_files WHERE project = $1 AND path <> ''
+        ) p
+        ORDER BY path ASC
+        "#,
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await?;
+
+    let mut by_norm: BTreeMap<String, String> = BTreeMap::new();
+    for cand in candidates {
+        let cand_norm = sfoltire_core::ast_eviction::normalize_ast_path(&cand);
+        if sfoltire_core::refold::ends_with_segments(&cand_norm, &query_norm) {
+            by_norm.entry(cand_norm).or_insert(cand);
+        }
+    }
+
+    match by_norm.len() {
+        0 => Ok(Err(format!(
+            "file witness '{raw_path}' not found in project '{project}'"
+        ))),
+        1 => Ok(Ok(by_norm.into_values().next().expect("single match"))),
+        n => {
+            let sample = by_norm.into_values().take(5).collect::<Vec<_>>().join(", ");
+            Ok(Err(format!(
+                "ambiguous file witness '{raw_path}' matched {n} files: {sample}; specify a longer path suffix"
+            )))
+        }
+    }
+}
+
+fn parse_count_exact_witness(raw: &str) -> Result<(String, Option<String>, String, i64), String> {
+    let Some((mode_and_pat, expected_str)) = raw.rsplit_once(':') else {
+        return Err(
+            "invalid count_exact witness; expected count_exact:<mode>[@<scope>]:<pattern>:<expected_int>"
+                .to_string(),
+        );
+    };
+    let expected_count = expected_str
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| format!("invalid expected integer '{expected_str}' in count_exact witness"))?;
+    let Some((mode_and_scope, pattern)) = mode_and_pat.split_once(':') else {
+        return Err(
+            "invalid count_exact witness; expected count_exact:<mode>[@<scope>]:<pattern>:<expected_int>"
+                .to_string(),
+        );
+    };
+    let (mode, scope) = match mode_and_scope.split_once('@') {
+        Some((m, sc)) => {
+            let sc_trim = sc.trim();
+            if !matches!(
+                sc_trim,
+                "canonical_corpus"
+                    | "session_blocks"
+                    | "ast_symbols"
+                    | "code_edges"
+                    | "indexed_files"
+            ) {
+                return Err(format!(
+                    "invalid count_exact scope '{sc_trim}'; expected canonical_corpus, session_blocks, ast_symbols, code_edges, or indexed_files"
+                ));
+            }
+            (m.trim().to_string(), Some(sc_trim.to_string()))
+        }
+        None => (mode_and_scope.trim().to_string(), None),
+    };
+    if mode.is_empty() {
+        return Err("invalid count_exact witness: mode must not be empty".to_string());
+    }
+    Ok((mode, scope, pattern.to_string(), expected_count))
 }
 
 /// Deterministically verify a witness reference against PostgreSQL state.
@@ -742,14 +1195,26 @@ async fn probe_witness_ref(
     project: &str,
     witness_ref: &str,
     allow_fact_inheritance: bool,
-) -> Result<Option<VerifiedProbe>, GatewayError> {
+) -> Result<ProbeResult, GatewayError> {
     let trimmed = witness_ref.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Ok(ProbeResult::NotWitnessSyntax);
     }
 
-    // 1. AST_SPAN_SHA256 via `mem:<id>[#Lx-Ly]` or `code:<id>[#Lx-Ly]`
-    if let Some((mem_id, span_start, span_end)) = parse_mem_citation(trimmed) {
+    // 1. AST_SPAN_SHA256 via `mem:<id>[#Lx-Ly | #json:/ptr[=expected]]` or `code:<id>[...]`
+    if trimmed.starts_with("mem:") || trimmed.starts_with("code:") {
+        let (mem_id, fragment) = match parse_mem_citation_checked(trimmed) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok(ProbeResult::NotWitnessSyntax),
+            Err(reason) => {
+                return Ok(ProbeResult::Failed {
+                    reason,
+                    resolved_block_id: None,
+                    resolved_file_path: None,
+                    available_line_range: None,
+                });
+            }
+        };
         let row: Option<(String, String, i32, i32, String)> = sqlx::query_as(
             r#"
             SELECT mem_id, path, line_start, line_end, raw_content
@@ -763,113 +1228,228 @@ async fn probe_witness_ref(
         .fetch_optional(pool)
         .await?;
 
-        if let Some((found_id, path, line_start, line_end, raw_content)) = row {
-            let excerpt = slice_lines_for_span(&raw_content, line_start, span_start, span_end);
-            let sha = hex::encode(Sha256::digest(excerpt.as_bytes()));
-            return Ok(Some(VerifiedProbe::Witness {
-                witness_kind: "AST_SPAN_SHA256",
-                granted_tier: EvidenceTier::DeterministicWitness.as_i16(),
-                source_event_id: None,
-                memory_block_id: Some(found_id),
-                file_path: if path.is_empty() { None } else { Some(path) },
-                span_start_line: span_start.or(if line_start > 0 {
-                    Some(line_start)
-                } else {
-                    None
-                }),
-                span_end_line: span_end.or(if line_end > 0 { Some(line_end) } else { None }),
-                content_sha256: sha,
-                exit_code: None,
-            }));
-        }
-        return Ok(None);
+        return match row {
+            Some((found_id, path, line_start, _line_end, raw_content)) => Ok(
+                apply_fragment_to_block(found_id, path, line_start, &raw_content, &fragment),
+            ),
+            None => Ok(ProbeResult::Failed {
+                reason: format!("memory block '{mem_id}' not found in project '{project}'"),
+                resolved_block_id: None,
+                resolved_file_path: None,
+                available_line_range: None,
+            }),
+        };
     }
 
-    // 2. AST_SPAN_SHA256 via `file:<path>`
-    if let Some(file_path) = trimmed
-        .strip_prefix("file:")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let block_row: Option<(String, String, String)> = sqlx::query_as(
+    // 2. AST_SPAN_SHA256 via `file:<path>[#Lx-Ly | #json:/ptr[=expected]]`
+    if let Some(rest) = trimmed.strip_prefix("file:") {
+        let rest = rest.trim();
+        let (raw_path, frag_str) = match rest.split_once('#') {
+            Some((p, f)) => (p.trim(), Some(f.trim())),
+            None => (rest, None),
+        };
+        if raw_path.is_empty() {
+            return Ok(ProbeResult::Failed {
+                reason: "invalid file witness: path must not be empty".to_string(),
+                resolved_block_id: None,
+                resolved_file_path: None,
+                available_line_range: None,
+            });
+        }
+        let fragment = match parse_witness_fragment(frag_str) {
+            Ok(f) => f,
+            Err(reason) => {
+                return Ok(ProbeResult::Failed {
+                    reason,
+                    resolved_block_id: None,
+                    resolved_file_path: None,
+                    available_line_range: None,
+                });
+            }
+        };
+
+        let exact_block: Option<(String, String, i32, String)> = sqlx::query_as(
             r#"
-            SELECT mem_id, path, raw_content
+            SELECT mem_id, path, line_start, raw_content
             FROM memory_blocks
             WHERE project = $1 AND path = $2
-            ORDER BY (symbol = '') DESC, created_at DESC
+            ORDER BY (symbol = '') DESC, (line_start = 1) DESC, created_at DESC
             LIMIT 1
             "#,
         )
         .bind(project)
-        .bind(file_path)
+        .bind(raw_path)
         .fetch_optional(pool)
         .await?;
 
-        if let Some((mem_id, path, raw_content)) = block_row {
-            let sha = hex::encode(Sha256::digest(raw_content.as_bytes()));
-            return Ok(Some(VerifiedProbe::Witness {
-                witness_kind: "AST_SPAN_SHA256",
-                granted_tier: EvidenceTier::DeterministicWitness.as_i16(),
-                source_event_id: None,
-                memory_block_id: Some(mem_id),
-                file_path: Some(path),
-                span_start_line: None,
-                span_end_line: None,
-                content_sha256: sha,
-                exit_code: None,
-            }));
+        if let Some((mem_id, path, line_start, raw_content)) = exact_block {
+            return Ok(apply_fragment_to_block(
+                mem_id,
+                path,
+                line_start,
+                &raw_content,
+                &fragment,
+            ));
         }
 
-        let idx_row: Option<(String, Vec<u8>)> = sqlx::query_as(
-            r#"
-            SELECT path, content_sha256
-            FROM indexed_files
-            WHERE project = $1 AND path = $2
-            LIMIT 1
-            "#,
-        )
-        .bind(project)
-        .bind(file_path)
-        .fetch_optional(pool)
-        .await?;
-
-        if let Some((path, sha_bytes)) = idx_row {
-            return Ok(Some(VerifiedProbe::Witness {
-                witness_kind: "AST_SPAN_SHA256",
-                granted_tier: EvidenceTier::DeterministicWitness.as_i16(),
-                source_event_id: None,
-                memory_block_id: None,
-                file_path: Some(path),
-                span_start_line: None,
-                span_end_line: None,
-                content_sha256: hex::encode(sha_bytes),
-                exit_code: None,
-            }));
-        }
-        return Ok(None);
-    }
-
-    // 3. EXEC_REPO_ORACLE via `event:<event_id>`
-    if let Some(ev_str) = trimmed.strip_prefix("event:").map(str::trim) {
-        if let Ok(event_id) = ev_str.parse::<i64>() {
-            let row: Option<(i64, String, String, String, String, String)> = sqlx::query_as(
+        if matches!(fragment, WitnessFragment::None) {
+            let exact_idx: Option<(String, Vec<u8>)> = sqlx::query_as(
                 r#"
-                SELECT id, event_kind, tool_name, target_ref, error_sig, outcome
-                FROM session_events
-                WHERE project = $1 AND id = $2
+                SELECT path, content_sha256
+                FROM indexed_files
+                WHERE project = $1 AND path = $2
                 LIMIT 1
                 "#,
             )
             .bind(project)
-            .bind(event_id)
+            .bind(raw_path)
             .fetch_optional(pool)
             .await?;
 
-            if let Some((id, event_kind, tool_name, target_ref, error_sig, outcome)) = row {
-                if event_kind != "tool_error" && error_sig.trim().is_empty() {
+            if let Some((path, sha_bytes)) = exact_idx {
+                let excerpt = format!("file:{path} (indexed_files sha256)");
+                return Ok(ProbeResult::Verified(VerifiedProbe::Witness {
+                    witness_kind: "AST_SPAN_SHA256",
+                    granted_tier: EvidenceTier::DeterministicWitness.as_i16(),
+                    source_event_id: None,
+                    memory_block_id: None,
+                    file_path: Some(path),
+                    available_line_range: None,
+                    span_start_line: None,
+                    span_end_line: None,
+                    content_sha256: hex::encode(sha_bytes),
+                    exit_code: None,
+                    verified_excerpt: excerpt,
+                }));
+            }
+        }
+
+        let canonical_path = match resolve_canonical_file_path(pool, project, raw_path).await? {
+            Ok(p) => p,
+            Err(reason) => {
+                return Ok(ProbeResult::Failed {
+                    reason,
+                    resolved_block_id: None,
+                    resolved_file_path: None,
+                    available_line_range: None,
+                });
+            }
+        };
+
+        let block_row: Option<(String, String, i32, String)> = sqlx::query_as(
+            r#"
+            SELECT mem_id, path, line_start, raw_content
+            FROM memory_blocks
+            WHERE project = $1 AND path = $2
+            ORDER BY (symbol = '') DESC, (line_start = 1) DESC, created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(project)
+        .bind(&canonical_path)
+        .fetch_optional(pool)
+        .await?;
+
+        if let Some((mem_id, path, line_start, raw_content)) = block_row {
+            return Ok(apply_fragment_to_block(
+                mem_id,
+                path,
+                line_start,
+                &raw_content,
+                &fragment,
+            ));
+        }
+
+        if matches!(fragment, WitnessFragment::None) {
+            let idx_row: Option<(String, Vec<u8>)> = sqlx::query_as(
+                r#"
+                SELECT path, content_sha256
+                FROM indexed_files
+                WHERE project = $1 AND path = $2
+                LIMIT 1
+                "#,
+            )
+            .bind(project)
+            .bind(&canonical_path)
+            .fetch_optional(pool)
+            .await?;
+
+            if let Some((path, sha_bytes)) = idx_row {
+                let excerpt = format!("file:{path} (indexed_files sha256)");
+                return Ok(ProbeResult::Verified(VerifiedProbe::Witness {
+                    witness_kind: "AST_SPAN_SHA256",
+                    granted_tier: EvidenceTier::DeterministicWitness.as_i16(),
+                    source_event_id: None,
+                    memory_block_id: None,
+                    file_path: Some(path),
+                    available_line_range: None,
+                    span_start_line: None,
+                    span_end_line: None,
+                    content_sha256: hex::encode(sha_bytes),
+                    exit_code: None,
+                    verified_excerpt: excerpt,
+                }));
+            }
+        }
+
+        return Ok(ProbeResult::Failed {
+            reason: format!(
+                "file witness '{canonical_path}' exists in indexed_files but has no raw_content in memory_blocks; use mem:<id> or re-index"
+            ),
+            resolved_block_id: None,
+            resolved_file_path: Some(canonical_path),
+            available_line_range: None,
+        });
+    }
+
+    // 3. EXEC_REPO_ORACLE via `event:<event_id>`
+    if let Some(ev_str) = trimmed.strip_prefix("event:").map(str::trim) {
+        let Ok(event_id) = ev_str.parse::<i64>() else {
+            return Ok(ProbeResult::Failed {
+                reason: format!(
+                    "invalid event witness '{trimmed}'; expected numeric event:<event_id>"
+                ),
+                resolved_block_id: None,
+                resolved_file_path: None,
+                available_line_range: None,
+            });
+        };
+        let row: Option<(i64, String, String, String, String, String)> = sqlx::query_as(
+            r#"
+            SELECT event_id, event_kind, tool_name, target_ref, error_sig, outcome
+            FROM session_events
+            WHERE project = $1 AND event_id = $2
+            LIMIT 1
+            "#,
+        )
+        .bind(project)
+        .bind(event_id)
+        .fetch_optional(pool)
+        .await?;
+
+        return match row {
+            Some((id, event_kind, tool_name, target_ref, error_sig, outcome)) => {
+                if event_kind == "tool_error" || !error_sig.trim().is_empty() {
+                    Ok(ProbeResult::Failed {
+                        reason: format!(
+                            "event:{id} is an error event (kind={event_kind}, error_sig={error_sig}) and cannot serve as a positive witness"
+                        ),
+                        resolved_block_id: None,
+                        resolved_file_path: if target_ref.is_empty() {
+                            None
+                        } else {
+                            Some(target_ref)
+                        },
+                        available_line_range: None,
+                    })
+                } else {
                     let payload = format!("{id}|{event_kind}|{tool_name}|{target_ref}|{outcome}");
                     let sha = hex::encode(Sha256::digest(payload.as_bytes()));
-                    return Ok(Some(VerifiedProbe::Witness {
+                    let excerpt_raw = format!(
+                        "event:{id} kind={event_kind} tool={tool_name} target={target_ref} outcome={outcome}"
+                    );
+                    let excerpt = sfoltire_core::truncate_chars(&excerpt_raw, 600).to_string();
+                    Ok(ProbeResult::Verified(VerifiedProbe::Witness {
                         witness_kind: "EXEC_REPO_ORACLE",
                         granted_tier: EvidenceTier::DeterministicWitness.as_i16(),
                         source_event_id: Some(id),
@@ -879,84 +1459,146 @@ async fn probe_witness_ref(
                         } else {
                             Some(target_ref)
                         },
+                        available_line_range: None,
                         span_start_line: None,
                         span_end_line: None,
                         content_sha256: sha,
                         exit_code: Some(0),
-                    }));
+                        verified_excerpt: excerpt,
+                    }))
                 }
             }
-        }
-        return Ok(None);
+            None => Ok(ProbeResult::Failed {
+                reason: format!(
+                    "event:{event_id} not found in session_events for project '{project}'"
+                ),
+                resolved_block_id: None,
+                resolved_file_path: None,
+                available_line_range: None,
+            }),
+        };
     }
 
-    // 4. QUERY_EXACT via `count_exact:<mode>:<pattern>:<expected_count>`
+    // 4. QUERY_EXACT via `count_exact:<mode>[@<scope>]:<pattern>:<expected_count>`
     if let Some(rest) = trimmed.strip_prefix("count_exact:") {
-        if let Some((mode_and_pat, expected_str)) = rest.rsplit_once(':') {
-            if let (Ok(expected_count), Some((mode, pattern))) = (
-                expected_str.trim().parse::<i64>(),
-                mode_and_pat.split_once(':'),
-            ) {
-                let req = CountExactRequest {
-                    project: Some(project.to_string()),
-                    mode: mode.trim().to_string(),
-                    pattern: Some(pattern.to_string()),
-                    ..CountExactRequest::default()
-                };
-                if let Ok(resp) = execute_count_exact(pool, project, &req).await {
-                    if resp.exact_count == expected_count {
-                        let digest_src =
-                            format!("{}:{}:{}:{}", project, resp.mode, pattern, resp.exact_count);
-                        let sha = hex::encode(Sha256::digest(digest_src.as_bytes()));
-                        return Ok(Some(VerifiedProbe::Witness {
-                            witness_kind: "QUERY_EXACT",
-                            granted_tier: EvidenceTier::DeterministicWitness.as_i16(),
-                            source_event_id: None,
-                            memory_block_id: None,
-                            file_path: None,
-                            span_start_line: None,
-                            span_end_line: None,
-                            content_sha256: sha,
-                            exit_code: Some(0),
-                        }));
-                    }
-                }
+        let (mode, scope, pattern, expected_count) = match parse_count_exact_witness(rest) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                return Ok(ProbeResult::Failed {
+                    reason,
+                    resolved_block_id: None,
+                    resolved_file_path: None,
+                    available_line_range: None,
+                });
             }
-        }
-        return Ok(None);
+        };
+        let req = CountExactRequest {
+            project: Some(project.to_string()),
+            mode,
+            pattern: Some(pattern.clone()),
+            scope,
+            ..CountExactRequest::default()
+        };
+        return match execute_count_exact(pool, project, &req).await {
+            Ok(resp) if resp.exact_count == expected_count => {
+                let digest_src = format!(
+                    "{}:{}:{}:{}:{}",
+                    project, resp.mode, resp.counted_scope, pattern, resp.exact_count
+                );
+                let sha = hex::encode(Sha256::digest(digest_src.as_bytes()));
+                let excerpt = sfoltire_core::truncate_chars(
+                    &format!(
+                        "count_exact mode={} scope={} pattern={} exact_count={}",
+                        resp.mode, resp.counted_scope, pattern, resp.exact_count
+                    ),
+                    MAX_VERIFIED_EXCERPT_CHARS,
+                )
+                .to_string();
+                Ok(ProbeResult::Verified(VerifiedProbe::Witness {
+                    witness_kind: "QUERY_EXACT",
+                    granted_tier: EvidenceTier::DeterministicWitness.as_i16(),
+                    source_event_id: None,
+                    memory_block_id: None,
+                    file_path: None,
+                    available_line_range: None,
+                    span_start_line: None,
+                    span_end_line: None,
+                    content_sha256: sha,
+                    exit_code: Some(0),
+                    verified_excerpt: excerpt,
+                }))
+            }
+            Ok(resp) => Ok(ProbeResult::Failed {
+                reason: format!(
+                    "count_exact mismatch for mode={} scope={} pattern='{}': actual={}, expected={}",
+                    resp.mode, resp.counted_scope, pattern, resp.exact_count, expected_count
+                ),
+                resolved_block_id: None,
+                resolved_file_path: None,
+                available_line_range: None,
+            }),
+            Err(e) => Ok(ProbeResult::Failed {
+                reason: format!("count_exact failed: {e}"),
+                resolved_block_id: None,
+                resolved_file_path: None,
+                available_line_range: None,
+            }),
+        };
     }
 
     // 5. Inherited verified parent fact (`fact:<id>`) for MCP `report_fact`
     // Only non-`pin:*` Tier 3 deterministic witnesses may back a derived fact.
     if allow_fact_inheritance {
         if let Some(fid_str) = trimmed.strip_prefix("fact:").map(str::trim) {
-            if let Ok(parent_id) = fid_str.parse::<i64>() {
-                let exists: bool = sqlx::query_scalar(
-                    r#"
-                    SELECT EXISTS(
-                        SELECT 1 FROM truth_facts
-                        WHERE project = $1 AND id = $2
-                          AND invalidated_at IS NULL
-                          AND truth_status = 'VERIFIED_TRUE'
-                          AND evidence_tier >= 3
-                          AND subject NOT LIKE 'pin:%'
-                    )
-                    "#,
+            let Ok(parent_id) = fid_str.parse::<i64>() else {
+                return Ok(ProbeResult::Failed {
+                    reason: format!("invalid parent fact witness '{trimmed}'; expected fact:<id>"),
+                    resolved_block_id: None,
+                    resolved_file_path: None,
+                    available_line_range: None,
+                });
+            };
+            let exists: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM truth_facts
+                    WHERE project = $1 AND id = $2
+                      AND invalidated_at IS NULL
+                      AND truth_status = 'VERIFIED_TRUE'
+                      AND evidence_tier >= 3
+                      AND subject NOT LIKE 'pin:%'
                 )
-                .bind(project)
-                .bind(parent_id)
-                .fetch_one(pool)
-                .await?;
-                if exists {
-                    return Ok(Some(VerifiedProbe::VerifiedParentFact {
-                        parent_fact_id: parent_id,
-                    }));
-                }
-            }
+                "#,
+            )
+            .bind(project)
+            .bind(parent_id)
+            .fetch_one(pool)
+            .await?;
+            return if exists {
+                Ok(ProbeResult::Verified(VerifiedProbe::VerifiedParentFact {
+                    parent_fact_id: parent_id,
+                }))
+            } else {
+                Ok(ProbeResult::Failed {
+                    reason: format!(
+                        "parent fact:{parent_id} is not an active non-pin Tier 3 VERIFIED_TRUE fact in project '{project}'"
+                    ),
+                    resolved_block_id: None,
+                    resolved_file_path: None,
+                    available_line_range: None,
+                })
+            };
         }
+    } else if trimmed.starts_with("fact:") {
+        return Ok(ProbeResult::Failed {
+            reason: "fact:<id> inheritance is not accepted for op='witness'; attach a direct mem:, code:, file:, event:, or count_exact: witness".to_string(),
+            resolved_block_id: None,
+            resolved_file_path: None,
+            available_line_range: None,
+        });
     }
 
-    Ok(None)
+    Ok(ProbeResult::NotWitnessSyntax)
 }
 
 async fn insert_witness_row(
@@ -964,6 +1606,7 @@ async fn insert_witness_row(
     project: &str,
     fact_id: i64,
     probe: VerifiedProbe,
+    meta: WitnessMeta<'_>,
 ) -> Result<Option<WitnessRecord>, GatewayError> {
     let VerifiedProbe::Witness {
         witness_kind,
@@ -975,37 +1618,55 @@ async fn insert_witness_row(
         span_end_line,
         content_sha256,
         exit_code,
+        verified_excerpt,
+        ..
     } = probe
     else {
         return Ok(None);
     };
 
-    let rec = sqlx::query_as::<_, WitnessRecord>(
-        r#"
-        INSERT INTO truth_witnesses (
-            project, fact_id, witness_kind, granted_tier, source_event_id,
-            memory_block_id, file_path, span_start_line, span_end_line,
-            content_sha256, exit_code, verified_by_rust
+    let clean_entailment = meta
+        .entailment_claim
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| sfoltire_core::truncate_chars(s, MAX_VERIFIED_EXCERPT_CHARS).to_string());
+    let clean_excerpt = if verified_excerpt.is_empty() {
+        None
+    } else {
+        Some(
+            sfoltire_core::truncate_chars(&verified_excerpt, MAX_VERIFIED_EXCERPT_CHARS)
+                .to_string(),
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE)
-        RETURNING id, fact_id, witness_kind, granted_tier, source_event_id,
-                  memory_block_id, file_path, span_start_line, span_end_line,
-                  content_sha256, exit_code, verified_by_rust
-        "#,
-    )
-    .bind(project)
-    .bind(fact_id)
-    .bind(witness_kind)
-    .bind(granted_tier)
-    .bind(source_event_id)
-    .bind(memory_block_id)
-    .bind(file_path)
-    .bind(span_start_line)
-    .bind(span_end_line)
-    .bind(content_sha256)
-    .bind(exit_code)
-    .fetch_one(pool)
-    .await?;
+    };
+
+    let sql = format!(
+        "INSERT INTO truth_witnesses ( \
+            project, fact_id, witness_kind, granted_tier, source_event_id, \
+            memory_block_id, file_path, span_start_line, span_end_line, \
+            content_sha256, exit_code, verified_by_rust, \
+            entailment_claim, asserted_by_agent, asserted_by_family, verified_excerpt \
+         ) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE, $12, $13, $14, $15) \
+         RETURNING {WITNESS_COLUMNS}"
+    );
+    let rec = sqlx::query_as::<_, WitnessRecord>(&sql)
+        .bind(project)
+        .bind(fact_id)
+        .bind(witness_kind)
+        .bind(granted_tier)
+        .bind(source_event_id)
+        .bind(memory_block_id)
+        .bind(file_path)
+        .bind(span_start_line)
+        .bind(span_end_line)
+        .bind(content_sha256)
+        .bind(exit_code)
+        .bind(clean_entailment)
+        .bind(meta.asserted_by_agent.trim())
+        .bind(meta.asserted_by_family.trim())
+        .bind(clean_excerpt)
+        .fetch_one(pool)
+        .await?;
 
     Ok(Some(rec))
 }
@@ -1046,47 +1707,91 @@ pub async fn verify_and_record_witness(
     fact_id: i64,
     witness_ref: &str,
 ) -> Result<WitnessRecord, GatewayError> {
-    let Some(probe) = probe_witness_ref(pool, project, witness_ref, false).await? else {
-        return Err(GatewayError::bad_request(format!(
-            "unverifiable witness_ref '{witness_ref}'; expected an existing mem:<id>[#Lx-Ly], code:<id>, file:<path>, ok event:<id>, or matching count_exact:<mode>:<pattern>:<expected>"
-        )));
+    verify_and_record_witness_with_meta(pool, project, fact_id, witness_ref, WitnessMeta::default())
+        .await
+}
+
+async fn verify_and_record_witness_with_meta(
+    pool: &PgPool,
+    project: &str,
+    fact_id: i64,
+    witness_ref: &str,
+    meta: WitnessMeta<'_>,
+) -> Result<WitnessRecord, GatewayError> {
+    let probe = match probe_witness_ref(pool, project, witness_ref, false).await? {
+        ProbeResult::Verified(p) => p,
+        ProbeResult::Failed { reason, .. } => return Err(GatewayError::bad_request(reason)),
+        ProbeResult::NotWitnessSyntax => {
+            return Err(GatewayError::bad_request(format!(
+                "unverifiable witness_ref '{witness_ref}'; expected mem:<id>[#Lx-Ly|#json:/ptr[=expected]], code:<id>[#Lx-Ly], file:<path>[#Lx-Ly|#json:/ptr[=expected]], ok event:<event_id>, or count_exact:<mode>[@<scope>]:<pattern>:<expected>"
+            )));
+        }
     };
-    insert_witness_row(pool, project, fact_id, probe)
+    insert_witness_row(pool, project, fact_id, probe, meta)
         .await?
         .ok_or_else(|| {
             GatewayError::bad_request("witness_ref did not yield a deterministic witness")
         })
 }
 
+async fn persist_downgraded_claimed(
+    pool: &PgPool,
+    mut fact: NewFact,
+    reason: String,
+) -> Result<McpReportOutcome, GatewayError> {
+    fact.truth_status = "CLAIMED".to_string();
+    fact.confidence = calibrate_confidence_for_tier(0, fact.confidence);
+    let stored = report_fact(pool, fact).await?;
+    let sql = format!(
+        "UPDATE truth_facts SET downgrade_reason = $2 WHERE id = $1 RETURNING {TRUTH_FACT_COLUMNS}"
+    );
+    let updated = sqlx::query_as::<_, TruthFact>(&sql)
+        .bind(stored.id)
+        .bind(&reason)
+        .fetch_one(pool)
+        .await?;
+    Ok(McpReportOutcome {
+        fact: updated,
+        downgraded_to_claimed: true,
+        downgrade_note: Some(reason),
+        witness: None,
+    })
+}
+
 /// Witness-gated MCP wrapper around `report_fact`:
 /// - Unverified `VERIFIED_TRUE` (except `pin:*`) is automatically downgraded to
-///   `CLAIMED` (`evidence_tier = 0`).
+///   `CLAIMED` (`evidence_tier = 0`, `confidence <= 0.50`) with `downgrade_reason` persisted.
 /// - Unverified `FALSIFIED` attempting to overwrite an active `Tier >= 2`
 ///   `VERIFIED_TRUE` is also downgraded to `CLAIMED` so no `Tier 0` LLM can
 ///   defeat a verified witness via MCP.
 pub async fn report_fact_mcp(
     pool: &PgPool,
-    mut fact: NewFact,
+    fact: NewFact,
 ) -> Result<McpReportOutcome, GatewayError> {
     let status = fact.truth_status.trim().to_ascii_uppercase();
     let is_pin = fact.subject.trim().starts_with("pin:");
+    let author_agent = fact.author_agent.clone();
+    let author_family = infer_model_family(&fact.author_model);
 
     if status == "VERIFIED_TRUE" && !is_pin {
-        let probe = probe_witness_ref(pool, &fact.project, &fact.evidence_ref, true).await?;
-        match probe {
-            None => {
-                fact.truth_status = "CLAIMED".to_string();
-                let stored = report_fact(pool, fact).await?;
-                return Ok(McpReportOutcome {
-                    fact: stored,
-                    downgraded_to_claimed: true,
-                    downgrade_note: Some(
-                        "VERIFIED_TRUE requires a Rust-verified witness (mem:<id>, code:<id>, file:<path>, event:<id>, count_exact:..., or verified fact:<id>); downgraded to CLAIMED. Attach a witness via truth_adjudicate(op='witness').".to_string(),
-                    ),
-                    witness: None,
-                });
+        match probe_witness_ref(pool, &fact.project, &fact.evidence_ref, true).await? {
+            ProbeResult::NotWitnessSyntax => {
+                return persist_downgraded_claimed(
+                    pool,
+                    fact,
+                    "VERIFIED_TRUE requires a Rust-verified witness (mem:<id>[#Lx-Ly|#json:/ptr[=expected]], code:<id>[#Lx-Ly], file:<path>[#Lx-Ly|#json:/ptr[=expected]], event:<event_id>, count_exact:<mode>[@<scope>]:<pattern>:<expected>, or verified fact:<id>); downgraded to CLAIMED. Attach a witness via truth_adjudicate(op='witness').".to_string(),
+                )
+                .await;
             }
-            Some(VerifiedProbe::VerifiedParentFact { parent_fact_id }) => {
+            ProbeResult::Failed { reason, .. } => {
+                return persist_downgraded_claimed(
+                    pool,
+                    fact,
+                    format!("witness verification failed: {reason}; downgraded to CLAIMED."),
+                )
+                .await;
+            }
+            ProbeResult::Verified(VerifiedProbe::VerifiedParentFact { parent_fact_id }) => {
                 // Never allow a derived `fact:<id>` claim to supersede an existing
                 // active Tier 2/3 VERIFIED_TRUE fact on the same key.
                 let has_higher_active: bool = sqlx::query_scalar(
@@ -1106,16 +1811,12 @@ pub async fn report_fact_mcp(
                 .fetch_one(pool)
                 .await?;
                 if has_higher_active {
-                    fact.truth_status = "CLAIMED".to_string();
-                    let stored = report_fact(pool, fact).await?;
-                    return Ok(McpReportOutcome {
-                        fact: stored,
-                        downgraded_to_claimed: true,
-                        downgrade_note: Some(
-                            "Cannot supersede an active Tier 2/3 VERIFIED_TRUE fact using only fact:<id> inheritance; attach a direct Rust-verified witness.".to_string(),
-                        ),
-                        witness: None,
-                    });
+                    return persist_downgraded_claimed(
+                        pool,
+                        fact,
+                        "Cannot supersede an active Tier 2/3 VERIFIED_TRUE fact using only fact:<id> inheritance; attach a direct Rust-verified witness.".to_string(),
+                    )
+                    .await;
                 }
                 let stored = report_fact(pool, fact).await?;
                 if stored.id != parent_fact_id {
@@ -1140,13 +1841,27 @@ pub async fn report_fact_mcp(
                     witness: None,
                 });
             }
-            Some(witness_probe) => {
+            ProbeResult::Verified(witness_probe) => {
                 let stored = report_fact(pool, fact).await?;
-                let witness =
-                    insert_witness_row(pool, &stored.project, stored.id, witness_probe).await?;
+                let witness = insert_witness_row(
+                    pool,
+                    &stored.project,
+                    stored.id,
+                    witness_probe,
+                    WitnessMeta {
+                        entailment_claim: None,
+                        asserted_by_agent: &author_agent,
+                        asserted_by_family: &author_family,
+                    },
+                )
+                .await?;
                 append_witness_file_path_dep(pool, stored.id, witness.as_ref()).await?;
                 let updated_sql = format!(
-                    "UPDATE truth_facts SET evidence_tier = GREATEST(evidence_tier, 3) WHERE id = $1 RETURNING {TRUTH_FACT_COLUMNS}"
+                    "UPDATE truth_facts \
+                     SET evidence_tier = GREATEST(evidence_tier, 3), \
+                         confidence = GREATEST(confidence, 0.95) \
+                     WHERE id = $1 \
+                     RETURNING {TRUTH_FACT_COLUMNS}"
                 );
                 let updated = sqlx::query_as::<_, TruthFact>(&updated_sql)
                     .bind(stored.id)
@@ -1163,27 +1878,44 @@ pub async fn report_fact_mcp(
     }
 
     if status == "FALSIFIED" && !is_pin {
-        let probe = probe_witness_ref(pool, &fact.project, &fact.evidence_ref, false).await?;
-        match probe {
-            None => {
-                fact.truth_status = "CLAIMED".to_string();
-                let stored = report_fact(pool, fact).await?;
-                return Ok(McpReportOutcome {
-                    fact: stored,
-                    downgraded_to_claimed: true,
-                    downgrade_note: Some(
-                        "FALSIFIED via MCP requires a Rust-verified witness (mem:<id>, code:<id>, file:<path>, event:<id>, or count_exact:...); downgraded to CLAIMED.".to_string(),
-                    ),
-                    witness: None,
-                });
+        match probe_witness_ref(pool, &fact.project, &fact.evidence_ref, false).await? {
+            ProbeResult::NotWitnessSyntax => {
+                return persist_downgraded_claimed(
+                    pool,
+                    fact,
+                    "FALSIFIED via MCP requires a Rust-verified witness (mem:<id>[#Lx-Ly|#json:/ptr[=expected]], code:<id>[#Lx-Ly], file:<path>[#Lx-Ly|#json:/ptr[=expected]], event:<event_id>, or count_exact:<mode>[@<scope>]:<pattern>:<expected>); downgraded to CLAIMED.".to_string(),
+                )
+                .await;
             }
-            Some(witness_probe) => {
+            ProbeResult::Failed { reason, .. } => {
+                return persist_downgraded_claimed(
+                    pool,
+                    fact,
+                    format!("witness verification failed: {reason}; downgraded to CLAIMED."),
+                )
+                .await;
+            }
+            ProbeResult::Verified(witness_probe) => {
                 let stored = report_fact(pool, fact).await?;
-                let witness =
-                    insert_witness_row(pool, &stored.project, stored.id, witness_probe).await?;
+                let witness = insert_witness_row(
+                    pool,
+                    &stored.project,
+                    stored.id,
+                    witness_probe,
+                    WitnessMeta {
+                        entailment_claim: None,
+                        asserted_by_agent: &author_agent,
+                        asserted_by_family: &author_family,
+                    },
+                )
+                .await?;
                 append_witness_file_path_dep(pool, stored.id, witness.as_ref()).await?;
                 let updated_sql = format!(
-                    "UPDATE truth_facts SET evidence_tier = GREATEST(evidence_tier, 3) WHERE id = $1 RETURNING {TRUTH_FACT_COLUMNS}"
+                    "UPDATE truth_facts \
+                     SET evidence_tier = GREATEST(evidence_tier, 3), \
+                         confidence = GREATEST(confidence, 0.95) \
+                     WHERE id = $1 \
+                     RETURNING {TRUTH_FACT_COLUMNS}"
                 );
                 let updated = sqlx::query_as::<_, TruthFact>(&updated_sql)
                     .bind(stored.id)
@@ -1205,6 +1937,263 @@ pub async fn report_fact_mcp(
         downgraded_to_claimed: false,
         downgrade_note: None,
         witness: None,
+    })
+}
+
+/// Audited bi-temporal soft-revocation for `DELETE /v1/truth/{id}`.
+/// Never physically removes rows; active `VERIFIED_TRUE` (`Tier >= 2`) facts
+/// require `force = true` and return `409 Conflict` otherwise.
+pub async fn revoke_truth_fact_audited(
+    pool: &PgPool,
+    project_opt: Option<&str>,
+    id: i64,
+    actor: &str,
+    reason: &str,
+    force: bool,
+) -> Result<TruthFact, GatewayError> {
+    let actor_clean = {
+        let s = actor.trim();
+        if s.is_empty() {
+            "web-ui"
+        } else {
+            s
+        }
+    };
+    let reason_clean = {
+        let s = reason.trim();
+        if s.is_empty() {
+            "manual_revoke"
+        } else {
+            s
+        }
+    };
+
+    let fetch_sql = format!(
+        "SELECT {TRUTH_FACT_COLUMNS} FROM truth_facts \
+         WHERE id = $1 AND ($2::text IS NULL OR project = $2)"
+    );
+    let existing = sqlx::query_as::<_, TruthFact>(&fetch_sql)
+        .bind(id)
+        .bind(project_opt)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| GatewayError::NotFound(format!("truth fact #{id}")))?;
+
+    if existing.invalidated_at.is_none()
+        && existing.truth_status == "VERIFIED_TRUE"
+        && existing.evidence_tier >= 2
+        && !force
+    {
+        return Err(GatewayError::Conflict(format!(
+            "Refusing to revoke active VERIFIED_TRUE (Tier >= 2) fact #{id} without force=true"
+        )));
+    }
+
+    let mut tx = pool.begin().await?;
+    let update_sql = format!(
+        "UPDATE truth_facts \
+         SET truth_status = 'SUPERSEDED', \
+             adjudication_state = 'SUPERSEDED', \
+             invalidated_at = COALESCE(invalidated_at, NOW()), \
+             revoked_by = $2, \
+             revoked_reason = $3 \
+         WHERE id = $1 \
+         RETURNING {TRUTH_FACT_COLUMNS}"
+    );
+    let updated = sqlx::query_as::<_, TruthFact>(&update_sql)
+        .bind(id)
+        .bind(actor_clean)
+        .bind(reason_clean)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE truth_edges
+        SET invalidated_at = NOW()
+        WHERE (src_fact_id = $1 OR dst_fact_id = $1)
+          AND invalidated_at IS NULL
+        "#,
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    if let Some(cid) = updated.topic_cluster_id {
+        recompute_cluster_adjudication(pool, &updated.project, cid).await?;
+    }
+
+    tracing::info!(
+        fact_id = id,
+        project = %updated.project,
+        actor = actor_clean,
+        reason = reason_clean,
+        force,
+        "audited soft-revocation of truth_fact"
+    );
+
+    Ok(updated)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct TruthEdgeView {
+    pub id: i64,
+    pub direction: String,
+    pub edge_kind: String,
+    pub detector_kind: String,
+    pub detector_score: f32,
+    pub scope_compatible: bool,
+    pub peer_fact_id: i64,
+    pub peer_subject: String,
+    pub peer_proposition: String,
+    pub peer_state: String,
+    pub peer_tier: i16,
+    pub peer_agent: String,
+    pub peer_model: String,
+    pub peer_family: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalidated_at: Option<chrono::DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct AdjudicationSummaryView {
+    pub dossier_token: String,
+    pub candidate_fact_ids: Vec<i64>,
+    pub judge_model: String,
+    pub judge_family: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass1_winner_fact_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass2_winner_fact_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_consistent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposed_crux_cmd: Option<String>,
+    pub created_at: chrono::DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<chrono::DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TruthFactDetail {
+    pub fact: TruthFact,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_label: Option<String>,
+    pub witnesses: Vec<WitnessRecord>,
+    pub edges: Vec<TruthEdgeView>,
+    pub adjudications: Vec<AdjudicationSummaryView>,
+}
+
+/// Load the complete explainability dossier for a single `truth_facts` row.
+pub async fn get_truth_fact_detail(
+    pool: &PgPool,
+    project_opt: Option<&str>,
+    id: i64,
+) -> Result<TruthFactDetail, GatewayError> {
+    let fetch_sql = format!(
+        "SELECT {TRUTH_FACT_COLUMNS} FROM truth_facts \
+         WHERE id = $1 AND ($2::text IS NULL OR project = $2)"
+    );
+    let mut fact = sqlx::query_as::<_, TruthFact>(&fetch_sql)
+        .bind(id)
+        .bind(project_opt)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| GatewayError::NotFound(format!("truth fact #{id}")))?;
+
+    if fact.invalidated_at.is_some() {
+        let mut slice = [fact];
+        annotate_revoked_facts(pool, &mut slice).await?;
+        let [annotated] = slice;
+        fact = annotated;
+    }
+
+    let topic_label = match fact.topic_cluster_id {
+        Some(cid) => {
+            sqlx::query_scalar::<_, String>(
+                "SELECT canonical_label FROM truth_topic_clusters WHERE id = $1",
+            )
+            .bind(cid)
+            .fetch_optional(pool)
+            .await?
+        }
+        None => None,
+    };
+
+    let wit_sql = format!(
+        "SELECT {WITNESS_COLUMNS} FROM truth_witnesses \
+         WHERE project = $1 AND fact_id = $2 \
+         ORDER BY granted_tier DESC, id DESC"
+    );
+    let witnesses = sqlx::query_as::<_, WitnessRecord>(&wit_sql)
+        .bind(&fact.project)
+        .bind(fact.id)
+        .fetch_all(pool)
+        .await?;
+
+    let edges = sqlx::query_as::<_, TruthEdgeView>(
+        r#"
+        SELECT
+            e.id,
+            CASE WHEN e.src_fact_id = $2 THEN 'outgoing' ELSE 'incoming' END AS direction,
+            e.edge_kind,
+            e.detector_kind,
+            e.detector_score,
+            e.scope_compatible,
+            peer.id AS peer_fact_id,
+            peer.subject AS peer_subject,
+            COALESCE(peer.proposition_text, peer.subject || ' ' || peer.predicate || ' = ' || peer.value_json::text) AS peer_proposition,
+            peer.adjudication_state AS peer_state,
+            peer.evidence_tier AS peer_tier,
+            peer.author_agent AS peer_agent,
+            peer.author_model AS peer_model,
+            peer.author_family AS peer_family,
+            e.invalidated_at
+        FROM truth_edges e
+        JOIN truth_facts peer
+          ON peer.id = CASE WHEN e.src_fact_id = $2 THEN e.dst_fact_id ELSE e.src_fact_id END
+        WHERE e.project = $1
+          AND (e.src_fact_id = $2 OR e.dst_fact_id = $2)
+        ORDER BY (e.invalidated_at IS NULL) DESC, e.id DESC
+        "#,
+    )
+    .bind(&fact.project)
+    .bind(fact.id)
+    .fetch_all(pool)
+    .await?;
+
+    let adjudications = sqlx::query_as::<_, AdjudicationSummaryView>(
+        r#"
+        SELECT
+            dossier_token,
+            candidate_fact_ids,
+            judge_model,
+            judge_family,
+            pass1_winner_fact_id,
+            pass2_winner_fact_id,
+            swap_consistent,
+            proposed_crux_cmd,
+            created_at,
+            resolved_at
+        FROM truth_adjudications
+        WHERE project = $1
+          AND $2 = ANY(candidate_fact_ids)
+        ORDER BY id DESC
+        "#,
+    )
+    .bind(&fact.project)
+    .bind(fact.id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(TruthFactDetail {
+        fact,
+        topic_label,
+        witnesses,
+        edges,
+        adjudications,
     })
 }
 
@@ -1630,6 +2619,33 @@ pub async fn recompute_cluster_adjudication(
     Ok(result_map)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WitnessDryRunResult {
+    pub valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub witness_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub witness_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub granted_tier: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_block_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_line_range: Option<(i32, i32)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_line_range: Option<(i32, i32)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excerpt_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validated_citations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TruthAdjudicateRequest {
     pub op: String,
@@ -1661,6 +2677,8 @@ pub struct TruthAdjudicateRequest {
     pub crux_cmd: Option<String>,
     #[serde(default)]
     pub witness_ref: Option<String>,
+    #[serde(default)]
+    pub entailment_claim: Option<String>,
     #[serde(default, alias = "dossier_id")]
     pub dossier_token: Option<String>,
     #[serde(default)]
@@ -1695,6 +2713,10 @@ pub struct TruthAdjudicateResponse {
     pub verdict: Option<DualPassVerdict>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub witness: Option<WitnessRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<WitnessDryRunResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub updated_states: HashMap<i64, String>,
 }
@@ -1713,22 +2735,37 @@ async fn validate_citations(
         if trimmed.is_empty() {
             continue;
         }
-        let Some((mem_id, _, _)) = parse_mem_citation(trimmed) else {
+        let Some((mem_id, fragment)) =
+            parse_mem_citation_checked(trimmed).map_err(GatewayError::bad_request)?
+        else {
             return Err(GatewayError::bad_request(format!(
-                "invalid citation '{trimmed}'; expected mem:<id>[#Lx-Ly] or code:<id>[#Lx-Ly]"
+                "invalid citation '{trimmed}'; expected mem:<id>[#Lx-Ly|#json:/ptr[=expected]] or code:<id>[#Lx-Ly]"
             )));
         };
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM memory_blocks WHERE project = $1 AND mem_id = $2)",
+        let row: Option<(i32, i32, String)> = sqlx::query_as(
+            "SELECT line_start, line_end, raw_content FROM memory_blocks WHERE project = $1 AND mem_id = $2 LIMIT 1",
         )
         .bind(project)
         .bind(&mem_id)
-        .fetch_one(pool)
+        .fetch_optional(pool)
         .await?;
-        if !exists {
+        let Some((line_start, _line_end, raw_content)) = row else {
             return Err(GatewayError::bad_request(format!(
                 "citation '{trimmed}' not found in memory_blocks for project '{project}'"
             )));
+        };
+        match fragment {
+            WitnessFragment::None => {}
+            WitnessFragment::LineSpan(s, e) => {
+                slice_lines_for_span_checked(&raw_content, line_start, Some(s), Some(e)).map_err(
+                    |msg| GatewayError::bad_request(format!("citation '{trimmed}': {msg}")),
+                )?;
+            }
+            WitnessFragment::JsonPointer { pointer, expected } => {
+                eval_json_pointer(&raw_content, &pointer, expected.as_deref()).map_err(|msg| {
+                    GatewayError::bad_request(format!("citation '{trimmed}': {msg}"))
+                })?;
+            }
         }
         validated.push(trimmed.to_string());
     }
@@ -1746,7 +2783,7 @@ async fn load_verified_quotes_for_fact(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let Some((mem_id, start, end)) = parse_mem_citation(raw) else {
+        let Ok(Some((mem_id, fragment))) = parse_mem_citation_checked(raw) else {
             continue;
         };
         let row: Option<(String, String, i32, String)> = sqlx::query_as(
@@ -1757,8 +2794,29 @@ async fn load_verified_quotes_for_fact(
         .fetch_optional(pool)
         .await?;
         if let Some((path, source_kind, line_start, raw_content)) = row {
-            let excerpt = slice_lines_for_span(&raw_content, line_start, start, end);
-            let sha256 = hex::encode(Sha256::digest(excerpt.as_bytes()));
+            let (excerpt, sha256) = match fragment {
+                WitnessFragment::None => {
+                    let sha = hex::encode(Sha256::digest(raw_content.as_bytes()));
+                    (raw_content, sha)
+                }
+                WitnessFragment::LineSpan(s, e) => {
+                    let Ok((sliced, _, _)) =
+                        slice_lines_for_span_checked(&raw_content, line_start, Some(s), Some(e))
+                    else {
+                        continue;
+                    };
+                    let sha = hex::encode(Sha256::digest(sliced.as_bytes()));
+                    (sliced, sha)
+                }
+                WitnessFragment::JsonPointer { pointer, expected } => {
+                    let Ok((sha, exc)) =
+                        eval_json_pointer(&raw_content, &pointer, expected.as_deref())
+                    else {
+                        continue;
+                    };
+                    (exc, sha)
+                }
+            };
             quotes.push(VerifiedQuoteInput {
                 citation_ref: raw.to_string(),
                 path: if path.is_empty() { None } else { Some(path) },
@@ -1804,8 +2862,8 @@ fn derive_subject_and_predicate(
     (subj, pred)
 }
 
-/// Execute one of the 5 Truth Ledger v2 adjudication operations:
-/// `propose`, `challenge`, `dossier`, `verdict`, `witness`.
+/// Execute one of the Truth Ledger v2.1 adjudication operations:
+/// `dry_run`, `propose`, `challenge`, `dossier`, `verdict`, `witness`.
 pub async fn truth_adjudicate(
     pool: &PgPool,
     embed: Option<&EmbedClient>,
@@ -1814,16 +2872,170 @@ pub async fn truth_adjudicate(
 ) -> Result<TruthAdjudicateResponse, GatewayError> {
     let op = req.op.trim().to_ascii_lowercase();
     match op.as_str() {
+        "dry_run" => adjudicate_dry_run(pool, project, req).await,
         "propose" => adjudicate_propose(pool, embed, project, req).await,
         "challenge" => adjudicate_challenge(pool, embed, project, req).await,
         "dossier" => adjudicate_dossier(pool, project, req).await,
         "verdict" => adjudicate_verdict(pool, project, req).await,
         "witness" => adjudicate_witness(pool, project, req).await,
         _ => Err(GatewayError::bad_request(format!(
-            "invalid truth_adjudicate op '{}'; expected one of: propose, challenge, dossier, verdict, witness",
+            "invalid truth_adjudicate op '{}'; expected one of: dry_run, propose, challenge, dossier, verdict, witness",
             req.op
         ))),
     }
+}
+
+/// Zero-write witness & citation preflight for LLMs (`op = "dry_run"`).
+/// Always returns HTTP 200 / non-error payload with `valid: false` and an
+/// actionable `error` message when validation fails.
+async fn adjudicate_dry_run(
+    pool: &PgPool,
+    project: &str,
+    req: TruthAdjudicateRequest,
+) -> Result<TruthAdjudicateResponse, GatewayError> {
+    let witness_ref = req
+        .witness_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let citations = req.citations.as_deref().unwrap_or(&[]);
+
+    if witness_ref.is_none() && citations.is_empty() {
+        return Ok(TruthAdjudicateResponse {
+            op: "dry_run".to_string(),
+            project: project.to_string(),
+            fact: None,
+            target_fact: None,
+            topic_cluster_id: None,
+            cluster_neighbors: Vec::new(),
+            blind_dossier: None,
+            verdict: None,
+            witness: None,
+            dry_run: Some(WitnessDryRunResult {
+                valid: false,
+                witness_ref: None,
+                witness_kind: None,
+                granted_tier: None,
+                resolved_block_id: None,
+                resolved_file_path: None,
+                available_line_range: None,
+                selected_line_range: None,
+                excerpt_preview: None,
+                content_sha256: None,
+                validated_citations: Vec::new(),
+                error: Some("op='dry_run' requires `witness_ref` and/or `citations`".to_string()),
+            }),
+            note: None,
+            updated_states: HashMap::new(),
+        });
+    }
+
+    let mut result = WitnessDryRunResult {
+        valid: true,
+        witness_ref: witness_ref.map(str::to_string),
+        witness_kind: None,
+        granted_tier: None,
+        resolved_block_id: None,
+        resolved_file_path: None,
+        available_line_range: None,
+        selected_line_range: None,
+        excerpt_preview: None,
+        content_sha256: None,
+        validated_citations: Vec::new(),
+        error: None,
+    };
+
+    let mut errors = Vec::new();
+
+    if let Some(wref) = witness_ref {
+        match probe_witness_ref(pool, project, wref, false).await? {
+            ProbeResult::Verified(VerifiedProbe::Witness {
+                witness_kind,
+                granted_tier,
+                memory_block_id,
+                file_path,
+                available_line_range,
+                span_start_line,
+                span_end_line,
+                content_sha256,
+                verified_excerpt,
+                ..
+            }) => {
+                result.witness_kind = Some(witness_kind.to_string());
+                result.granted_tier = Some(granted_tier);
+                result.resolved_block_id = memory_block_id;
+                result.resolved_file_path = file_path;
+                result.available_line_range = available_line_range;
+                result.selected_line_range = span_start_line.zip(span_end_line);
+                result.excerpt_preview = Some(
+                    sfoltire_core::truncate_chars(&verified_excerpt, MAX_DRY_RUN_EXCERPT_CHARS)
+                        .to_string(),
+                );
+                result.content_sha256 = Some(content_sha256);
+            }
+            ProbeResult::Verified(VerifiedProbe::VerifiedParentFact { parent_fact_id }) => {
+                result.witness_kind = Some("DERIVED_FACT".to_string());
+                result.granted_tier = Some(EvidenceTier::DeterministicWitness.as_i16());
+                result.excerpt_preview = Some(format!("fact:{parent_fact_id}"));
+            }
+            ProbeResult::Failed {
+                reason,
+                resolved_block_id,
+                resolved_file_path,
+                available_line_range,
+            } => {
+                result.valid = false;
+                result.resolved_block_id = resolved_block_id;
+                result.resolved_file_path = resolved_file_path;
+                result.available_line_range = available_line_range;
+                errors.push(reason);
+            }
+            ProbeResult::NotWitnessSyntax => {
+                result.valid = false;
+                errors.push(format!(
+                    "unrecognized witness_ref '{wref}'; expected mem:<id>[#Lx-Ly|#json:/ptr[=expected]], code:<id>[#Lx-Ly], file:<path>[#Lx-Ly|#json:/ptr[=expected]], ok event:<event_id>, or count_exact:<mode>[@<scope>]:<pattern>:<expected>"
+                ));
+            }
+        }
+    }
+
+    if citations.len() > 6 {
+        result.valid = false;
+        errors.push("at most 6 citations are allowed".to_string());
+    } else {
+        for raw in citations {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match validate_citations(pool, project, &[trimmed.to_string()]).await {
+                Ok(mut ok) => result.validated_citations.append(&mut ok),
+                Err(e) => {
+                    result.valid = false;
+                    errors.push(e.to_string());
+                }
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        result.error = Some(errors.join(" | "));
+    }
+
+    Ok(TruthAdjudicateResponse {
+        op: "dry_run".to_string(),
+        project: project.to_string(),
+        fact: None,
+        target_fact: None,
+        topic_cluster_id: None,
+        cluster_neighbors: Vec::new(),
+        blind_dossier: None,
+        verdict: None,
+        witness: None,
+        dry_run: Some(result),
+        note: None,
+        updated_states: HashMap::new(),
+    })
 }
 
 async fn adjudicate_propose(
@@ -1899,12 +3111,12 @@ async fn adjudicate_propose(
     let insert_sql = format!(
         "INSERT INTO truth_facts ( \
             project, subject, predicate, predicate_base, proposition_text, value_json, \
-            truth_status, adjudication_state, evidence_tier, polarity, scope_json, \
+            truth_status, adjudication_state, evidence_tier, confidence, polarity, scope_json, \
             topic_cluster_id, falsifier_text, crux_cmd, depends_on_paths, \
             evidence_type, evidence_ref, author_agent, author_model, author_family, \
             embedding, negation_embedding, trgm_tokens \
          ) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'CLAIMED', 'CLAIMED', 0, $7, $8, $9, $10, $11, $12, 'mcp', $13, $14, $15, $16, $17, $18, $19) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'CLAIMED', 'CLAIMED', 0, 0.40, $7, $8, $9, $10, $11, $12, 'mcp', $13, $14, $15, $16, $17, $18, $19) \
          RETURNING {TRUTH_FACT_COLUMNS}"
     );
     let inserted = sqlx::query_as::<_, TruthFact>(&insert_sql)
@@ -2062,6 +3274,8 @@ async fn adjudicate_propose(
         blind_dossier: None,
         verdict: None,
         witness: None,
+        dry_run: None,
+        note: None,
         updated_states: state_map
             .into_iter()
             .map(|(k, v)| (k, v.as_str().to_string()))
@@ -2187,12 +3401,12 @@ async fn adjudicate_challenge(
     let insert_sql = format!(
         "INSERT INTO truth_facts ( \
             project, subject, predicate, predicate_base, proposition_text, value_json, \
-            truth_status, adjudication_state, evidence_tier, polarity, scope_json, \
+            truth_status, adjudication_state, evidence_tier, confidence, polarity, scope_json, \
             topic_cluster_id, falsifier_text, crux_cmd, depends_on_paths, \
             evidence_type, evidence_ref, author_agent, author_model, author_family, \
             embedding, negation_embedding, trgm_tokens \
          ) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'CLAIMED', 'CLAIMED', 0, $7, $8, $9, $10, $11, $12, 'mcp', $13, $14, $15, $16, $17, $18, $19) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'CLAIMED', 'CLAIMED', 0, 0.40, $7, $8, $9, $10, $11, $12, 'mcp', $13, $14, $15, $16, $17, $18, $19) \
          RETURNING {TRUTH_FACT_COLUMNS}"
     );
     let inserted = sqlx::query_as::<_, TruthFact>(&insert_sql)
@@ -2218,6 +3432,7 @@ async fn adjudicate_challenge(
         .fetch_one(pool)
         .await?;
 
+    let mut note: Option<String> = None;
     match stance.as_str() {
         "QUALIFIES_SCOPE" => {
             insert_truth_edge(
@@ -2233,6 +3448,9 @@ async fn adjudicate_challenge(
                 },
             )
             .await?;
+            note = Some(
+                "QUALIFIES_SCOPE recorded: narrows conditional ATMS scope of target fact without contesting its truth value inside its original scope. Use stance='REFUTES' if you intend to contest/attack the target fact.".to_string(),
+            );
         }
         "SUPPORTS" => {
             insert_truth_edge(
@@ -2291,6 +3509,9 @@ async fn adjudicate_challenge(
                     },
                 )
                 .await?;
+                note = Some(
+                    "Scopes are disjoint, so REFUTES was recorded as QUALIFIES_SCOPE without contesting the target inside its original scope.".to_string(),
+                );
             }
         }
         _ => {}
@@ -2312,6 +3533,8 @@ async fn adjudicate_challenge(
         blind_dossier: None,
         verdict: None,
         witness: None,
+        dry_run: None,
+        note,
         updated_states: state_map
             .into_iter()
             .map(|(k, v)| (k, v.as_str().to_string()))
@@ -2489,6 +3712,8 @@ async fn adjudicate_dossier(
         blind_dossier: Some(built.dossier),
         verdict: None,
         witness: None,
+        dry_run: None,
+        note: None,
         updated_states: HashMap::new(),
     })
 }
@@ -2631,7 +3856,10 @@ async fn adjudicate_verdict(
     let updated_states = if let DualPassVerdict::ConsensusWinner { winner_fact_id, .. } = &verdict {
         // Promote only up to Tier 1 (`BlindCrossFamilyConsensus`), never overriding Tier 2/3.
         sqlx::query(
-            "UPDATE truth_facts SET evidence_tier = GREATEST(evidence_tier, 1) WHERE id = $1 AND project = $2",
+            "UPDATE truth_facts \
+             SET confidence = CASE WHEN evidence_tier < 1 THEN 0.75 ELSE confidence END, \
+                 evidence_tier = GREATEST(evidence_tier, 1) \
+             WHERE id = $1 AND project = $2",
         )
         .bind(*winner_fact_id)
         .bind(project)
@@ -2658,6 +3886,8 @@ async fn adjudicate_verdict(
         blind_dossier: None,
         verdict: Some(verdict),
         witness: None,
+        dry_run: None,
+        note: None,
         updated_states,
     })
 }
@@ -2681,13 +3911,31 @@ async fn adjudicate_witness(
         .await?
         .ok_or_else(|| GatewayError::NotFound(format!("truth fact #{fact_id}")))?;
 
-    let witness = verify_and_record_witness(pool, project, fact_id, witness_ref).await?;
+    let asserted_by_agent = req.author_agent.as_deref().unwrap_or("");
+    let asserted_by_family = req
+        .author_model
+        .as_deref()
+        .map(infer_model_family)
+        .unwrap_or_default();
+    let witness = verify_and_record_witness_with_meta(
+        pool,
+        project,
+        fact_id,
+        witness_ref,
+        WitnessMeta {
+            entailment_claim: req.entailment_claim.as_deref(),
+            asserted_by_agent,
+            asserted_by_family: &asserted_by_family,
+        },
+    )
+    .await?;
     append_witness_file_path_dep(pool, fact_id, Some(&witness)).await?;
 
     sqlx::query(
         r#"
         UPDATE truth_facts
-        SET evidence_tier = GREATEST(evidence_tier, 3),
+        SET confidence = CASE WHEN evidence_tier < 3 THEN 1.00 ELSE LEAST(GREATEST(confidence, 0.95), 1.00) END,
+            evidence_tier = GREATEST(evidence_tier, 3),
             evidence_ref = CASE WHEN evidence_ref = '' THEN $2 ELSE evidence_ref END
         WHERE id = $1
         "#,
@@ -2769,6 +4017,8 @@ async fn adjudicate_witness(
         blind_dossier: None,
         verdict: None,
         witness: Some(witness),
+        dry_run: None,
+        note: None,
         updated_states,
     })
 }

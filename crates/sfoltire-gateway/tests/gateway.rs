@@ -3496,14 +3496,28 @@ async fn graph_endpoint_non_prose_and_delete_truth(pool: PgPool) {
     let fact_json: serde_json::Value = fact_resp.json().await.unwrap();
     let fact_id = fact_json["id"].as_i64().unwrap();
 
-    let del_resp = http
+    let del_refused = http
         .delete(format!("{base}/v1/truth/{fact_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_refused.status(), 409);
+
+    let del_resp = http
+        .delete(format!(
+            "{base}/v1/truth/{fact_id}?force=true&actor=test-suite&reason=graph_smoke_cleanup"
+        ))
         .send()
         .await
         .unwrap();
     assert_eq!(del_resp.status(), 200);
     let del_json: serde_json::Value = del_resp.json().await.unwrap();
-    assert_eq!(del_json["deleted"].as_bool(), Some(true));
+    assert_eq!(del_json["revoked"].as_bool(), Some(true));
+    assert_eq!(del_json["revoked_by"].as_str(), Some("test-suite"));
+    assert_eq!(
+        del_json["revoked_reason"].as_str(),
+        Some("graph_smoke_cleanup")
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -12010,9 +12024,19 @@ async fn truth_v2_b8_4_fk_integrity_and_cleanup_cascades(pool: PgPool) {
         .await
         .unwrap();
 
-    // 1. DELETE /v1/truth/{id} must succeed cleanly without FK 23503
-    let del_resp = http
+    // 1. DELETE /v1/truth/{id} enforces force=true on active Tier >= 2 VERIFIED_TRUE
+    //    and soft-revokes cleanly without FK 23503.
+    let del_refused = http
         .delete(format!("http://{addr}/v1/truth/{f1_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_refused.status(), 409);
+
+    let del_resp = http
+        .delete(format!(
+            "http://{addr}/v1/truth/{f1_id}?force=true&actor=test-fk&reason=cleanup"
+        ))
         .send()
         .await
         .unwrap();
@@ -13910,4 +13934,582 @@ async fn post_compaction_eoq_gate_protects_codemode_cot_and_pins_rereads(pool: P
         tail_after_reread.contains("[sfoltire_reread: truth.rs stays pinned inline"),
         "expected loop-breaking sfoltire_reread notice in tail.step, got: {tail_after_reread}"
     );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn truth_v2_1_fail_closed_spans_dry_run_json_ptr_and_event_witness(pool: PgPool) {
+    let proj = "truth-v21-witness";
+    sqlx::query("INSERT INTO projects (project, title) VALUES ($1, $1) ON CONFLICT DO NOTHING")
+        .bind(proj)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Seed a 4-line code block (L10..L13), a JSON block with unique suffix path,
+    // two ambiguous `dup.rs` files, and a session block + non-error/error session events.
+    let code_text = "line ten\nline eleven\nline twelve\nline thirteen";
+    let json_text =
+        r#"{"test4_needle_v1":{"data":{"peak_prompt_tokens":130687,"mode":"directo","ok":true}}}"#;
+    let sess_text = "unique_sess_needle alpha\nunique_sess_needle beta";
+    let sess = store::create_session(&pool, proj, "qwen4").await.unwrap();
+
+    store::upsert_memory_blocks(
+        &pool,
+        &[
+            NewMemoryBlock {
+                mem_id: "mem:v21_span".to_string(),
+                project: proj.to_string(),
+                session_id: None,
+                source_kind: "read".to_string(),
+                path: "crates/demo/src/span.rs".to_string(),
+                symbol: String::new(),
+                line_start: 10,
+                line_end: 13,
+                raw_content: code_text.to_string(),
+                folded_summary: "span block".to_string(),
+                content_sha256: hex::decode(FoldedBlock::content_hash(code_text)).unwrap(),
+                embedding: None,
+                priority: 1.0,
+            },
+            NewMemoryBlock {
+                mem_id: "mem:v21_json".to_string(),
+                project: proj.to_string(),
+                session_id: None,
+                source_kind: "prose".to_string(),
+                path: "reports/bench/unique_summary_v21.json".to_string(),
+                symbol: String::new(),
+                line_start: 1,
+                line_end: 1,
+                raw_content: json_text.to_string(),
+                folded_summary: "bench json".to_string(),
+                content_sha256: hex::decode(FoldedBlock::content_hash(json_text)).unwrap(),
+                embedding: None,
+                priority: 1.0,
+            },
+            NewMemoryBlock {
+                mem_id: "mem:v21_dup_a".to_string(),
+                project: proj.to_string(),
+                session_id: None,
+                source_kind: "read".to_string(),
+                path: "crates/a/dup.rs".to_string(),
+                symbol: String::new(),
+                line_start: 1,
+                line_end: 1,
+                raw_content: "fn a() {}".to_string(),
+                folded_summary: "dup a".to_string(),
+                content_sha256: hex::decode(FoldedBlock::content_hash("fn a() {}")).unwrap(),
+                embedding: None,
+                priority: 1.0,
+            },
+            NewMemoryBlock {
+                mem_id: "mem:v21_dup_b".to_string(),
+                project: proj.to_string(),
+                session_id: None,
+                source_kind: "read".to_string(),
+                path: "crates/b/dup.rs".to_string(),
+                symbol: String::new(),
+                line_start: 1,
+                line_end: 1,
+                raw_content: "fn b() {}".to_string(),
+                folded_summary: "dup b".to_string(),
+                content_sha256: hex::decode(FoldedBlock::content_hash("fn b() {}")).unwrap(),
+                embedding: None,
+                priority: 1.0,
+            },
+            NewMemoryBlock {
+                mem_id: "mem:v21_sess".to_string(),
+                project: proj.to_string(),
+                session_id: Some(sess.id),
+                source_kind: "bash".to_string(),
+                path: String::new(),
+                symbol: String::new(),
+                line_start: 1,
+                line_end: 2,
+                raw_content: sess_text.to_string(),
+                folded_summary: "sess bash".to_string(),
+                content_sha256: hex::decode(FoldedBlock::content_hash(sess_text)).unwrap(),
+                embedding: None,
+                priority: 1.0,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let ok_ev_id = sfoltire_gateway::db::session_events::record_event(
+        &pool,
+        &sfoltire_gateway::db::session_events::NewSessionEvent {
+            project: proj,
+            session_id: Some(sess.id),
+            turn_idx: Some(1),
+            block_id: "mem:v21_span",
+            event_kind: "tool_call",
+            tool_name: "cargo_test",
+            target_ref: "crates/demo/src/span.rs",
+            error_sig: "",
+            outcome: "passed",
+        },
+    )
+    .await
+    .unwrap();
+    let err_ev_id = sfoltire_gateway::db::session_events::record_event(
+        &pool,
+        &sfoltire_gateway::db::session_events::NewSessionEvent {
+            project: proj,
+            session_id: Some(sess.id),
+            turn_idx: Some(2),
+            block_id: "mem:v21_span",
+            event_kind: "tool_error",
+            tool_name: "cargo_test",
+            target_ref: "crates/demo/src/span.rs",
+            error_sig: "E0425",
+            outcome: "failed",
+        },
+    )
+    .await
+    .unwrap();
+
+    let cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+    let http = reqwest::Client::new();
+    let mcp_url = format!("http://{addr}/p/{proj}/mcp");
+
+    // 1. Out-of-bounds span in `dry_run` returns valid=false + available_line_range with 0 DB writes
+    let bad_dry = call_mcp_tool(
+        &http,
+        &mcp_url,
+        1,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "dry_run",
+            "witness_ref": "mem:v21_span#L900-L950"
+        }),
+    )
+    .await;
+    assert_eq!(bad_dry["dry_run"]["valid"], false);
+    assert_eq!(
+        bad_dry["dry_run"]["available_line_range"],
+        serde_json::json!([10, 13])
+    );
+    assert!(bad_dry["dry_run"]["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("L900-L950") && s.contains("L10-L13")));
+
+    // 2. Out-of-bounds citation fails closed (HTTP 400) on `op = "propose"`
+    let bad_prop = http
+        .post(format!("http://{addr}/p/{proj}/v1/truth/adjudicate"))
+        .json(&serde_json::json!({
+            "op": "propose",
+            "proposition": "span check",
+            "citations": ["mem:v21_span#L900-L950"],
+            "author_agent": "opencode",
+            "author_model": "qwen4"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_prop.status(), 400);
+
+    // 3. Valid `dry_run` probes: mem span, unique file suffix + #json ptr (num/str/bool),
+    //    count_exact@session_blocks, and event:<event_id>
+    for wref in [
+        "mem:v21_span#L11-L12".to_string(),
+        "file:bench/unique_summary_v21.json#json:/test4_needle_v1/data/peak_prompt_tokens=130687"
+            .to_string(),
+        "file:unique_summary_v21.json#json:/test4_needle_v1/data/mode=directo".to_string(),
+        "file:unique_summary_v21.json#json:/test4_needle_v1/data/ok=true".to_string(),
+        "count_exact:literal@session_blocks:unique_sess_needle:2".to_string(),
+        format!("event:{ok_ev_id}"),
+    ] {
+        let ok_dry = call_mcp_tool(
+            &http,
+            &mcp_url,
+            2,
+            "truth_adjudicate",
+            serde_json::json!({ "op": "dry_run", "witness_ref": wref }),
+        )
+        .await;
+        assert_eq!(
+            ok_dry["dry_run"]["valid"], true,
+            "expected dry_run valid=true for {wref}, got: {ok_dry}"
+        );
+        assert!(ok_dry["dry_run"]["content_sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64));
+    }
+
+    // 4. Ambiguous file suffix, wrong JSON value, and error event fail closed in `dry_run`
+    let amb_dry = call_mcp_tool(
+        &http,
+        &mcp_url,
+        3,
+        "truth_adjudicate",
+        serde_json::json!({ "op": "dry_run", "witness_ref": "file:dup.rs" }),
+    )
+    .await;
+    assert_eq!(amb_dry["dry_run"]["valid"], false);
+    assert!(amb_dry["dry_run"]["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("ambiguous")));
+
+    let mismatch_json = call_mcp_tool(
+        &http,
+        &mcp_url,
+        4,
+        "truth_adjudicate",
+        serde_json::json!({
+            "op": "dry_run",
+            "witness_ref": "mem:v21_json#json:/test4_needle_v1/data/peak_prompt_tokens=999999"
+        }),
+    )
+    .await;
+    assert_eq!(mismatch_json["dry_run"]["valid"], false);
+    assert!(mismatch_json["dry_run"]["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("130687") && s.contains("999999")));
+
+    let err_ev_dry = call_mcp_tool(
+        &http,
+        &mcp_url,
+        5,
+        "truth_adjudicate",
+        serde_json::json!({ "op": "dry_run", "witness_ref": format!("event:{err_ev_id}") }),
+    )
+    .await;
+    assert_eq!(err_ev_dry["dry_run"]["valid"], false);
+
+    // Confirm zero rows written by any `dry_run` call
+    let fact_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM truth_facts WHERE project = $1")
+            .bind(proj)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let wit_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM truth_witnesses WHERE project = $1")
+            .bind(proj)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(fact_count, 0);
+    assert_eq!(wit_count, 0);
+
+    // 5. Bad span fails closed (HTTP 400) on `op = "witness"`
+    let prop_ok: serde_json::Value = http
+        .post(format!("http://{addr}/p/{proj}/v1/truth/adjudicate"))
+        .json(&serde_json::json!({
+            "op": "propose",
+            "subject": "span_target",
+            "predicate": "lines",
+            "proposition": "span.rs contains line eleven and twelve",
+            "author_agent": "opencode",
+            "author_model": "qwen4"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let target_id = prop_ok["fact"]["id"].as_i64().unwrap();
+    let bad_wit = http
+        .post(format!("http://{addr}/p/{proj}/v1/truth/adjudicate"))
+        .json(&serde_json::json!({
+            "op": "witness",
+            "fact_id": target_id,
+            "witness_ref": "mem:v21_span#L900-L950"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_wit.status(), 400);
+
+    // 6. Prose `evidence_ref` in MCP `report_fact` downgrades VERIFIED_TRUE -> CLAIMED,
+    //    clamps confidence <= 0.50, and persists `downgrade_reason`
+    let prose_rep = call_mcp_tool(
+        &http,
+        &mcp_url,
+        6,
+        "report_fact",
+        serde_json::json!({
+            "subject": "prose_test",
+            "predicate": "note",
+            "value": "looks fast",
+            "truth_status": "VERIFIED_TRUE",
+            "confidence": 0.99,
+            "evidence_ref": "observed during manual inspection",
+            "author_agent": "pi",
+            "author_model": "claude-sonnet-4"
+        }),
+    )
+    .await;
+    assert_eq!(prose_rep["downgraded_to_claimed"], true);
+    assert_eq!(prose_rep["fact"]["truth_status"], "CLAIMED");
+    assert!(prose_rep["fact"]["confidence"].as_f64().unwrap() <= 0.50);
+    assert!(prose_rep["fact"]["downgrade_reason"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    srv.abort();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn truth_v2_1_soft_revoke_detail_qualifies_scope_and_blackboard_stats(pool: PgPool) {
+    let proj = "truth-v21-audit";
+    sqlx::query("INSERT INTO projects (project, title) VALUES ($1, $1) ON CONFLICT DO NOTHING")
+        .bind(proj)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let raw = "pub const PEAK_TOKENS: usize = 130687;\npub const CACHE_OK: bool = true;";
+    store::upsert_memory_blocks(
+        &pool,
+        &[NewMemoryBlock {
+            mem_id: "mem:v21_audit_src".to_string(),
+            project: proj.to_string(),
+            session_id: None,
+            source_kind: "read".to_string(),
+            path: "crates/demo/src/cfg.rs".to_string(),
+            symbol: String::new(),
+            line_start: 1,
+            line_end: 2,
+            raw_content: raw.to_string(),
+            folded_summary: "cfg".to_string(),
+            content_sha256: hex::decode(FoldedBlock::content_hash(raw)).unwrap(),
+            embedding: None,
+            priority: 1.0,
+        }],
+    )
+    .await
+    .unwrap();
+
+    let cfg = Config {
+        project: proj.to_string(),
+        embed_enabled: false,
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, sfoltire_gateway::proxy::router(gw))
+            .await
+            .unwrap();
+    });
+    let http = reqwest::Client::new();
+
+    // 1. Propose fact (opencode / qwen4) and witness it from a DIFFERENT agent (auditor / gemini)
+    let p1: serde_json::Value = http
+        .post(format!("http://{addr}/p/{proj}/v1/truth/adjudicate"))
+        .json(&serde_json::json!({
+            "op": "propose",
+            "subject": "peak_cfg",
+            "predicate": "tokens",
+            "proposition": "PEAK_TOKENS is 130687",
+            "author_agent": "opencode",
+            "author_model": "qwen4"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let f1_id = p1["fact"]["id"].as_i64().unwrap();
+    assert!((p1["fact"]["confidence"].as_f64().unwrap() - 0.40).abs() < 0.01);
+
+    let w1: serde_json::Value = http
+        .post(format!("http://{addr}/p/{proj}/v1/truth/adjudicate"))
+        .json(&serde_json::json!({
+            "op": "witness",
+            "fact_id": f1_id,
+            "witness_ref": "mem:v21_audit_src#L1-L1",
+            "entailment_claim": "Line 1 literally defines PEAK_TOKENS = 130687",
+            "author_agent": "auditor",
+            "author_model": "gemini-2.5-pro"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(w1["fact"]["evidence_tier"], 3);
+    assert_eq!(w1["witness"]["asserted_by_agent"], "auditor");
+    assert!(w1["witness"]["verified_excerpt"]
+        .as_str()
+        .is_some_and(|s| s.contains("130687")));
+
+    // 2. QUALIFIES_SCOPE challenge emits explanatory `note` and surfaces in `truth_query.scope_qualifications`
+    let q_resp: serde_json::Value = http
+        .post(format!("http://{addr}/p/{proj}/v1/truth/adjudicate"))
+        .json(&serde_json::json!({
+            "op": "challenge",
+            "fact_id": f1_id,
+            "stance": "QUALIFIES_SCOPE",
+            "scope": { "backend": "tabbyapi" },
+            "proposition": "PEAK_TOKENS is 130687 only under tabbyapi backend",
+            "author_agent": "pi",
+            "author_model": "claude-sonnet-4"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(q_resp["note"]
+        .as_str()
+        .is_some_and(|s| s.contains("QUALIFIES_SCOPE") && s.contains("REFUTES")));
+
+    let tq: serde_json::Value = http
+        .get(format!("http://{addr}/p/{proj}/v1/truth?subject=peak_cfg"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tq["scope_qualifications"].as_array().unwrap().len(), 1);
+    assert!(tq["current_selection_rule"]
+        .as_str()
+        .is_some_and(|s| s.contains("VERIFIED_TRUE > FALSIFIED")));
+
+    // 3. Separate CONTESTED cluster for blackboard_stats
+    let c1: serde_json::Value = http
+        .post(format!("http://{addr}/p/{proj}/v1/truth/adjudicate"))
+        .json(&serde_json::json!({
+            "op": "propose",
+            "subject": "disputed_flag",
+            "predicate": "enabled",
+            "proposition": "disputed_flag is enabled",
+            "author_agent": "agent_x",
+            "author_model": "qwen4"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let c1_id = c1["fact"]["id"].as_i64().unwrap();
+    let _c2: serde_json::Value = http
+        .post(format!("http://{addr}/p/{proj}/v1/truth/adjudicate"))
+        .json(&serde_json::json!({
+            "op": "challenge",
+            "fact_id": c1_id,
+            "stance": "REFUTES",
+            "proposition": "disputed_flag is disabled",
+            "author_agent": "agent_y",
+            "author_model": "claude-sonnet-4"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 4. `blackboard_stats` counts contested, agents (including witness asserter), and cross_agent_resolutions
+    let bb: serde_json::Value = http
+        .get(format!("http://{addr}/p/{proj}/v1/blackboard"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bb["contested"], 2);
+    assert_eq!(bb["verified_true"], 1);
+    assert!(bb["distinct_agents"].as_i64().unwrap() >= 5);
+    assert!(bb["cross_agent_resolutions"].as_i64().unwrap() >= 2);
+
+    // 5. `DELETE /v1/truth/{f1_id}` refuses Tier 3 without force=true, soft-revokes with force=true
+    let denied = http
+        .delete(format!("http://{addr}/p/{proj}/v1/truth/{f1_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 409);
+
+    let rev_ok: serde_json::Value = http
+        .delete(format!(
+            "http://{addr}/p/{proj}/v1/truth/{f1_id}?force=true&actor=auditor&reason=test_cleanup"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_ok["revoked"], true);
+    assert_eq!(rev_ok["revoked_by"], "auditor");
+    assert_eq!(rev_ok["revoked_reason"], "test_cleanup");
+
+    // Hidden by default, visible with include_revoked=true
+    let list_def: serde_json::Value = http
+        .get(format!("http://{addr}/p/{proj}/v1/truth"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!list_def["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["id"] == f1_id));
+
+    let list_all: serde_json::Value = http
+        .get(format!(
+            "http://{addr}/p/{proj}/v1/truth?include_revoked=true"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(list_all["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["id"] == f1_id && f["revoked_by"] == "auditor"));
+
+    // 6. `GET /v1/truth/{f1_id}/detail` returns full witnesses, edges, and revocation metadata
+    let detail: serde_json::Value = http
+        .get(format!("http://{addr}/p/{proj}/v1/truth/{f1_id}/detail"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["fact"]["revoked_by"], "auditor");
+    assert_eq!(detail["fact"]["revoked_reason"], "test_cleanup");
+    assert!(detail["fact"]["invalidated_at"].is_string());
+    assert_eq!(detail["witnesses"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        detail["witnesses"][0]["entailment_claim"],
+        "Line 1 literally defines PEAK_TOKENS = 130687"
+    );
+    assert_eq!(detail["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["edges"][0]["edge_kind"], "QUALIFIES_SCOPE");
+    assert!(detail["edges"][0]["invalidated_at"].is_string());
+    assert!(detail["topic_label"].is_string());
+
+    srv.abort();
 }
