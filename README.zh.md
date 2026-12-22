@@ -1,10 +1,23 @@
-[English](README.md) | [Español](README.es.md) | **中文**
+[English](README.md) | [Español](README.es.md) | [Português](README.pt-BR.md) | **简体中文**
 
 # sfoltire
 
 [![CI](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml/badge.svg)](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/jonidimo/sfoltire)](https://github.com/jonidimo/sfoltire/releases) [![许可证](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![rustls, zero OpenSSL](https://img.shields.io/badge/Rust-rustls%20%C2%B7%20zero--OpenSSL-orange?logo=rust) [![Benchmark Dossier](https://img.shields.io/badge/Benchmark%20Dossier-interactive-blue)](https://jonidimo.github.io/sfoltire/)
 
-基于 Rust + PostgreSQL 17（`pgvector`）构建的本地、兼容 OpenAI 的 **上下文网关（Context Gateway）**、**四路混合 RAG** 与 **双时态真相账本**。在单张消费级 GPU（如 RTX 3090 24 GB）上，当 KV 缓存上限（`106K–131K` tokens）本会触发 `HTTP 400 context_length_exceeded` 时，仍能让长时间自主编码与多模态智能体会话持续运行。
+基于 Rust + PostgreSQL 17（`pgvector`）的 100% 离线**上下文网关（Context Gateway）**、**四路混合 RAG** 与 **双时态真相账本 v2.1**。在单张消费级 GPU（如 RTX 3090 24 GB）上，当 KV 缓存上限（`106K–131K` tokens）本会触发 `HTTP 400 context_length_exceeded` 时，仍能让长时自主编码与多模态智能体会话稳定运行。
+
+**零手动数据库配置：**
+- **Windows：** 一键安装脚本内置用户态便携版 **PostgreSQL 17 + 预编译 `pgvector`**（无需 Docker、无需管理员权限；由托盘程序像嵌入式数据库一样自动启停）。
+- **Linux / macOS：** 运行 `docker compose up -d`（自动拉起网关、PostgreSQL 17 + `pgvector` 以及轻量化多架构 `Harrier-OSS-0.6B` ONNX INT8 嵌入服务，权重仅约 373 MB，对比 `bge-m3` TEI 约 2.3 GB）。
+
+<details>
+<summary><strong>为什么选择 PostgreSQL 17 而不是 SQLite？</strong></summary>
+
+1. **多智能体 / 多 LLM 并发写入：** 当并行子智能体、文件监听、后台嵌入与真相账本同时写入时，SQLite 的单写锁会成为真实瓶颈。
+2. **单一 ACID 引擎承载全部 4 路检索：** `pgvector`（`halfvec(1024)` + HNSW）、用于模糊符号/拼写容错的 `pg_trgm`、原生 FTS（`english + simple`），以及用于 AST 图遍历与 `STALE` 级联失效的递归 SQL CTE——无需拼装多个扩展。
+
+*（未来版本可能会评估单智能体嵌入式精简模式。）*
+</details>
 
 <p align="center">
   <picture>
@@ -14,118 +27,112 @@
   </picture>
 </p>
 
-## 核心基准结果
+## 核心基准结果（`v0.2.0`）
 
-在 RTX 3090（24 GB）上使用 Qwen4-35B-A3B（TabbyAPI EXL3，131K 上下文）与 Qwen3.8-27B（llama.cpp，106K 上下文）实测。数据直接取自基准报告。
+在 RTX 3090（24 GB）上使用 **Qwen4-35B-A3B**（TabbyAPI EXL3，`131,072` ctx）与 **Qwen3.8-27B**（`llama.cpp` Q4_K_M，`106,496` ctx）配合 `Harrier-0.6B`（`1024d` CPU）实测。以下数据均来自 `v0.2.0` 原始 JSON 验证输出。
 
-<p align="center"><img src="docs/assets/benchmarks-hero.svg" alt="B5 overflow 8/8 vs 0/8, B2 peak 29.8K vs 98.9K, B7 4/4 vs 0/4" width="900"></p>
+<p align="center"><img src="docs/assets/benchmarks-hero.svg" alt="sfoltire v0.2.0 基准结果：B5 溢出 8/8 vs 0/8，B2 峰值 29.8K-33.7K vs 96.7K-100.0K，B8 精确计数 30/30 vs 0/30" width="900"></p>
 
-| 套件 | Direct | Headroom | **sfoltire** |
+| 套件 | Direct | Headroom `0.46.0` | **sfoltire `v0.2.0`** |
 | --- | --- | --- | --- |
-| **B5** 真实溢出（185K 原始 > 131K） | `0/8`（HTTP 400） | `0/8`（HTTP 400） | **`8/8`**（峰值 41.4K） |
-| **B2** 峰值上下文（~65K Python 代码） | `98.9K` | `97.8K` | **`29.8K`**（-69.8%） |
-| **B1** 总 Token（确定性代码 + fuzz + JSON，Qwen4） | 总和 `59.1K–66.5K`（峰值 `23.3K–26.5K`，`8/8`） | 总和 `39.3K–49.3K`（`-25.9%` 至 `-33.5%`，峰值 `14.9K–19.0K`，`xhigh` 下 **`0/8` 失败**） | **总和 `4.0K–8.0K`**（`-87.7%` 至 `-93.8%`，峰值 `1.4K–3.6K`，low/xhigh 及 Qwen4 off 均 `8/8`） |
-| **B4** 真实智能体（Pi 1.10.0，`n=1`） | `9/9` | — | **`9/9`**（8/8 unittest + `EP-8841`） |
-| **B6** 混合检索 | FTS `R@1 0.20` | — | **`R@1 0.20 → 0.76` / MRR `0.813`** |
-| **B7** 过期上下文矛盾 | `0/4` | `0/4` | **`4/4`** |
+| **B5** 真实溢出（Qwen4 `185K > 131K`） | `0/8`（`HTTP 400` T3） | `0/8`（`HTTP 400` T3） | **`8/8`**（峰值 `41.0K–41.8K`，4/4 轮） |
+| **B5** 真实溢出（Qwen3.8 `116K > 106K`） | `0/8`（`HTTP 400` T2） | `0/8`（`HTTP 400` T2） | **`8/8`**（峰值 `40.7K–41.2K`，4/4 轮） |
+| **B2** 峰值上下文（~65K Python，Qwen4 `low`） | `97.3K`（`8/8`） | `97.8K`（`8/8`） | **`31.5K`**（`-67.7%`，`8/8`，`24.8s` vs `41.1s`） |
+| **B1** 总 Token（Qwen4 `off`/`low`） | `59.3K` / `61.0K`（`8/8`） | `39.4K` / `39.3K`（`8/8`） | **`4.5K` / `10.6K`**（`-92.5%` / `-82.6%`，`8/8`） |
+| **B4** 真实智能体（`Pi 1.10.0`，`n=3` 中位数） | Qwen4 `low` `9/9`（KV `82.3%`，`18.35s`） | — | **`9/9`**（KV `81.7%`，`14.72s`，峰值 `6.8K` vs `17.8K`；KV 单调 `3/3`） |
+| **B6** Small-to-Big + `expand_terms`（`299` 块） | `FTS` `R@1 0.200` / `R@5 0.200` | — | `vector_only` `R@1 0.520` · `3-leg` `R@1 0.760` · **`4-leg 2-hop R@5 1.000`**（`MRR 0.788`，`9.09 ms`） |
+| **B6** 5K 规模（`2,500` 条边，`n=50`） | `FTS` `53.7 ms` P50 | — | **`hybrid_4way 59.2 ms` P50**（`vector_hnsw 0.86 ms`，过滤 `1.46 ms`） |
+| **B7** 真相账本 `v2.1`（`T1–T9`） | — | — | **`T1–T5`、`T6a`、`T7–T9` PASS**（`T9`：跨度 fail-closed、`dry_run` 0 写入、`#json:/ptr`、软撤销 `0.0%` 泄漏） |
+| **B8** OOLONG 全局计数 | Top-K（`k=5`）：`0/30`（`0%`） | — | **`count_exact 30/30`（`VERIFIED_TRUE`）** · `count_semantic` 缓存 `4.8 ms`（`0` 次 GPU 调用） |
+| **RULER** `cwe + fwe @ 32K`（`n=20`） | Qwen4 `99.5%`（`344.8s`）· Qwen3.8 `85.0%`（`1194.5s`） | — | **`99.5%`**（`23.6s`*）· **`85.0%`**（`1265.2s`，零损耗透传） |
+| **NoLiMa v2**（Qwen4 `216K > 131K` / Qwen3.8 `185K > 106K`） | `HTTP 400`（`cp B`） | — | **0 次 HTTP 400**（Qwen4：字面 `2/2`、NoLiMa `3/6`；Qwen3.8：字面 `1/2`、NoLiMa `0/6`） |
 
-### 👉 [**打开交互式基准报告**](https://jonidimo.github.io/sfoltire/) — 三语、深色/浅色、无外部 CDN
+*\*如实披露：在 Qwen4 `RULER`（`99.5%` vs `99.5%`）与 `LongMemEval`（`3/5` vs `4/5`，正则启发式评估，1 例在 `max_tokens=500` 触发 `finish_reason: "length"`）中，`direct` 紧接在 `sfoltire` 之前运行并预热了 TabbyAPI 前缀缓存。在无工具执行闭环的合成单次 `B1/B2` 中，`xhigh` 偶发输出 `tool_calls` 而非最终代码（Qwen4 `B1 xhigh sfoltire` `0/8`；Qwen4 `B2 xhigh` 重测 EOQ 首次 `1/8` → 重试 `8/8`）；Qwen3.8 `B2 xhigh sfoltire` 提前停止（`0/8`，输出 `758` tokens），`low` 通过 `8/8`。详见 [`docs/index.html`](docs/index.html)。*
 
-## 架构
+### 👉 [**打开交互式基准报告**](https://jonidimo.github.io/sfoltire/) — 三语（`ES`/`EN`/`ZH`）、深色/浅色、无外部 CDN
 
-```mermaid
-flowchart LR
-  A["Coding Agent<br/>(Pi / OpenCode / Hermes)"] --> G["sfoltire Gateway<br/>:8083"]
-  subgraph S["sfoltire"]
-    direction TB
-    G --> R["Prefix-Safe ReFold"]
-    G --> T["Epistemic Truth Ledger"]
-    G --> H["4-Leg Hybrid Search<br/>PostgreSQL 17 + pgvector"]
-    G --> M["Media Normalizer"]
-  end
-  R --> L["Local LLM<br/>(TabbyAPI / llama.cpp / LM Studio / Ollama)"]
-  T --> L
-  H --> L
-  M --> L
+## `v0.2.0` 主要更新
+
+- **Small-to-Big 子块索引 + CSLS（`003`/`004`）：** `memory_block_chunks`（`halfvec(1024)` + HNSW）、`CSLS` 抑制 hubness、`LZ4` 压缩与动态 **DBSF**（`dbsf_fuse`）四路融合，支持 `expand_terms`、`regex`、`since`。
+- **动态 EOQ `EpochPolicy` 与无损归档：** 基于不可压缩下界 `L_floor` 计算动态阈值 `H_dyn`，保留水位线以下 KV 前缀，`is_folded_stub` 防重折、近重复差异折叠（`[DELTA vs mem:...]`）、回合归档（`[sfoltire_archive: ...]`）与基于 AST 距离（`d_AST`）的淘汰及重读页错误检测（`[sfoltire_reread: ...]`）。
+- **Truth Ledger `v2.1` 与可解释黑板 UI（`008`/`009`）：** `VERIFIED_TRUE` 强制确定性见证、`dry_run` 预检、失败关闭的行范围校验、JSON Pointer `#json:/ptr=val`、跨模型家族盲审（`truth_adjudicate`）、`CONTESTED`/`CONSENSUS_SUPPORTED` 状态、审计软撤销与实时详情抽屉（`GET /v1/truth/{id}/detail`）。
+- **全局精确/语义计数（`007`）：** `count_exact`（`VERIFIED_TRUE`，零 AST 重复计数）与带 SQL 缓存的 `count_semantic`（`SEMANTIC_ESTIMATE`）。
+- **多上游路由、原生协议转换与 HTTP MCP：** `/u/<alias>/v1`、`/p/<slug>/u/<alias>/v1`、原生 **`/v1/messages`**（Anthropic / Claude Code）、**`/v1/responses`**（OpenAI Responses / Codex CLI）、内置 **`POST /mcp`**（及 `/p/<slug>/mcp`）、`Gentle Shell` 集成及 `sfoltire gc`。
+- **轻量化多架构嵌入服务：** Docker Compose 默认切换为 **`Harrier-OSS-0.6B` ONNX INT8**（`amd64`/`arm64`，约 373 MB；`bge-m3` TEI 保留在 `--profile tei`）。
+- **统一品牌标识与异步嵌入稳健性：** favicon、侧边栏与 Windows 托盘统一视觉风格，并在 `db/store.rs` / `embed.rs` 过滤已删除块的孤儿 ID 防止整批外键回滚。
+
+## 快速开始（零手动数据库配置）
+
+**Windows 10 / 11 / LTSC（PowerShell）** — 自动探测 Docker/WSL、PostgreSQL、本地 LLM 端口与编码工具，校验 SHA-256，提供编号菜单（**[1] 完整原生安装**：便携版 PG17 + 预编译 `pgvector`，免 Docker 免管理员；**[2] 完整 Docker 栈**；二进制 + 托盘、工具集成、嵌入器选择、旧版 Windows WSL2 + Docker Engine 辅助及 **[u] 卸载**）：
+
+```powershell
+irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex
 ```
 
-## 60 秒快速开始（Windows / macOS / Linux，基于 Docker）
+**Linux / macOS** — 同样提供交互式菜单（Docker 栈、`~/.local/bin` 原生二进制、工具集成与卸载）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh | bash
+```
+
+**Docker Compose（任意平台，直接拉取 `ghcr.io` 预构建镜像）：**
 
 ```bash
 git clone https://github.com/jonidimo/sfoltire.git
 cd sfoltire
-cp .env.example .env   # set SFOLTIRE_UPSTREAM to your local LLM
+cp .env.example .env   # 将 SFOLTIRE_UPSTREAM 指向你的本地 LLM
 docker compose up -d
 ```
 
-**PowerShell（Windows）**
-
-```powershell
-git clone https://github.com/jonidimo/sfoltire.git
-cd sfoltire
-Copy-Item .env.example .env
-docker compose up -d
-```
-
-然后打开 `http://localhost:8083`（网页界面），并将你的编码智能体（`pi`、`opencode`、Hermes 等）指向 `http://localhost:8083/v1`。首次启动会下载约 2.3 GB 的 `bge-m3` 权重（缓存在 Docker 卷中）。
-
-> [!IMPORTANT]
-> **Windows + Docker Desktop 主机连通性。** 要让 `host.docker.internal` 访问本地 LLM，请在 LM Studio 中启用 **"Serve on Local Network"**，或使用 `--host 0.0.0.0` 运行 `llama-server` / TabbyAPI，并在 Windows 防火墙中允许其访问**专用网络**。
->
-> **笔记本性能有限？** 可在另一台机器上运行 LLM：`SFOLTIRE_UPSTREAM=http://<局域网-LLM-IP>:8080/v1`。
-
-**原生二进制：** 在 [GitHub Releases](https://github.com/jonidimo/sfoltire/releases) 提供 `.exe`（Windows）、Linux 与 macOS 压缩包。先用 `docker compose up -d postgres embedder` 启动 Postgres 与嵌入服务，再执行 `sfoltire migrate && sfoltire serve`。
+打开 `http://localhost:8083`（网页界面），并将编码智能体指向：
+- OpenAI Chat：`http://127.0.0.1:8083/v1`（或 `/p/<slug>/v1`、`/u/<alias>/v1`、`/p/<slug>/u/<alias>/v1`）
+- Anthropic Messages（Claude Code）：`http://127.0.0.1:8083/v1/messages`
+- OpenAI Responses（Codex CLI）：`http://127.0.0.1:8083/v1/responses`
+- MCP Streamable HTTP：`http://127.0.0.1:8083/mcp`（或 `/p/<slug>/mcp`）
 
 ```text
- Cline · Roo Code · OpenCode · Pi · MinAgent · Cherry Studio · Open WebUI
-        └──► sfoltire :8083  (context gateway · RAG · ReFold · blackboard)
-                └──► Ollama · LM Studio · llama.cpp · TabbyAPI (:8080 / :1234 / :11434)
-        将每个客户端的 OpenAI base URL 指向 http://127.0.0.1:8083/v1
+ Claude Code · Codex CLI · OpenCode · Pi · Gentle Shell · Hermes · Cursor · Cline
+        └──► sfoltire :8083  (网关 · DBSF RAG · EOQ ReFold · Truth Ledger v2.1 · /mcp)
+                └──► 本地 (TabbyAPI / llama.cpp / LM Studio / Ollama) 或云端 (/u/<alias>/v1)
 ```
 
-> **OpenCode + Ollama：** 保持 OpenCode 原生 `ollama` provider 不变，另外添加一个 `sfoltire` provider，并将其 `baseURL` 设为 `http://127.0.0.1:8083/v1`；覆盖 `ollama` 自身的 `baseURL` 会破坏 `/api/tags` 发现（`UnsupportedPackageError`）。已有会话需运行一次 `/models` 以选择新 provider。
->
-> **Ollama 对长对话返回 HTTP 400：** 其 OpenAI 接口无论模型窗口多大都默认使用 4096 tokens，因此请使用 `OLLAMA_CONTEXT_LENGTH=32768`（或你的实际窗口大小）启动 `ollama serve`；sfoltire 会从 `/api/ps` 读取实时值。
+> [!TIP]
+> **一键卸载：** Windows：菜单 `[u]` 或 `irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/uninstall.ps1 | iex`（`-Purge` 删除数据）。Linux/macOS：菜单 `[u]` 或 `curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/uninstall.sh | bash`（`--purge` 删除 `~/.sfoltire`）。
 
-## 与生态方案的对比
+> [!IMPORTANT]
+> **Windows + Docker Desktop：** 请在 LM Studio 中启用 **"Serve on Local Network"**，或使用 `--host 0.0.0.0` 启动 `llama-server` / TabbyAPI。**Windows 10 LTSC 2021**（`21H2`）不支持 Docker Desktop，请使用选项 **`[1]` 完整原生安装** 或选项 **`[6]`**（WSL2 + Ubuntu + Docker Engine）。
+
+> **OpenCode + Ollama：** 保持 OpenCode 原生 `ollama` provider 不变，另建 `sfoltire` provider 指向 `http://127.0.0.1:8083/v1`。使用 Ollama 时请以 `OLLAMA_CONTEXT_LENGTH=32768`（或实际窗口）启动 `ollama serve`。
+
+## 与生态方案对比
 
 | 层级 | 示例 | 工作方式 | 关系 |
 | --- | --- | --- | --- |
-| CLI 输出过滤 | `RTK` | 在命令输出到达智能体之前进行过滤 | 互补 |
-| MCP 插件 | `Context Mode`、`LeanCTX` | 智能体侧工具/钩子，需智能体主动接入 | 不同层 |
-| 透明 HTTP 网关 | `Headroom` | 无需插件的 OpenAI 兼容代理 | 同一层 |
-| 透明 HTTP 网关 | **`sfoltire`** | 同样的代理模式，针对单卡 24 GB 本地 GPU 优化：水位线以下保留 KV 前缀、本地多媒体修复、PostgreSQL 17 认知黑板 | — |
+| CLI 输出过滤 | `RTK` | 在命令输出进入智能体前过滤 | 互补 |
+| MCP 插件 | `Context Mode`、`LeanCTX` | 智能体侧工具/钩子 | 不同层 |
+| 透明 HTTP 网关 | `Headroom` | 零插件 OpenAI 兼容代理 | 同一层 |
+| 透明 HTTP 网关 | **`sfoltire`** | 面向单卡本地 GPU：EOQ `EpochPolicy` + KV 前缀保留、多媒体挽救、四路 `DBSF` RAG、Truth Ledger `v2.1`、`/v1/messages`、`/v1/responses`、`/mcp` | — |
 
-## 坦诚的局限与 v0.2 路线图
+## 坦诚的局限
 
-- **Top-K 而非全局计数：** 混合检索返回最相关的片段；穷举式计数/聚合（SQL / map-reduce 工具）计划在 v0.2 提供。
-- **防循环事件账本**，用于检测并打断智能体循环。
-- **外部基准：** `LongMemEval`、`NoLiMa`、`RULER`。
-- **可选的音频折叠。**
-- 需要 PostgreSQL 17 + `pgvector` 以及兼容 OpenAI 的嵌入端点。`B4` 结果仅为单次运行（`n=1`）。
+- **单进程内存嵌入队列：** 后台嵌入任务运行于 `sfoltire serve` 进程内；多副本部署需外部队列。
+- **`halfvec(1024)` 存储上限：** 低维向量（`384/512/768d`）自动零填充且保持余弦不变；大于 `1024d` 的模型会截断，除非修改列定义。
+- **NoLiMa 单跳隐式召回：** 在极端溢出（`185K–216K` 原始）下，字面针头保留稳健（Qwen4 `2/2`、Qwen3.8 `1/2`），无词面重叠的隐式单跳题在折叠后仍较难（Qwen4 `3/6`、Qwen3.8 `0/6`）。
+- **水位线以下短会话：** 上下文低于 45% 时折叠几乎不触发；`B4 Pi`（`n=3`）中 KV 命中率接近直连（Qwen4 `low` `81.7%` vs `82.3%`，Qwen3.8 `low` `88.1%` vs `87.9%`）。
+- **单一静态 Bearer Token：** 适合本机回环与可信局域网，不支持多租户 RBAC。
 
-## 架构分层
+---
 
-1. **传输与约束解码：** 逐字节 HTTP/SSE 透传；保留 `response_format`、`tools` 与 GBNF 语法。
-2. **有状态 ReFold 与记忆：** 超过水位线时按错误优先折叠，4K 图像归一化与短视频关键帧，四路 RRF + Personalized PageRank 召回。
-3. **应用层模式校验：** Pydantic / Zod / Serde 位于你的应用中，代理不会注入 4xx 拒绝。
-4. **执行与认知真相：** 单元测试、`tree-sitter` 诊断，以及双时态账本（`VERIFIED_TRUE` / `FALSIFIED` / `CLAIMED` / `STALE`）。
+## MCP 服务器（`11` 个工具 — `stdio` 与 HTTP `/mcp`）
 
-## 流式韧性
+`recall_memory`、`search_hybrid`、`list_projects`、`upsert_project`、`truth_query`、`report_fact`、`truth_adjudicate`、`blackboard_stats`、`count_exact`、`count_semantic`、`code_inspect`。
 
-`SFOLTIRE_STREAM_IDLE_TIMEOUT_SECS`（默认 `120`，`0` 为禁用）是每个 SSE 分块的空闲看门狗：上游停顿时，流会以合成的 `finish_reason: "length"` 与 `[DONE]` 正常结束，绝不会是 `stop`。`SFOLTIRE_LOOP_MAX_REASONING_CHARS`（默认 `32000`，`0` 为无限制）在启用 `loop_break` 时限制失控的思维链；在 Ollama/LM Studio 单端口场景下改用纯 Rust 词法检测器，避免与生成争用。
+## CLI 子命令
 
-## MCP 服务器（8 个工具）
-
-`sfoltire mcp`（stdio）：`recall_memory`、`search_hybrid`、`list_projects`、`upsert_project`、`truth_query`、`report_fact`、`blackboard_stats`、`code_inspect`。
-
-## 测试
-
-```bash
-cargo fmt --all -- --check
-cargo test --workspace -- --test-threads=8
+```text
+sfoltire serve | migrate | doctor | init | integrate | index | watch | mcp | query | bench | hygiene | gc
 ```
 
 ## 更多信息
 
-完整技术参考（API、MCP、环境变量、详细基准表）见 [README.md](README.md)（英文）以及三语的[交互式报告](https://jonidimo.github.io/sfoltire/)。
+完整技术参考（HTTP 路由、环境变量、`integrate` 细节与基准表）请参见 [README.md](README.md)（英文）、[CHANGELOG.md](CHANGELOG.md) 以及三语[交互式报告](https://jonidimo.github.io/sfoltire/)。

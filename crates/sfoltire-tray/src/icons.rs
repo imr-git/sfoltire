@@ -1,17 +1,25 @@
-//! Built-in 32×32 RGBA tray badge: a rounded blue tile with a white "S" and a
-//! coloured status dot. Swap `badge_rgba` for an `.ico` asset later if wanted.
+//! Built-in 32×32 RGBA tray badge matching the web favicon emblem: a dark
+//! rounded tile with the teal "S" mark and a coloured status dot.
 
 use crate::health::Health;
 
 pub const ICON_SIZE: u32 = 32;
 
-const BG: [u8; 4] = [28, 52, 96, 255];
-const BG_EDGE: [u8; 4] = [64, 104, 168, 255];
-const LETTER: [u8; 4] = [246, 249, 253, 255];
+const BG: [u8; 4] = [15, 23, 32, 255];
+const BG_EDGE: [u8; 4] = [30, 58, 74, 255];
+const LETTER: [u8; 4] = [94, 234, 212, 255];
 
-/// 5×7 bitmap font glyph.
-const GLYPH_S: [&str; 7] = [
-    "01110", "10000", "10000", "01110", "00001", "00001", "01110",
+const TILE_RADIUS: f32 = 7.0;
+const STROKE_RADIUS: f32 = 2.3;
+const SUBSAMPLES: u32 = 4;
+
+const S_PATH: &[[f32; 8]] = &[
+    [18.5, 6.5, 17.0, 4.5, 14.5, 3.8, 12.0, 4.0],
+    [12.0, 4.0, 9.0, 4.2, 7.8, 6.0, 7.8, 8.2],
+    [7.8, 8.2, 7.8, 10.5, 9.5, 11.5, 12.5, 12.3],
+    [12.5, 12.3, 15.8, 13.2, 18.5, 14.0, 18.5, 16.5],
+    [18.5, 16.5, 18.5, 18.8, 16.0, 19.8, 13.0, 19.8],
+    [13.0, 19.8, 10.5, 19.8, 8.6, 19.0, 7.2, 17.4],
 ];
 
 fn put(px: &mut [u8], x: i32, y: i32, rgba: [u8; 4]) {
@@ -22,54 +30,109 @@ fn put(px: &mut [u8], x: i32, y: i32, rgba: [u8; 4]) {
     px[idx..idx + 4].copy_from_slice(&rgba);
 }
 
-fn inside_rounded(x: i32, y: i32) -> bool {
-    let max = ICON_SIZE as i32 - 1;
-    let radius = 6;
-    let cx = x.clamp(radius, max - radius);
-    let cy = y.clamp(radius, max - radius);
-    let dx = x - cx;
-    let dy = y - cy;
-    dx * dx + dy * dy <= radius * radius
+fn tile_sdf(x: f32, y: f32) -> f32 {
+    let half = ICON_SIZE as f32 / 2.0;
+    let inner = half - TILE_RADIUS;
+    let dx = (x - half).abs() - inner;
+    let dy = (y - half).abs() - inner;
+    let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+    outside + dx.max(dy).min(0.0) - TILE_RADIUS
+}
+
+fn flatten_s_path() -> Vec<(f32, f32)> {
+    let mut pts = Vec::new();
+    for &[x0, y0, x1, y1, x2, y2, x3, y3] in S_PATH {
+        for step in 0..=16 {
+            let t = step as f32 / 16.0;
+            let mt = 1.0 - t;
+            let x =
+                mt * mt * mt * x0 + 3.0 * mt * mt * t * x1 + 3.0 * mt * t * t * x2 + t * t * t * x3;
+            let y =
+                mt * mt * mt * y0 + 3.0 * mt * mt * t * y1 + 3.0 * mt * t * t * y2 + t * t * t * y3;
+            pts.push((x, y));
+        }
+    }
+    pts
+}
+
+fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let vx = bx - ax;
+    let vy = by - ay;
+    let len2 = vx * vx + vy * vy;
+    let t = if len2 > 0.0 {
+        ((px - ax) * vx + (py - ay) * vy) / len2
+    } else {
+        0.0
+    };
+    let t = t.clamp(0.0, 1.0);
+    let cx = ax + t * vx;
+    let cy = ay + t * vy;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+fn dist_to_s(x: f32, y: f32, pts: &[(f32, f32)]) -> f32 {
+    let mut best = f32::MAX;
+    for pair in pts.windows(2) {
+        let d = dist_to_segment(x, y, pair[0].0, pair[0].1, pair[1].0, pair[1].1);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+fn blend(base: [u8; 4], top: [u8; 4], cov: f32) -> [u8; 4] {
+    let a = cov.clamp(0.0, 1.0);
+    [
+        (base[0] as f32 * (1.0 - a) + top[0] as f32 * a).round() as u8,
+        (base[1] as f32 * (1.0 - a) + top[1] as f32 * a).round() as u8,
+        (base[2] as f32 * (1.0 - a) + top[2] as f32 * a).round() as u8,
+        255,
+    ]
 }
 
 /// Generate the icon pixels for a status colour.
 pub fn badge_rgba(health: Health) -> Vec<u8> {
     let mut px = vec![0u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
+    let pts = flatten_s_path();
+    let n = (SUBSAMPLES * SUBSAMPLES) as f32;
 
     for y in 0..ICON_SIZE as i32 {
         for x in 0..ICON_SIZE as i32 {
-            if inside_rounded(x, y) {
-                let edge = !inside_rounded(x - 1, y)
-                    || !inside_rounded(x + 1, y)
-                    || !inside_rounded(x, y - 1)
-                    || !inside_rounded(x, y + 1);
-                put(&mut px, x, y, if edge { BG_EDGE } else { BG });
-            }
-        }
-    }
-
-    // "S" scaled 3× (15×21 px), centred slightly left of the status dot.
-    let scale = 3;
-    let origin_x = 6;
-    let origin_y = 3;
-    for (row, bits) in GLYPH_S.iter().enumerate() {
-        for (col, bit) in bits.chars().enumerate() {
-            if bit == '1' {
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        put(
-                            &mut px,
-                            origin_x + col as i32 * scale + dx,
-                            origin_y + row as i32 * scale + dy,
-                            LETTER,
-                        );
+            let mut inside = 0u32;
+            let mut ink = 0u32;
+            let mut edge = 0u32;
+            for sy in 0..SUBSAMPLES {
+                for sx in 0..SUBSAMPLES {
+                    let fx = x as f32 + (sx as f32 + 0.5) / SUBSAMPLES as f32;
+                    let fy = y as f32 + (sy as f32 + 0.5) / SUBSAMPLES as f32;
+                    let d = tile_sdf(fx, fy);
+                    if d <= 0.0 {
+                        inside += 1;
+                        if d >= -1.0 {
+                            edge += 1;
+                        }
+                        if dist_to_s(fx, fy, &pts) <= STROKE_RADIUS {
+                            ink += 1;
+                        }
                     }
                 }
             }
+            if inside == 0 {
+                continue;
+            }
+            let tile_cov = inside as f32 / n;
+            let base = if edge * 2 >= inside { BG_EDGE } else { BG };
+            let mut rgba = blend([0, 0, 0, 255], base, tile_cov);
+            rgba[3] = (255.0 * tile_cov).round() as u8;
+            if ink > 0 {
+                rgba = blend(rgba, LETTER, ink as f32 / inside as f32);
+                rgba[3] = (255.0 * tile_cov).round() as u8;
+            }
+            put(&mut px, x, y, rgba);
         }
     }
 
-    // Status dot, bottom-right.
     let dot = health.dot_rgb();
     let rgba = [dot[0], dot[1], dot[2], 255];
     let (cx, cy, radius) = (23, 23, 5);
@@ -121,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn letter_is_drawn_white() {
+    fn letter_is_drawn_teal() {
         let px = badge_rgba(Health::Amber);
         assert!((0..ICON_SIZE).any(|y| (0..ICON_SIZE).any(|x| pixel(&px, x, y) == LETTER)));
     }

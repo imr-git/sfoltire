@@ -992,9 +992,43 @@ pub async fn set_embedding_with_dim(
     Ok(())
 }
 
+/// Filter `(mem_id, project)` pairs down to rows currently present in
+/// `memory_blocks`, letting the async embed worker drop orphaned jobs after a
+/// project delete or file prune before spending CPU/HTTP time encoding them.
+pub async fn filter_existing_block_pairs(
+    pool: &PgPool,
+    pairs: &[(String, String)],
+) -> Result<std::collections::HashSet<(String, String)>, GatewayError> {
+    if pairs.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let mut mem_ids = Vec::with_capacity(pairs.len());
+    let mut projects = Vec::with_capacity(pairs.len());
+    for (mem_id, project) in pairs {
+        mem_ids.push(sfoltire_core::strip_nul(mem_id));
+        projects.push(sfoltire_core::strip_nul(project));
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        r#"
+        SELECT mb.mem_id, mb.project
+        FROM memory_blocks mb
+        INNER JOIN UNNEST($1::text[], $2::text[]) AS t(mem_id, project)
+                ON mb.mem_id = t.mem_id AND mb.project = t.project
+        "#,
+    )
+    .bind(&mem_ids)
+    .bind(&projects)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Atomically replace all `memory_block_chunks` for `batch` (leaving zero
 /// orphaned tail chunks when a block shrinks) and write each block's
 /// L2-normalized centroid compatibility shim into `memory_blocks.embedding`.
+/// Blocks deleted or moved across projects while the embedder was in flight are
+/// skipped cleanly via `INNER JOIN memory_blocks` instead of rolling back the
+/// entire batch on a foreign-key violation.
 pub async fn replace_block_chunks_and_centroids(
     pool: &PgPool,
     batch: &[EncodedBlockChunks],
@@ -1004,6 +1038,7 @@ pub async fn replace_block_chunks_and_centroids(
     }
 
     let mut block_ids = Vec::with_capacity(batch.len());
+    let mut block_projects = Vec::with_capacity(batch.len());
     let mut centroids = Vec::with_capacity(batch.len());
     let mut block_dims = Vec::with_capacity(batch.len());
 
@@ -1022,6 +1057,7 @@ pub async fn replace_block_chunks_and_centroids(
         let clean_id = sfoltire_core::strip_nul(&blk.mem_id);
         let clean_proj = sfoltire_core::strip_nul(&blk.project);
         block_ids.push(clean_id.clone());
+        block_projects.push(clean_proj.clone());
         centroids.push(blk.centroid.clone());
         block_dims.push(blk.raw_dim);
         for ch in &blk.chunks {
@@ -1038,10 +1074,17 @@ pub async fn replace_block_chunks_and_centroids(
     }
 
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM memory_block_chunks WHERE block_id = ANY($1)")
-        .bind(&block_ids)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        r#"
+        DELETE FROM memory_block_chunks mc
+        USING UNNEST($1::text[], $2::text[]) AS d(block_id, project)
+        WHERE mc.block_id = d.block_id AND mc.project = d.project
+        "#,
+    )
+    .bind(&block_ids)
+    .bind(&block_projects)
+    .execute(&mut *tx)
+    .await?;
 
     if !c_block_ids.is_empty() {
         sqlx::query(
@@ -1049,8 +1092,8 @@ pub async fn replace_block_chunks_and_centroids(
             INSERT INTO memory_block_chunks
                 (block_id, project, chunk_idx, line_start, line_end, chunk_chars,
                  is_legacy_single, embedding, embedding_dim, hub_baseline)
-            SELECT block_id, project, chunk_idx, line_start, line_end, chunk_chars,
-                   FALSE, embedding, embedding_dim, hub_baseline
+            SELECT t.block_id, t.project, t.chunk_idx, t.line_start, t.line_end, t.chunk_chars,
+                   FALSE, t.embedding, t.embedding_dim, t.hub_baseline
             FROM UNNEST(
                 $1::text[], $2::text[], $3::smallint[], $4::int[],
                 $5::int[], $6::int[], $7::halfvec[], $8::smallint[], $9::real[]
@@ -1058,6 +1101,8 @@ pub async fn replace_block_chunks_and_centroids(
                 block_id, project, chunk_idx, line_start,
                 line_end, chunk_chars, embedding, embedding_dim, hub_baseline
             )
+            INNER JOIN memory_blocks mb
+                    ON mb.mem_id = t.block_id AND mb.project = t.project
             "#,
         )
         .bind(&c_block_ids)
@@ -1073,24 +1118,26 @@ pub async fn replace_block_chunks_and_centroids(
         .await?;
     }
 
-    sqlx::query(
+    let updated = sqlx::query(
         r#"
         UPDATE memory_blocks AS mb
         SET embedding = u.centroid,
             embedding_dim = u.raw_dim
-        FROM UNNEST($1::text[], $2::halfvec[], $3::smallint[])
-             AS u(mem_id, centroid, raw_dim)
-        WHERE mb.mem_id = u.mem_id
+        FROM UNNEST($1::text[], $2::text[], $3::halfvec[], $4::smallint[])
+             AS u(mem_id, project, centroid, raw_dim)
+        WHERE mb.mem_id = u.mem_id AND mb.project = u.project
         "#,
     )
     .bind(&block_ids)
+    .bind(&block_projects)
     .bind(&centroids)
     .bind(&block_dims)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected() as usize;
 
     tx.commit().await?;
-    Ok(batch.len())
+    Ok(updated)
 }
 
 /// True when any persisted block lacks an embedding, lacks `memory_block_chunks`

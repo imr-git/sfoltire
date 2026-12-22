@@ -1,10 +1,23 @@
-[English](README.md) | **Español** | [中文](README.zh.md)
+[English](README.md) | **Español** | [Português](README.pt-BR.md) | [简体中文](README.zh.md)
 
 # sfoltire
 
 [![CI](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml/badge.svg)](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/jonidimo/sfoltire)](https://github.com/jonidimo/sfoltire/releases) [![Licencia](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![rustls, zero OpenSSL](https://img.shields.io/badge/Rust-rustls%20%C2%B7%20zero--OpenSSL-orange?logo=rust) [![Benchmark Dossier](https://img.shields.io/badge/Benchmark%20Dossier-interactive-blue)](https://jonidimo.github.io/sfoltire/)
 
-**Context Gateway** local y compatible con OpenAI, **RAG híbrido de 4 patas** y **Libro de Verdad Bitemporal**, escrito en Rust + PostgreSQL 17 (`pgvector`). Mantiene vivas las sesiones largas de agentes de código y multimodales en una sola GPU de consumo (p. ej. RTX 3090, 24 GB) donde los límites del KV-cache (`106K–131K` tokens) terminan en `HTTP 400 context_length_exceeded`.
+**Context Gateway** 100% offline en Rust, **RAG híbrido de 4 patas** y **Libro de Verdad Bitemporal v2.1** sobre PostgreSQL 17 (`pgvector`). Mantiene vivas sesiones largas de agentes autónomos de código y multimodales en una sola GPU de consumo (p. ej. RTX 3090, 24 GB) donde los límites del KV-cache (`106K–131K` tokens) suelen terminar en `HTTP 400 context_length_exceeded`.
+
+**Cero configuración manual de base de datos:**
+- **Windows:** el instalador de 1 línea incluye un **PostgreSQL 17 portable + `pgvector` precompilado** en espacio de usuario (sin Docker, sin privilegios de Administrador; la app de bandeja lo inicia y detiene limpiamente como una BD embebida).
+- **Linux / macOS:** ejecutá `docker compose up -d` (levanta el gateway, PostgreSQL 17 + `pgvector` y el embedder liviano multi-arch `Harrier-OSS-0.6B` ONNX INT8, ~373 MB de pesos frente a ~2.3 GB de `bge-m3` TEI).
+
+<details>
+<summary><strong>¿Por qué PostgreSQL 17 en lugar de SQLite?</strong></summary>
+
+1. **Concurrencia multi-agente / multi-LLM:** cuando subagentes en paralelo, el file watcher, los embeddings en segundo plano y el libro de verdad escriben al mismo tiempo, el lock de escritor único de SQLite se vuelve un cuello de botella real.
+2. **Las 4 patas de recuperación en un solo motor ACID:** `pgvector` (`halfvec(1024)` + HNSW), `pg_trgm` para coincidencia difusa de símbolos/typos, FTS nativo (`english + simple`) y CTEs SQL recursivos para recorrido del grafo AST e invalidación `STALE`, sin pegar múltiples extensiones.
+
+*(A futuro podría evaluarse un modo lite embebido para un solo agente.)*
+</details>
 
 <p align="center">
   <picture>
@@ -14,71 +27,55 @@
   </picture>
 </p>
 
-## Benchmarks destacados
+## Benchmarks destacados (`v0.2.0`)
 
-Medido en una RTX 3090 (24 GB) con Qwen4-35B-A3B (TabbyAPI EXL3, 131K ctx) y Qwen3.8-27B (llama.cpp, 106K ctx). Las cifras provienen directamente del dossier.
+Medido en una RTX 3090 (24 GB) con **Qwen4-35B-A3B** (TabbyAPI EXL3, `131,072` ctx) y **Qwen3.8-27B** (`llama.cpp` Q4_K_M, `106,496` ctx) junto a `Harrier-0.6B` (`1024d` CPU). Todas las cifras provienen de corridas JSON verificadas en `v0.2.0`.
 
-<p align="center"><img src="docs/assets/benchmarks-hero.svg" alt="B5 overflow 8/8 vs 0/8, B2 peak 29.8K vs 98.9K, B7 4/4 vs 0/4" width="900"></p>
+<p align="center"><img src="docs/assets/benchmarks-hero.svg" alt="Benchmarks sfoltire v0.2.0: B5 overflow 8/8 vs 0/8, B2 peak 29.8K-33.7K vs 96.7K-100.0K, B8 exact count 30/30 vs 0/30" width="900"></p>
 
-| Suite | Direct | Headroom | **sfoltire** |
+| Suite | Direct | Headroom `0.46.0` | **sfoltire `v0.2.0`** |
 | --- | --- | --- | --- |
-| **B5** Desborde real (185K crudo > 131K) | `0/8` (HTTP 400) | `0/8` (HTTP 400) | **`8/8`** (pico 41.4K) |
-| **B2** Pico de contexto (~65K de código Python) | `98.9K` | `97.8K` | **`29.8K`** (-69.8%) |
-| **B1** Tokens totales (código determinista + fuzz + JSON, Qwen4) | suma `59.1K–66.5K` (pico `23.3K–26.5K`, `8/8`) | suma `39.3K–49.3K` (`-25.9%` a `-33.5%`, pico `14.9K–19.0K`, **`0/8 FALLA`** en `xhigh`) | **suma `4.0K–8.0K`** (`-87.7%` a `-93.8%`, pico `1.4K–3.6K`, `8/8` en low/xhigh y Qwen4 off) |
-| **B4** Agente real (Pi 1.10.0, `n=1`) | `9/9` | — | **`9/9`** (8/8 unittest + `EP-8841`) |
-| **B6** Búsqueda híbrida | FTS `R@1 0.20` | — | **`R@1 0.20 → 0.76` / MRR `0.813`** |
-| **B7** Contradicción de contexto obsoleto | `0/4` | `0/4` | **`4/4`** |
+| **B5** Desborde real (Qwen4 `185K > 131K`) | `0/8` (`HTTP 400` T3) | `0/8` (`HTTP 400` T3) | **`8/8`** (pico `41.0K–41.8K`, 4/4 turnos) |
+| **B5** Desborde real (Qwen3.8 `116K > 106K`) | `0/8` (`HTTP 400` T2) | `0/8` (`HTTP 400` T2) | **`8/8`** (pico `40.7K–41.2K`, 4/4 turnos) |
+| **B2** Pico de contexto (~65K Python, Qwen4 `low`) | `97.3K` (`8/8`) | `97.8K` (`8/8`) | **`31.5K`** (`-67.7%`, `8/8`, `24.8s` vs `41.1s`) |
+| **B1** Suma de tokens (Qwen4 `off`/`low`) | `59.3K` / `61.0K` (`8/8`) | `39.4K` / `39.3K` (`8/8`) | **`4.5K` / `10.6K`** (`-92.5%` / `-82.6%`, `8/8`) |
+| **B4** Agente real (`Pi 1.10.0`, mediana `n=3`) | Qwen4 `low` `9/9` (`82.3%` KV, `18.35s`) | — | **`9/9`** (`81.7%` KV, `14.72s`, pico `6.8K` vs `17.8K`; KV monotónico `3/3`) |
+| **B6** Small-to-Big + `expand_terms` (`299` bloques) | `FTS` `R@1 0.200` / `R@5 0.200` | — | `vector_only` `R@1 0.520` · `3-leg` `R@1 0.760` · **`4-leg 2-hop R@5 1.000`** (`MRR 0.788`, `9.09 ms`) |
+| **B6** Escala 5K filas (`2,500` aristas, `n=50`) | `FTS` `53.7 ms` P50 | — | **`hybrid_4way 59.2 ms` P50** (`vector_hnsw 0.86 ms`, filtrado `1.46 ms`) |
+| **B7** Truth Ledger `v2.1` (`T1–T9`) | — | — | **`T1–T5`, `T6a`, `T7–T9` PASS** (`T9`: fallo cerrado en spans, `dry_run` 0 escrituras, `#json:/ptr`, baja lógica `0.0%` fuga) |
+| **B8** Conteo global OOLONG | Top-K (`k=5`): `0/30` (`0%`) | — | **`count_exact 30/30` (`VERIFIED_TRUE`)** · caché `count_semantic` `4.8 ms` (`0` llamadas GPU) |
+| **RULER** `cwe + fwe @ 32K` (`n=20`) | Qwen4 `99.5%` (`344.8s`) · Qwen3.8 `85.0%` (`1194.5s`) | — | **`99.5%`** (`23.6s`*) · **`85.0%`** (`1265.2s`, passthrough sin degradación) |
+| **NoLiMa v2** (`216K > 131K` Qwen4 / `185K > 106K` Qwen3.8) | `HTTP 400` (`cp B`) | — | **0 HTTP 400** (Qwen4: `2/2` literal, `3/6` NoLiMa; Qwen3.8: `1/2` literal, `0/6` NoLiMa) |
 
-### 👉 [**Abrir el dossier interactivo de benchmarks**](https://jonidimo.github.io/sfoltire/) — trilingüe, oscuro/claro, sin CDNs externos
+*\*Divulgación honesta: en `RULER` de Qwen4 (`99.5%` vs `99.5%`) y `LongMemEval` (`3/5` vs `4/5`, heurística regex, 1 `finish_reason: "length"` con `max_tokens=500`), `direct` corrió justo antes de `sfoltire` y calentó el prefix cache de TabbyAPI. En `B1/B2` sintético sin loop ejecutor de tools, `xhigh` emitió `tool_calls` ocasionalmente (Qwen4 `B1 xhigh sfoltire` `0/8`; Qwen4 `B2 xhigh` recheck EOQ `1/8` → `8/8` en reintento); Qwen3.8 `B2 xhigh sfoltire` se detuvo antes (`0/8`, `758` tokens de salida) mientras `low` pasó `8/8`. Todos los detalles están en [`docs/index.html`](docs/index.html).*
 
-## Arquitectura
+### 👉 [**Abrir el dossier interactivo de benchmarks**](https://jonidimo.github.io/sfoltire/) — trilingüe (`ES`/`EN`/`ZH`), oscuro/claro, sin CDNs externos
 
-```mermaid
-flowchart LR
-  A["Coding Agent<br/>(Pi / OpenCode / Hermes)"] --> G["sfoltire Gateway<br/>:8083"]
-  subgraph S["sfoltire"]
-    direction TB
-    G --> R["Prefix-Safe ReFold"]
-    G --> T["Epistemic Truth Ledger"]
-    G --> H["4-Leg Hybrid Search<br/>PostgreSQL 17 + pgvector"]
-    G --> M["Media Normalizer"]
-  end
-  R --> L["Local LLM<br/>(TabbyAPI / llama.cpp / LM Studio / Ollama)"]
-  T --> L
-  H --> L
-  M --> L
-```
+## Novedades de `v0.2.0`
 
-## Inicio rápido (instalador, Docker o binario nativo)
+- **Sub-chunks Small-to-Big + CSLS (`003`/`004`):** tabla `memory_block_chunks` (`halfvec(1024)` + HNSW), mitigación de hubness `CSLS`, compresión `LZ4` y fusión dinámica **DBSF** (`dbsf_fuse`) con `expand_terms`, `regex` y `since`.
+- **EOQ `EpochPolicy` dinámico y Rollup sin pérdida:** umbral de barrido cerrado `H_dyn` calculado desde el piso irreducible `L_floor`, `preserve_prefix_below_watermark`, inmunidad `is_folded_stub`, colapso de near-duplicates (`[DELTA vs mem:...]`), rollups episódicos (`[sfoltire_archive: ...]`) y evicción por distancia AST (`d_AST`) con *soft page-fault* (`[sfoltire_reread: ...]`).
+- **Truth Ledger `v2.1` e Inspector Explicable Web UI (`008`/`009`):** `VERIFIED_TRUE` condicionado a testigo determinista, preflight `dry_run`, validación cerrada de `#Lx-Ly`, selectores `#json:/ptr=val`, adjudicación ciega cross-familia (`truth_adjudicate`), estados `CONTESTED`/`CONSENSUS_SUPPORTED`, baja lógica auditada y drawer maestro-detalle en vivo (`GET /v1/truth/{id}/detail`).
+- **Conteo global exhaustivo (`007`):** `count_exact` (`VERIFIED_TRUE`, sin doble conteo AST) y `count_semantic` (`SEMANTIC_ESTIMATE` con caché SQL).
+- **Multi-Upstream, traductores nativos y MCP HTTP:** `/u/<alias>/v1`, `/p/<slug>/u/<alias>/v1`, **`/v1/messages`** (Anthropic / Claude Code), **`/v1/responses`** (OpenAI Responses / Codex CLI), **`POST /mcp`** integrado (y `/p/<slug>/mcp`), integración con `Gentle Shell` y `sfoltire gc`.
+- **Embedder multi-arch liviano:** Docker Compose ahora usa **`Harrier-OSS-0.6B` ONNX INT8** (`amd64`/`arm64`, ~373 MB vs ~2.3 GB `bge-m3` TEI, disponible con `--profile tei`).
+- **Identidad visual unificada y resiliencia del embedder:** emblema coherente entre favicon, barra lateral y bandeja de Windows, más filtrado de IDs huérfanos para evitar rollbacks FK en `db/store.rs` / `embed.rs`.
 
-**Windows 10 / 11 / LTSC (PowerShell)** - el instalador detecta Docker/WSL, PostgreSQL, puertos de LLM locales y harnesses de código, verifica el SHA-256 del release y ofrece un menú numerado (**[1] Instalación Nativa Completa** — PostgreSQL 17 portable + pgvector en `%LOCALAPPDATA%\Programs\sfoltire`, sin Docker y sin privilegios de Administrador; **[2] Stack Docker completo**; binario nativo + bandeja, integración de harnesses, helper WSL2 para LTSC y **[u] Desinstalar**):
+## Inicio rápido (cero configuración manual de BD)
+
+**Windows 10 / 11 / LTSC (PowerShell)** — detecta Docker/WSL, PostgreSQL, puertos LLM y harnesses, verifica SHA-256 y muestra menú numerado (**[1] Instalación Nativa Completa** — PostgreSQL 17 portable + `pgvector` precompilado bajo `%LOCALAPPDATA%\Programs\sfoltire`, sin Docker ni Administrador; **[2] Stack Docker completo**; binario + bandeja, integración de harnesses, selector de embedder, helper WSL2 + Docker Engine en builds antiguos y **[u] Desinstalar**):
 
 ```powershell
 irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex
 ```
 
-Si preferís inspeccionarlo primero:
-
-```powershell
-irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 -OutFile install.ps1
-notepad install.ps1
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-**Linux / macOS** - mismo menú (binario en `~/.local/bin`, stack Docker, integración de harnesses):
+**Linux / macOS** — mismo menú interactivo (Docker Compose, binario en `~/.local/bin`, integración de harnesses, desinstalación):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh | bash
-# inspeccionar primero:
-curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh -o install.sh
-less install.sh && bash install.sh
 ```
 
-**Modo Nativo Completo (cero Docker, cero admin).** En Windows corré el instalador desde un PowerShell normal, sin elevar ( `initdb.exe` rechaza tokens de Administrador) y elegí `[1]`: descarga binarios del release verificados por SHA-256 más el zip portable oficial de PostgreSQL 17.12 de EDB, extrae el pgvector compilado por nuestro propio workflow de release (nunca un `vector.dll` de terceros), inicializa un cluster en `%LOCALAPPDATA%\sfoltire\pgdata` con `--encoding=UTF8 --locale=C` y contraseña generada al azar (re-ejecutar nunca borra datos existentes ni la contraseña del `.env`), configura opcionalmente un embedder local `llama-server`, corre `sfoltire migrate`, instala los accesos del Menú Inicio y lanza la bandeja — que después supervisa el PostgreSQL portable y el embedder y siempre apaga PostgreSQL con `pg_ctl stop -m fast`. En Linux/macOS la ruta nativa instala PostgreSQL 17 + pgvector vía el repositorio apt de PGDG (Debian/Ubuntu) o Homebrew para PostgreSQL con pgvector v0.8.7 compilado desde fuente contra él (macOS; el formula pgvector de Homebrew solo apunta a majors de PostgreSQL más nuevos).
-
-**Desinstalación (1 comando).** Windows: menú `[u]` en `install.ps1`, el acceso **Uninstall sfoltire** del Menú Inicio, o `irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/uninstall.ps1 | iex` (`-Purge` también borra los datos del usuario). Linux/macOS: menú `[u]`, o `curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/uninstall.sh | bash` (`--purge` borra `~/.sfoltire`). Ambos detienen solo los procesos que inició sfoltire, corren `sfoltire integrate --uninstall --all`, quitan accesos y entradas del PATH, y conservan los datos salvo que confirmes `[y/N]` (default No) o pases `-Purge`/`--purge`.
-
-**Docker Compose (cualquier OS)**
+**Docker Compose (cualquier OS, baja imágenes precompiladas de `ghcr.io`):**
 
 ```bash
 git clone https://github.com/jonidimo/sfoltire.git
@@ -87,135 +84,55 @@ cp .env.example .env   # configurá SFOLTIRE_UPSTREAM con tu LLM local
 docker compose up -d
 ```
 
-**PowerShell (Windows, Docker Desktop)**
-
-```powershell
-git clone https://github.com/jonidimo/sfoltire.git
-cd sfoltire
-Copy-Item .env.example .env
-docker compose up -d
-```
-
-Luego abrí `http://localhost:8083` (interfaz web) y apuntá tu agente de código (`pi`, `opencode`, Hermes, ...) a `http://localhost:8083/v1`. El primer arranque descarga ~2.3 GB de pesos de `bge-m3` (quedan en un volumen de Docker).
-
-> [!IMPORTANT]
-> **Conectividad host en Windows + Docker Desktop.** Para que `host.docker.internal` llegue a tu LLM local, activá **"Serve on Local Network"** en LM Studio, o ejecutá `llama-server` / TabbyAPI con `--host 0.0.0.0`, y permití la app en **redes privadas** en el Firewall de Windows.
->
-> **¿Laptop modesta?** Corré el LLM en otra máquina: `SFOLTIRE_UPSTREAM=http://<IP-LAN-DEL-LLM>:8080/v1`.
-
-**Binarios nativos:** `.exe` (Windows) y paquetes Linux y macOS en [GitHub Releases](https://github.com/jonidimo/sfoltire/releases). Levantá Postgres + embedder con `docker compose up -d postgres embedder` y luego `sfoltire migrate && sfoltire serve`.
+Abrí `http://localhost:8083` (interfaz web) y apuntá tus agentes a:
+- OpenAI Chat: `http://127.0.0.1:8083/v1` (o aislado por KB `http://127.0.0.1:8083/p/<slug>/v1`, por upstream `http://127.0.0.1:8083/u/<alias>/v1`, o `/p/<slug>/u/<alias>/v1`)
+- Anthropic Messages (Claude Code): `http://127.0.0.1:8083/v1/messages`
+- OpenAI Responses (Codex CLI): `http://127.0.0.1:8083/v1/responses`
+- MCP Streamable HTTP: `http://127.0.0.1:8083/mcp` (o `/p/<slug>/mcp`)
 
 ```text
- Cline · Roo Code · OpenCode · Pi · MinAgent · Cherry Studio · Open WebUI
-        └──► sfoltire :8083  (gateway de contexto · RAG · ReFold · pizarra)
-                └──► Ollama · LM Studio · llama.cpp · TabbyAPI (:8080 / :1234 / :11434)
-        apuntá la base URL OpenAI de cada cliente a http://127.0.0.1:8083/v1
+ Claude Code · Codex CLI · OpenCode · Pi · Gentle Shell · Hermes · Cursor · Cline
+        └──► sfoltire :8083  (gateway · RAG DBSF · ReFold EOQ · Truth Ledger v2.1 · /mcp)
+                └──► Local (TabbyAPI / llama.cpp / LM Studio / Ollama) o Cloud (/u/<alias>/v1)
 ```
 
-> **OpenCode + Ollama:** dejá intacto el provider nativo `ollama` de OpenCode y agregá un provider `sfoltire` separado con `baseURL` en `http://127.0.0.1:8083/v1`; pisar el `baseURL` de `ollama` rompe el descubrimiento por `/api/tags` (`UnsupportedPackageError`). Las sesiones abiertas necesitan `/models` una vez para tomar el provider nuevo.
->
-> **Ollama devuelve HTTP 400 en chats largos:** su fachada OpenAI usa 4096 tokens por defecto sin importar la ventana del modelo; arrancá `ollama serve` con `OLLAMA_CONTEXT_LENGTH=32768` (o tu ventana real); sfoltire lee el valor vivo desde `/api/ps`.
+> [!TIP]
+> **Desinstalación (1 comando):** Windows: menú `[u]` en `install.ps1` o `irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/uninstall.ps1 | iex` (`-Purge` borra datos). Linux/macOS: menú `[u]` o `curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/uninstall.sh | bash` (`--purge` borra `~/.sfoltire`).
 
-## Windows sin Docker (Windows 10 LTSC / `.exe` nativo)
+> [!IMPORTANT]
+> **Windows + Docker Desktop:** activá **"Serve on Local Network"** en LM Studio o corré `llama-server` / TabbyAPI con `--host 0.0.0.0` para que `host.docker.internal` llegue al LLM. En **Windows 10 LTSC 2021** (`21H2`), Docker Desktop no está soportado — usá la opción **`[1]` Nativa Completa** (PG17 portable + `pgvector`, sin Admin) o la opción **`[6]`** (WSL2 + Ubuntu + Docker Engine).
 
-Docker Desktop ahora exige Windows 10 22H2 (build 19045) o Windows 11 23H2+, así que en **Windows 10 LTSC 2021** (`21H2`, build `19044`) el instalador muestra *"We've detected that you have an incompatible version of Windows"*, y LTSC no tiene actualización a 22H2. Alternativa nativa:
-
-1. Descargá `sfoltire-windows-x86_64.zip` de [Releases](https://github.com/jonidimo/sfoltire/releases) y descomprimilo, por ejemplo en `C:\sfoltire`.
-2. Copiá `.env.example` a `.env` junto a `sfoltire.exe` (se carga solo al arrancar; las variables de entorno reales tienen prioridad).
-3. Apuntá `DATABASE_URL` a PostgreSQL 17 con `pgvector` + `pg_trgm`:
-   - **Servidor en la LAN (sin instalar nada):** `DATABASE_URL=postgres://<usuario>:<clave>@<IP-LAN>:5433/sfoltire`
-   - **PostgreSQL 17 nativo:** instalador de EDB + compilar `pgvector` con Visual Studio C++ y `nmake` (ver el README de pgvector); las migraciones crean las extensiones (el usuario necesita permiso, o corré `CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;` como superusuario en la base y en `template1`).
-4. Configurá los endpoints compatibles con OpenAI:
-   - `SFOLTIRE_UPSTREAM=http://127.0.0.1:8080/v1` (llama.cpp, LM Studio, Ollama, TabbyAPI, ...)
-   - `SFOLTIRE_EMBED_URL=http://127.0.0.1:8082` (por ejemplo `llama-server --embedding`) o `SFOLTIRE_EMBED_DISABLED=true` para arrancar sin la pata vectorial.
-   - Sin Docker no existe `host.docker.internal`: usá `127.0.0.1` o la IP de LAN de la máquina.
-5. Desde PowerShell (no hagas doble clic en el `.exe`: ahora imprime los comandos y espera Enter):
-
-   ```powershell
-   .\sfoltire.exe migrate
-   .\sfoltire.exe serve
-   ```
-
-6. Abrí `http://127.0.0.1:8083`.
-7. Opcional: doble clic en **`sfoltire-tray.exe`** para modo silencioso en segundo plano. Muestra un ícono de bandeja con estado en vivo (verde = online + DB OK, ámbar = arrancando/degradado, rojo = detenido), supervisa `sfoltire.exe serve` sin dejar procesos huérfanos, y su menú contextual ofrece `Open Web UI`, `Run Doctor`, logs/`.env`, instalar/quitar accesos del Menú Inicio y el toggle **Start with Windows**.
-
-`ffmpeg` en el `PATH` solo hace falta para entradas de video. Si PostgreSQL, el LLM o el embedder están en otra máquina, apuntá las tres URLs a ese host y abrí los puertos `5433`, `8080` y `8082` en su firewall.
-
-## Imagen Docker precompilada y primer arranque
-
-`docker compose up -d` baja `ghcr.io/jonidimo/sfoltire:latest` (publicada en cada release `v*`) en lugar de compilar Rust en tu máquina. Para compilar desde este checkout, comentá `image:` y descomentá `build: .` en `docker-compose.yml`.
-
-```bash
-sfoltire doctor   # solo lectura: DB + pgvector/pg_trgm, embedder, upstream, docker/ffmpeg
-sfoltire init     # asistente interactivo, escribe .env (solo con TTY)
-sfoltire integrate # conecta MCP + Agent Skill en los harnesses detectados
-```
-
-`doctor` sale con `0` si está todo listo, `1` con advertencias (por ejemplo falta `ffmpeg` o el embedder es opcional) y `2` si PostgreSQL no es alcanzable. Nunca imprime claves: la URL de la base se muestra enmascarada.
-
-`init` detecta los puertos locales de Postgres, embedder y LLM, y ofrece cuatro topologías:
-
-| # | Topología | Qué corre dónde |
-| --- | --- | --- |
-| 1 | Todo local | Postgres + embedder + LLM en esta máquina |
-| 2 | Memoria local + LLM en LAN | Postgres y embedder locales, LLM en la LAN |
-| 3 | Cliente liviano LAN | Postgres + embedder + LLM en un host de la LAN (cliente sin instalación) |
-| 4 | Mínimo / sin embedder | Postgres y LLM locales, `SFOLTIRE_EMBED_DISABLED=true` |
-
-La topología 3 es el camino sin instalación: una laptop usa un servidor de la LAN sin instalar PostgreSQL, embedder ni modelo localmente. `init` se niega a correr sin TTY; `serve` y `mcp` nunca piden input.
-
-### Conectar tu harness de código: `sfoltire integrate`
-
-```bash
-sfoltire integrate                          # menú numerado de harnesses detectados
-sfoltire integrate --all                     # todos los detectados
-sfoltire integrate --harness opencode --dry-run
-sfoltire integrate --uninstall               # quita solo las entradas de sfoltire
-```
-
-Detecta OpenCode, Claude Code, Pi, Hermes, Antigravity, Cursor, LM Studio y un MinAgent local al proyecto (`.minagent/mcp.json`) en sus directorios de configuración estándar, instala el Agent Skill portable en `~/.agents/skills/sfoltire/SKILL.md` para pi/opencode (el mismo `skills/sfoltire/SKILL.md` del repo, embebido en el binario; `--no-skill` lo omite) y fusiona el servidor MCP de sfoltire (`sfoltire mcp`, con `cwd` fijado al directorio del binario) en la configuración de cada harness sin pisar otros providers ni servidores MCP. Todo archivo modificado se respalda antes a `<archivo>.bak`; la edición es quirúrgica — solo se agrega o refresca la entrada `sfoltire`, así que los comentarios, las claves ajenas, el formato y cualquier campo extra que ya tuviera esa entrada (`environment`, `timeout`, ...) se conservan. Para Pi imprime el snippet de provider `http://127.0.0.1:8083/v1` (más el fallback CLI `sfoltire query`). Para OpenCode imprime un bloque de provider `sfoltire` listo para copiar con esa misma URL y advierte que no se debe tocar el provider nativo `ollama`. Para Hermes imprime un snippet YAML no destructivo que lo enruta por sfoltire y sube/desactiva la compactación interna de Hermes para que los dos compresores no peleen. `--dry-run` muestra lo que cambiaría, `--uninstall` quita solo las entradas de sfoltire, y nunca pregunta si stdin no es una TTY.
-
-> **Windows 10 LTSC + Docker:** Docker Desktop no se instala en LTSC 2021. Usá WSL2 con Docker Engine dentro de la distro (corré `docker compose up -d` desde el repo montado), o el camino nativo `.exe` de arriba. La opción `[4]` de `scripts/install.ps1` automatiza WSL2 + Ubuntu 24.04 + Docker Engine.
+> **OpenCode + Ollama:** mantené intacto el provider nativo `ollama` de OpenCode y agregá uno separado llamado `sfoltire` apuntando a `http://127.0.0.1:8083/v1`. En Ollama arrancá `ollama serve` con `OLLAMA_CONTEXT_LENGTH=32768` (o tu ventana real).
 
 ## Comparación con el ecosistema
 
 | Capa | Ejemplos | Cómo funciona | Relación |
 | --- | --- | --- | --- |
-| Filtro CLI | `RTK` | Filtra la salida de comandos antes de que llegue al agente | Complementario |
-| Plugins MCP | `Context Mode`, `LeanCTX` | Herramientas/hooks del lado del agente que este debe adoptar | Otra capa |
+| Filtro CLI | `RTK` | Filtra salida de comandos antes de llegar al agente | Complementario |
+| Plugins MCP | `Context Mode`, `LeanCTX` | Herramientas/hooks del lado del agente | Otra capa |
 | Gateway HTTP transparente | `Headroom` | Proxy compatible con OpenAI sin plugins | Misma capa |
-| Gateway HTTP transparente | **`sfoltire`** | Mismo modelo de proxy, afinado para GPUs locales de 24 GB: preservación del prefijo KV bajo el watermark, rescate multimedia local, pizarra epistémica en PostgreSQL 17 | — |
+| Gateway HTTP transparente | **`sfoltire`** | Optimizado para 1 GPU local: `EpochPolicy` EOQ + preservación KV, rescate multimedia, RAG `DBSF` de 4 patas, Truth Ledger `v2.1`, `/v1/messages`, `/v1/responses`, `/mcp` | — |
 
-## Limitaciones honestas y hoja de ruta v0.2
+## Limitaciones honestas
 
-- **Top-K, no conteo global:** la búsqueda híbrida devuelve los fragmentos más relevantes; el conteo/agregación exhaustivo (SQL / map-reduce) está previsto para v0.2.
-- **Registro de eventos anti-bucle** para detectar y cortar bucles de agentes.
-- **Benchmarks externos:** `LongMemEval`, `NoLiMa`, `RULER`.
-- **Plegado de audio opcional.**
-- Requiere PostgreSQL 17 + `pgvector` y un endpoint de embeddings compatible con OpenAI. El resultado `B4` es una sola corrida (`n=1`).
+- **Cola de embeddings en proceso:** los trabajos de embedding en background corren dentro de `sfoltire serve`; múltiples réplicas requieren una cola externa.
+- **Techo `halfvec(1024)`:** vectores menores (`384/512/768d`) se rellenan con ceros preservando la similitud coseno; modelos `>1024d` se truncan salvo cambiar el tipo de columna.
+- **Recall implícito NoLiMa 1-hop:** bajo desborde extremo (`185K–216K` crudos), las agujas literales sobreviven bien (`2/2` Qwen4, `1/2` Qwen3.8), mientras las consultas implícitas sin solape léxico siguen siendo más difíciles post-plegado (`3/6` Qwen4, `0/6` Qwen3.8).
+- **Sesiones cortas bajo watermark:** debajo del 45% casi no se pliega; `B4 Pi` (`n=3`) preserva KV cache (`81.7%` vs `82.3%` en Qwen4 `low`, `88.1%` vs `87.9%` en Qwen3.8 `low`).
+- **Token Bearer único estático:** adecuado para loopback y LAN confiable, no para RBAC multi-tenant.
 
-## Capas de la arquitectura
+---
 
-1. **Transporte y decodificación restringida:** passthrough HTTP/SSE byte a byte; respeta `response_format`, `tools` y gramáticas GBNF.
-2. **ReFold con estado y memoria:** plegado priorizado por errores sobre el watermark, normalización de imágenes 4K y keyframes de video, recuperación RRF de 4 patas + Personalized PageRank.
-3. **Validación de esquemas en la app:** Pydantic / Zod / Serde viven en tu aplicación; el proxy no inyecta rechazos 4xx.
-4. **Ejecución y verdad epistémica:** tests, diagnósticos `tree-sitter` y un libro bitemporal (`VERIFIED_TRUE` / `FALSIFIED` / `CLAIMED` / `STALE`).
+## Servidor MCP (`11` herramientas — `stdio` y HTTP `/mcp`)
 
-## Resiliencia de streaming
+`recall_memory`, `search_hybrid`, `list_projects`, `upsert_project`, `truth_query`, `report_fact`, `truth_adjudicate`, `blackboard_stats`, `count_exact`, `count_semantic`, `code_inspect`.
 
-`SFOLTIRE_STREAM_IDLE_TIMEOUT_SECS` (`120`, `0` = desactivado) es el watchdog de inactividad por chunk del SSE: si el upstream se detiene, el stream se cierra con un chunk sintético `finish_reason: "length"` y `[DONE]`, nunca con `stop`. `SFOLTIRE_LOOP_MAX_REASONING_CHARS` (`32000`, `0` = ilimitado) limita el razonamiento desbocado cuando `loop_break` está activo; en Ollama/LM Studio de un solo puerto se usa el detector léxico puro (sin embedder) para evitar contención.
+## Comandos CLI principales
 
-## Servidor MCP (8 herramientas)
-
-`sfoltire mcp` (stdio): `recall_memory`, `search_hybrid`, `list_projects`, `upsert_project`, `truth_query`, `report_fact`, `blackboard_stats`, `code_inspect`.
-
-## Pruebas
-
-```bash
-cargo fmt --all -- --check
-cargo test --workspace -- --test-threads=8
+```text
+sfoltire serve | migrate | doctor | init | integrate | index | watch | mcp | query | bench | hygiene | gc
 ```
 
 ## Más información
 
-La referencia técnica completa (API, MCP, variables de entorno, tablas de benchmark detalladas) está en [README.md](README.md) (inglés) y en el [dossier interactivo](https://jonidimo.github.io/sfoltire/), que es trilingüe.
+La referencia técnica completa (rutas HTTP, variables de entorno, detalles de `integrate` y tablas completas de benchmarks) está en [README.md](README.md) (inglés), [CHANGELOG.md](CHANGELOG.md) y en el [dossier interactivo](https://jonidimo.github.io/sfoltire/) (`ES`/`EN`/`ZH`).

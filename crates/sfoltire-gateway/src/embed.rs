@@ -1189,7 +1189,36 @@ pub async fn embed_batch_with_bank(
     jobs: &[EmbedJob],
     query_bank: Option<&crate::csls::QueryBank>,
 ) -> Result<(), GatewayError> {
-    let encoded = encode_jobs_with_client_and_bank(client, jobs, query_bank).await?;
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let pairs: Vec<(String, String)> = jobs
+        .iter()
+        .map(|j| (j.mem_id.clone(), j.project.clone()))
+        .collect();
+    let live = store::filter_existing_block_pairs(pool, &pairs).await?;
+    let live_jobs: Vec<EmbedJob> = jobs
+        .iter()
+        .filter(|j| {
+            live.contains(&(
+                sfoltire_core::strip_nul(&j.mem_id),
+                sfoltire_core::strip_nul(&j.project),
+            ))
+        })
+        .cloned()
+        .collect();
+    let skipped = jobs.len() - live_jobs.len();
+    if skipped > 0 {
+        tracing::debug!(
+            skipped,
+            remaining = live_jobs.len(),
+            "dropped orphaned embedding jobs for deleted blocks"
+        );
+    }
+    if live_jobs.is_empty() {
+        return Ok(());
+    }
+    let encoded = encode_jobs_with_client_and_bank(client, &live_jobs, query_bank).await?;
     if encoded.is_empty() {
         return Ok(());
     }

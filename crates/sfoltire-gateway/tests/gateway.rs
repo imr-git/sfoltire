@@ -14560,3 +14560,98 @@ async fn truth_v2_1_soft_revoke_detail_qualifies_scope_and_blackboard_stats(pool
 
     srv.abort();
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn replace_block_chunks_skips_deleted_blocks_without_aborting_batch(pool: PgPool) {
+    let proj = "embed-fk-race";
+    let mut live_blk = block(proj, "read", "live.rs", "f", "pub fn live() {}\n", None);
+    live_blk.mem_id = "mem:live-1".to_string();
+    let mut wrong_proj_blk = block(
+        "other-proj",
+        "read",
+        "other.rs",
+        "g",
+        "pub fn other() {}\n",
+        None,
+    );
+    wrong_proj_blk.mem_id = "mem:other-1".to_string();
+    store::upsert_memory_blocks(&pool, &[live_blk, wrong_proj_blk])
+        .await
+        .unwrap();
+
+    let pairs = vec![
+        ("mem:live-1".to_string(), proj.to_string()),
+        ("mem:deleted-1".to_string(), proj.to_string()),
+        ("mem:other-1".to_string(), proj.to_string()),
+    ];
+    let existing = store::filter_existing_block_pairs(&pool, &pairs)
+        .await
+        .unwrap();
+    assert_eq!(existing.len(), 1);
+    assert!(existing.contains(&("mem:live-1".to_string(), proj.to_string())));
+
+    let vec_hv = vector_for("embed-fk-race");
+    let batch = vec![
+        EncodedBlockChunks {
+            mem_id: "mem:deleted-1".to_string(),
+            project: proj.to_string(),
+            centroid: vec_hv.clone(),
+            raw_dim: 1024,
+            chunks: vec![EncodedChunk {
+                chunk_idx: 0,
+                line_start: 1,
+                line_end: 1,
+                chunk_chars: 12,
+                embedding: vec_hv.clone(),
+                hub_baseline: None,
+            }],
+        },
+        EncodedBlockChunks {
+            mem_id: "mem:other-1".to_string(),
+            project: proj.to_string(),
+            centroid: vec_hv.clone(),
+            raw_dim: 1024,
+            chunks: vec![EncodedChunk {
+                chunk_idx: 0,
+                line_start: 1,
+                line_end: 1,
+                chunk_chars: 12,
+                embedding: vec_hv.clone(),
+                hub_baseline: None,
+            }],
+        },
+        EncodedBlockChunks {
+            mem_id: "mem:live-1".to_string(),
+            project: proj.to_string(),
+            centroid: vec_hv.clone(),
+            raw_dim: 1024,
+            chunks: vec![EncodedChunk {
+                chunk_idx: 0,
+                line_start: 1,
+                line_end: 1,
+                chunk_chars: 16,
+                embedding: vec_hv,
+                hub_baseline: None,
+            }],
+        },
+    ];
+    let updated = store::replace_block_chunks_and_centroids(&pool, &batch)
+        .await
+        .unwrap();
+    assert_eq!(updated, 1);
+
+    let live_chunks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_block_chunks WHERE project = $1 AND block_id = 'mem:live-1'",
+    )
+    .bind(proj)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(live_chunks, 1);
+    let other_emb: Option<i16> =
+        sqlx::query_scalar("SELECT embedding_dim FROM memory_blocks WHERE mem_id = 'mem:other-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(other_emb.is_none());
+}

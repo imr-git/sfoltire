@@ -1,47 +1,48 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="280" viewBox="0 0 900 280" role="img" aria-labelledby="t d">
-  <title id="t">sfoltire headline benchmarks</title>
-  <desc id="d">B5 overflow: Direct 0/8, Headroom 0/8, sfoltire 8/8 (41.4K peak). B2 peak context: Direct 98.9K, Headroom 97.8K, sfoltire 29.8K (-69.8%). B7 stale-context contradiction: Direct 0/4, Headroom 0/4, sfoltire 4/4.</desc>
-  <rect width="900" height="280" rx="16" fill="#0d1117"/>
-  <rect x="0.5" y="0.5" width="899" height="279" rx="16" fill="none" stroke="#30363d"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="288" viewBox="0 0 900 288" role="img" aria-labelledby="t d">
+  <title id="t">sfoltire v0.2.0 headline benchmarks</title>
+  <desc id="d">B5 overflow on Qwen4 (185K raw vs 131K ctx): Direct 0/8 HTTP 400, Headroom 0/8 HTTP 400, sfoltire 8/8 (41.0K-41.8K peak). B2 peak context (~65K Python code, Qwen4): Direct 96.7K-98.9K, Headroom 96.7K-100.0K, sfoltire 29.8K-33.7K (-65.9% to -69.2%). B7/B8 Truth v2.1 and OOLONG exact counting: Direct/Headroom Truth 0/4 and Top-K literal count 0/30, sfoltire 4/4 Truth (T1-T9) and 30/30 exact count.</desc>
+  <rect width="900" height="288" rx="16" fill="#0d1117"/>
+  <rect x="0.5" y="0.5" width="899" height="287" rx="16" fill="none" stroke="#30363d"/>
   <g font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
-    <text x="450" y="34" text-anchor="middle" font-size="16" font-weight="700" fill="#f0f6fc">sfoltire · verified headline results (RTX 3090 24 GB)</text>
+    <text x="450" y="34" text-anchor="middle" font-size="16" font-weight="700" fill="#f0f6fc">sfoltire v0.2.0 · verified headline results (RTX 3090 24 GB)</text>
     <g>
-      <rect x="20" y="52" width="270" height="208" rx="12" fill="#161b22" stroke="#30363d"/>
+      <rect x="20" y="52" width="270" height="216" rx="12" fill="#161b22" stroke="#30363d"/>
       <text x="36" y="80" font-size="14" font-weight="700" fill="#f0f6fc">B5 True &gt;131K Overflow</text>
-      <text x="36" y="98" font-size="12" fill="#9da7b3">185K raw tokens vs 131K ctx</text>
+      <text x="36" y="98" font-size="12" fill="#9da7b3">Qwen4 · 185K raw vs 131K ctx</text>
       <text x="36" y="132" font-size="13" fill="#9da7b3">Direct</text>
       <text x="274" y="132" text-anchor="end" font-size="13" font-weight="600" fill="#ff7b72">0/8 (HTTP 400)</text>
       <text x="36" y="158" font-size="13" fill="#9da7b3">Headroom</text>
       <text x="274" y="158" text-anchor="end" font-size="13" font-weight="600" fill="#ff7b72">0/8 (HTTP 400)</text>
-      <rect x="32" y="178" width="246" height="68" rx="8" fill="#0f2d1a" stroke="#3fb950"/>
-      <text x="44" y="198" font-size="12" font-weight="700" fill="#7ee787">sfoltire</text>
-      <text x="44" y="232" font-size="26" font-weight="800" fill="#56d364">8/8</text>
-      <text x="268" y="232" text-anchor="end" font-size="14" font-weight="700" fill="#7ee787">(41.4K peak)</text>
+      <rect x="32" y="180" width="246" height="72" rx="8" fill="#0f2d1a" stroke="#3fb950"/>
+      <text x="44" y="200" font-size="12" font-weight="700" fill="#7ee787">sfoltire (low / xhigh)</text>
+      <text x="44" y="236" font-size="26" font-weight="800" fill="#56d364">8/8</text>
+      <text x="268" y="236" text-anchor="end" font-size="13" font-weight="700" fill="#7ee787">41.0K–41.8K peak</text>
     </g>
     <g>
-      <rect x="315" y="52" width="270" height="208" rx="12" fill="#161b22" stroke="#30363d"/>
+      <rect x="315" y="52" width="270" height="216" rx="12" fill="#161b22" stroke="#30363d"/>
       <text x="331" y="80" font-size="14" font-weight="700" fill="#f0f6fc">B2 Peak Context</text>
-      <text x="331" y="98" font-size="12" fill="#9da7b3">~65K Python code</text>
+      <text x="331" y="98" font-size="12" fill="#9da7b3">Qwen4 · ~65K Python code</text>
       <text x="331" y="132" font-size="13" fill="#9da7b3">Direct</text>
-      <text x="569" y="132" text-anchor="end" font-size="13" font-weight="600" fill="#f0f6fc">98.9K</text>
+      <text x="569" y="132" text-anchor="end" font-size="13" font-weight="600" fill="#f0f6fc">96.7K–98.9K</text>
       <text x="331" y="158" font-size="13" fill="#9da7b3">Headroom</text>
-      <text x="569" y="158" text-anchor="end" font-size="13" font-weight="600" fill="#f0f6fc">97.8K</text>
-      <rect x="327" y="178" width="246" height="68" rx="8" fill="#0f2d1a" stroke="#3fb950"/>
-      <text x="339" y="198" font-size="12" font-weight="700" fill="#7ee787">sfoltire</text>
-      <text x="339" y="232" font-size="26" font-weight="800" fill="#56d364">29.8K</text>
-      <text x="563" y="232" text-anchor="end" font-size="14" font-weight="700" fill="#7ee787">(-69.8%)</text>
+      <text x="569" y="158" text-anchor="end" font-size="13" font-weight="600" fill="#f0f6fc">96.7K–100.0K</text>
+      <rect x="327" y="180" width="246" height="72" rx="8" fill="#0f2d1a" stroke="#3fb950"/>
+      <text x="339" y="200" font-size="12" font-weight="700" fill="#7ee787">sfoltire (off / low / xhigh*)</text>
+      <text x="339" y="236" font-size="25" font-weight="800" fill="#56d364">29.8K</text>
+      <text x="563" y="236" text-anchor="end" font-size="13" font-weight="700" fill="#7ee787">to 33.7K (-66%+)</text>
     </g>
     <g>
-      <rect x="610" y="52" width="270" height="208" rx="12" fill="#161b22" stroke="#30363d"/>
-      <text x="626" y="80" font-size="14" font-weight="700" fill="#f0f6fc">B7 Stale-Context</text>
-      <text x="626" y="98" font-size="12" fill="#9da7b3">Contradiction</text>
-      <text x="626" y="132" font-size="13" fill="#9da7b3">Direct</text>
-      <text x="864" y="132" text-anchor="end" font-size="13" font-weight="600" fill="#ff7b72">0/4</text>
-      <text x="626" y="158" font-size="13" fill="#9da7b3">Headroom</text>
-      <text x="864" y="158" text-anchor="end" font-size="13" font-weight="600" fill="#ff7b72">0/4</text>
-      <rect x="622" y="178" width="246" height="68" rx="8" fill="#0f2d1a" stroke="#3fb950"/>
-      <text x="634" y="198" font-size="12" font-weight="700" fill="#7ee787">sfoltire</text>
-      <text x="634" y="232" font-size="26" font-weight="800" fill="#56d364">4/4</text>
+      <rect x="610" y="52" width="270" height="216" rx="12" fill="#161b22" stroke="#30363d"/>
+      <text x="626" y="80" font-size="14" font-weight="700" fill="#f0f6fc">B8 Exact Count &amp; B7 Truth</text>
+      <text x="626" y="98" font-size="12" fill="#9da7b3">OOLONG corpus + Truth v2.1</text>
+      <text x="626" y="132" font-size="13" fill="#9da7b3">Top-K Search (k=5)</text>
+      <text x="864" y="132" text-anchor="end" font-size="13" font-weight="600" fill="#ff7b72">0/30 (0%)</text>
+      <text x="626" y="158" font-size="13" fill="#9da7b3">Direct/Headroom Truth</text>
+      <text x="864" y="158" text-anchor="end" font-size="13" font-weight="600" fill="#ff7b72">0/4 stale</text>
+      <rect x="622" y="180" width="246" height="72" rx="8" fill="#0f2d1a" stroke="#3fb950"/>
+      <text x="634" y="200" font-size="12" font-weight="700" fill="#7ee787">sfoltire count_exact · T1–T9</text>
+      <text x="634" y="236" font-size="26" font-weight="800" fill="#56d364">30/30</text>
+      <text x="858" y="236" text-anchor="end" font-size="13" font-weight="700" fill="#7ee787">T7–T9 PASS</text>
     </g>
   </g>
 </svg>
