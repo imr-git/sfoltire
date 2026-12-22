@@ -43,20 +43,20 @@ Measured on an RTX 3090 (24 GB) with **Qwen4-35B-A3B** (TabbyAPI EXL3, `131,072`
 | Suite | Direct | Headroom `0.46.0` | **sfoltire `v0.2.0`** |
 | --- | --- | --- | --- |
 | **B5** True overflow (Qwen4 `185K > 131K`) | `0/8` (`HTTP 400` T3) | `0/8` (`HTTP 400` T3) | **`8/8`** (`41.0K–41.8K` peak, 4/4 turns) |
-| **B5** True overflow (Qwen3.8 `116K > 106K`) | `0/8` (`HTTP 400` T2) | `0/8` (`HTTP 400` T2) | **`8/8`** (`40.7K–41.2K` peak, 4/4 turns) |
+| **B5** True overflow (Qwen3.8 `116K > 106K`) | `0/8` (`HTTP 400` T2) | `0/8` (`HTTP 400` T2; passthrough — same turns as `direct`, not independent evidence) | **`8/8`** (`40.7K–41.2K` peak, 4/4 turns) |
 | **B2** Peak context (~65K Python, Qwen4 `low`) | `97.3K` (`8/8`) | `97.8K` (`8/8`) | **`31.5K`** (`-67.7%`, `8/8`, `24.8s` vs `41.1s`) |
 | **B1** Sum tokens (Qwen4 `off`/`low`) | `59.3K` / `61.0K` (`8/8`) | `39.4K` / `39.3K` (`8/8`) | **`4.5K` / `10.6K`** (`-92.5%` / `-82.6%`, `8/8`) |
 | **B4** Real agent (`Pi 1.10.0`, `n=3` median) | Qwen4 `low` `9/9` (`82.3%` KV, `18.35s`) | — | **`9/9`** (`81.7%` KV, `14.72s`, peak `6.8K` vs `17.8K`; monotonic KV `3/3`) |
 | **B6** Small-to-Big + `expand_terms` (`299` blocks) | `FTS` `R@1 0.200` / `R@5 0.200` | — | `vector_only` `R@1 0.520` · `3-leg` `R@1 0.760` · **`4-leg 2-hop R@5 1.000`** (`MRR 0.788`, `9.09 ms`) |
 | **B6** 5K-row scale (`2,500` edges, `n=50`) | `FTS` `53.7 ms` P50 | — | **`hybrid_4way 59.2 ms` P50** (`vector_hnsw 0.86 ms`, filtered `1.46 ms`) |
-| **B7** Truth Ledger `v2.1` (`T1–T9`) | — | — | **`T1–T5`, `T6a`, `T7–T9` PASS** (`T9`: fail-closed spans, `dry_run` 0 writes, `#json:/ptr`, soft revoke `0.0%` leak) |
+| **B7** Truth Ledger `v2.1` (`T1–T9`) | — | — | **`T1–T5`, `T6a`, `T7–T9` PASS** (`T9`: fail-closed spans, `dry_run` 0 writes, `#json:/ptr`, soft revoke `0.0%` leak); `T6b_chat_e2e_recall` PARTIAL (passes on `low`, fails on `off`) |
 | **B8** OOLONG global counting | Top-K (`k=5`): `0/30` (`0%`) | — | **`count_exact 30/30` (`VERIFIED_TRUE`)** · `count_semantic` cache `4.8 ms` (`0` GPU calls) |
 | **RULER** `cwe + fwe @ 32K` (`n=20`) | Qwen4 `99.5%` (`344.8s`) · Qwen3.8 `85.0%` (`1194.5s`) | — | **`99.5%`** (`23.6s`*) · **`85.0%`** (`1265.2s`, exact zero-degradation passthrough) |
-| **NoLiMa v2** (`216K > 131K` Qwen4 / `185K > 106K` Qwen3.8) | `HTTP 400` (`cp B`) | — | **0 HTTP 400** (Qwen4: `2/2` literal, `3/6` NoLiMa; Qwen3.8: `1/2` literal, `0/6` NoLiMa) |
+| **NoLiMa v2** (`216K > 131K` Qwen4 / `184K` direct `· 185K` sfoltire `> 106K` Qwen3.8) | `HTTP 400` (`cp B`) | — | **0 HTTP 400** (Qwen4: `2/2` literal, `3/6` NoLiMa; Qwen3.8: `1/2` literal, `0/6` NoLiMa) |
 
 </details>
 
-*\*Honest disclosures: In Qwen4 `RULER` (`99.5%` vs `99.5%`) and `LongMemEval` (`3/5` vs `4/5`, regex heuristic, 1 `finish_reason: "length"` at `max_tokens=500`), `direct` ran immediately before `sfoltire` and warmed TabbyAPI's prefix cache. On single-shot synthetic `B1/B2` without an executing tool loop, `xhigh` occasionally emitted `tool_calls` instead of final code (Qwen4 `B1 xhigh sfoltire` `0/8`; Qwen4 `B2 xhigh` EOQ recheck `1/8` first try → `8/8` retry); Qwen3.8 `B2 xhigh sfoltire` stopped early (`0/8`, `758` completion tokens) while `low` passed `8/8`. Full disclosures live in [`docs/index.html`](docs/index.html).*
+*\*Honest disclosures: In Qwen4 `RULER` (`99.5%` vs `99.5%`) and `LongMemEval` (`3/5` vs `4/5`, regex heuristic, 1 `finish_reason: "length"` at `max_tokens=500`), `direct` ran immediately before `sfoltire` and warmed TabbyAPI's prefix cache. On single-shot synthetic `B1/B2` without an executing tool loop, `xhigh` occasionally emitted `tool_calls` instead of final code (Qwen4 `B1 xhigh sfoltire` `0/8`; Qwen4 `B2 xhigh` EOQ recheck `1/8` first try → `8/8` retry); Qwen3.8 `B2 xhigh sfoltire` stopped early (`0/8`, `758` completion tokens) while `low` passed `8/8`. The Qwen3.8 `Headroom` `B5` arm is passthrough — its turn outcomes are identical to the `direct` arm (both fail the same turns with `HTTP 400`) — so it is not independent evidence. Full disclosures live in [`docs/index.html`](docs/index.html).*
 
 ### 👉 [**Open the interactive benchmark dossier**](https://jonidimo.github.io/sfoltire/) — quadrilingual (`ES`/`EN`/`PT`/`ZH`), dark/light, zero external CDNs
 
@@ -120,11 +120,11 @@ Each project sits at a different layer; this is a factual map, not a ranking.
 | Tool | Layer / Architecture | License & Pricing |
 | --- | --- | --- |
 | **sfoltire v0.2.0** | Transparent HTTP Context Gateway + Streamable HTTP `/mcp` + PG17/`pgvector`/`tree-sitter` + Truth Ledger v2.1 + OOLONG global counting | Apache-2.0 · 100% offline · unlimited tokens |
-| `Headroom` | Transparent HTTP context proxy (our direct empirical comparator in B1–B7) | Apache-2.0 |
-| `HOL Guard + CIGAR` (hol.org) | Commercial agent security firewall + cloud-API compression proxy with Hedera receipts | Closed / freemium (free tier capped at 1M tokens/month) |
-| `LeanCTX` | Rust MCP server (49 tools) + shell hook layer; agent-side tool layer, not a transparent HTTP proxy | Apache-2.0 |
+| `Headroom` | Transparent HTTP context proxy (our direct empirical comparator in B1/B2/B3/B5) | Apache-2.0 |
+| `HOL Guard + CIGAR` (hol.org) | Free desktop app (macOS/Windows/Linux) or `pipx install hol-guard`; open-source local runtime, no model/account/API key. Optional **CIGAR** (Context Intelligence Graph Agentic Runtime): local Apache-2.0 Guard prompt hook that injects `file:line-range` pointers before the prompt | Open-source local runtime · optional cloud plans (HOL = Hashgraph Online): Free $0 / Solo $4.99 / Pro $15 / Team $30 per seat/month (cloud approval + receipt sync) · no token cap stated |
+| `LeanCTX` | Rust MCP server (~78 tools / 5 unified entry points) + shell hook layer; agent-side tool layer, not a transparent HTTP proxy | Apache-2.0 |
 | `Context Mode` | TypeScript MCP sandbox + SQLite FTS5; agent-side MCP layer | Elastic License 2.0 (source-available) |
-| `RTK` | Rust CLI shell stdout filter; complementary terminal layer, not an HTTP proxy | Apache-2.0 |
+| `RTK` | Rust CLI shell stdout filter; complementary terminal layer, not an HTTP proxy | Apache-2.0 (CLI) + BUSL-1.1 (engine) |
 
 ## Honest Limitations
 

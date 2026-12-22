@@ -43,16 +43,16 @@
 | 套件 | Direct | Headroom `0.46.0` | **sfoltire `v0.2.0`** |
 | --- | --- | --- | --- |
 | **B5** 真实溢出（Qwen4 `185K > 131K`） | `0/8`（`HTTP 400` T3） | `0/8`（`HTTP 400` T3） | **`8/8`**（峰值 `41.0K–41.8K`，4/4 轮） |
-| **B5** 真实溢出（Qwen3.8 `116K > 106K`） | `0/8`（`HTTP 400` T2） | `0/8`（`HTTP 400` T2） | **`8/8`**（峰值 `40.7K–41.2K`，4/4 轮） |
+| **B5** 真实溢出（Qwen3.8 `116K > 106K`） | `0/8`（`HTTP 400` T2） | `0/8`（`HTTP 400` T2；透传——与 `direct` 轮次相同，非独立证据） | **`8/8`**（峰值 `40.7K–41.2K`，4/4 轮） |
 | **B2** 峰值上下文（~65K Python，Qwen4 `low`） | `97.3K`（`8/8`） | `97.8K`（`8/8`） | **`31.5K`**（`-67.7%`，`8/8`，`24.8s` vs `41.1s`） |
 | **B1** 总 Token（Qwen4 `off`/`low`） | `59.3K` / `61.0K`（`8/8`） | `39.4K` / `39.3K`（`8/8`） | **`4.5K` / `10.6K`**（`-92.5%` / `-82.6%`，`8/8`） |
 | **B4** 真实智能体（`Pi 1.10.0`，`n=3` 中位数） | Qwen4 `low` `9/9`（KV `82.3%`，`18.35s`） | — | **`9/9`**（KV `81.7%`，`14.72s`，峰值 `6.8K` vs `17.8K`；KV 单调 `3/3`） |
 | **B6** Small-to-Big + `expand_terms`（`299` 块） | `FTS` `R@1 0.200` / `R@5 0.200` | — | `vector_only` `R@1 0.520` · `3-leg` `R@1 0.760` · **`4-leg 2-hop R@5 1.000`**（`MRR 0.788`，`9.09 ms`） |
 | **B6** 5K 规模（`2,500` 条边，`n=50`） | `FTS` `53.7 ms` P50 | — | **`hybrid_4way 59.2 ms` P50**（`vector_hnsw 0.86 ms`，过滤 `1.46 ms`） |
-| **B7** 真相账本 `v2.1`（`T1–T9`） | — | — | **`T1–T5`、`T6a`、`T7–T9` PASS**（`T9`：跨度 fail-closed、`dry_run` 0 写入、`#json:/ptr`、软撤销 `0.0%` 泄漏） |
+| **B7** 真相账本 `v2.1`（`T1–T9`） | — | — | **`T1–T5`、`T6a`、`T7–T9` PASS**（`T9`：跨度 fail-closed、`dry_run` 0 写入、`#json:/ptr`、软撤销 `0.0%` 泄漏）；`T6b_chat_e2e_recall` 部分通过（`low` 通过、`off` 失败） |
 | **B8** OOLONG 全局计数 | Top-K（`k=5`）：`0/30`（`0%`） | — | **`count_exact 30/30`（`VERIFIED_TRUE`）** · `count_semantic` 缓存 `4.8 ms`（`0` 次 GPU 调用） |
 | **RULER** `cwe + fwe @ 32K`（`n=20`） | Qwen4 `99.5%`（`344.8s`）· Qwen3.8 `85.0%`（`1194.5s`） | — | **`99.5%`**（`23.6s`*）· **`85.0%`**（`1265.2s`，零损耗透传） |
-| **NoLiMa v2**（Qwen4 `216K > 131K` / Qwen3.8 `185K > 106K`） | `HTTP 400`（`cp B`） | — | **0 次 HTTP 400**（Qwen4：字面 `2/2`、NoLiMa `3/6`；Qwen3.8：字面 `1/2`、NoLiMa `0/6`） |
+| **NoLiMa v2**（Qwen4 `216K > 131K` / Qwen3.8 `184K` direct `·` `185K` sfoltire `> 106K`） | `HTTP 400`（`cp B`） | — | **0 次 HTTP 400**（Qwen4：字面 `2/2`、NoLiMa `3/6`；Qwen3.8：字面 `1/2`、NoLiMa `0/6`） |
 
 </details>
 
@@ -120,11 +120,11 @@ docker compose up -d
 | 工具 | 层级 / 架构 | 许可与定价 |
 | --- | --- | --- |
 | **sfoltire v0.2.0** | 透明 HTTP 上下文网关 + Streamable HTTP `/mcp` + PG17/`pgvector`/`tree-sitter` + Truth Ledger v2.1 + OOLONG 全局计数 | Apache-2.0 · 100% 离线 · 无限 token |
-| `Headroom` | 透明 HTTP 上下文代理（B1–B7 的直接实证对比对象） | Apache-2.0 |
-| `HOL Guard + CIGAR` (hol.org) | 商业智能体安全防火墙 + 带 Hedera 收据的云 API 压缩代理 | 闭源 / 免费增值（免费版上限 1M tokens/月） |
-| `LeanCTX` | Rust MCP 服务器（49 工具）+ shell hooks；智能体侧工具层，非透明 HTTP 代理 | Apache-2.0 |
+| `Headroom` | 透明 HTTP 上下文代理（B1/B2/B3/B5 的直接实证对比对象） | Apache-2.0 |
+| `HOL Guard + CIGAR` (hol.org) | 免费桌面应用（macOS/Windows/Linux）或 `pipx install hol-guard`；开源本地运行时，无需模型/账户/API 密钥。可选 **CIGAR**（Context Intelligence Graph Agentic Runtime）：本地 Apache-2.0 Guard 提示钩子，在提示前注入 `文件:行范围` 指针 | 开源本地运行时 · 可选云方案（HOL = Hashgraph Online）：Free $0 / Solo $4.99 / Pro $15 / Team $30 每席位/月（云端审批 + 收据同步）· 未声明 token 上限 |
+| `LeanCTX` | Rust MCP 服务器（约 78 工具 / 5 个统一入口）+ shell hooks；智能体侧工具层，非透明 HTTP 代理 | Apache-2.0 |
 | `Context Mode` | TypeScript MCP 沙箱 + SQLite FTS5；智能体侧 MCP 层 | Elastic License 2.0（源码可用） |
-| `RTK` | Rust CLI stdout 过滤器；互补终端层，非 HTTP 代理 | Apache-2.0 |
+| `RTK` | Rust CLI stdout 过滤器；互补终端层，非 HTTP 代理 | Apache-2.0 (CLI) + BUSL-1.1 (engine) |
 
 ## 坦诚的局限
 

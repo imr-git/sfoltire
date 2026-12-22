@@ -43,16 +43,16 @@ Medido em uma RTX 3090 (24 GB) com **Qwen4-35B-A3B** (TabbyAPI EXL3, `131,072` c
 | Suíte | Direct | Headroom `0.46.0` | **sfoltire `v0.2.0`** |
 | --- | --- | --- | --- |
 | **B5** Overflow real (Qwen4 `185K > 131K`) | `0/8` (`HTTP 400` T3) | `0/8` (`HTTP 400` T3) | **`8/8`** (pico `41.0K–41.8K`, 4/4 turnos) |
-| **B5** Overflow real (Qwen3.8 `116K > 106K`) | `0/8` (`HTTP 400` T2) | `0/8` (`HTTP 400` T2) | **`8/8`** (pico `40.7K–41.2K`, 4/4 turnos) |
+| **B5** Overflow real (Qwen3.8 `116K > 106K`) | `0/8` (`HTTP 400` T2) | `0/8` (`HTTP 400` T2; passthrough — mesmos turnos que `direct`, não evidência independente) | **`8/8`** (pico `40.7K–41.2K`, 4/4 turnos) |
 | **B2** Pico de contexto (~65K Python, Qwen4 `low`) | `97.3K` (`8/8`) | `97.8K` (`8/8`) | **`31.5K`** (`-67.7%`, `8/8`, `24.8s` vs `41.1s`) |
 | **B1** Soma de tokens (Qwen4 `off`/`low`) | `59.3K` / `61.0K` (`8/8`) | `39.4K` / `39.3K` (`8/8`) | **`4.5K` / `10.6K`** (`-92.5%` / `-82.6%`, `8/8`) |
 | **B4** Agente real (`Pi 1.10.0`, mediana `n=3`) | Qwen4 `low` `9/9` (`82.3%` KV, `18.35s`) | — | **`9/9`** (`81.7%` KV, `14.72s`, pico `6.8K` vs `17.8K`; KV monotônico `3/3`) |
 | **B6** Small-to-Big + `expand_terms` (`299` blocos) | `FTS` `R@1 0.200` / `R@5 0.200` | — | `vector_only` `R@1 0.520` · `3-leg` `R@1 0.760` · **`4-leg 2-hop R@5 1.000`** (`MRR 0.788`, `9.09 ms`) |
 | **B6** Escala 5K linhas (`2,500` arestas, `n=50`) | `FTS` `53.7 ms` P50 | — | **`hybrid_4way 59.2 ms` P50** (`vector_hnsw 0.86 ms`, filtrado `1.46 ms`) |
-| **B7** Truth Ledger `v2.1` (`T1–T9`) | — | — | **`T1–T5`, `T6a`, `T7–T9` PASS** (`T9`: spans fail-closed, `dry_run` 0 escritas, `#json:/ptr`, revogação lógica `0.0%` vazamento) |
+| **B7** Truth Ledger `v2.1` (`T1–T9`) | — | — | **`T1–T5`, `T6a`, `T7–T9` PASS** (`T9`: spans fail-closed, `dry_run` 0 escritas, `#json:/ptr`, revogação lógica `0.0%` vazamento); `T6b_chat_e2e_recall` PARCIAL (passa em `low`, falha em `off`) |
 | **B8** Contagem global OOLONG | Top-K (`k=5`): `0/30` (`0%`) | — | **`count_exact 30/30` (`VERIFIED_TRUE`)** · cache `count_semantic` `4.8 ms` (`0` chamadas GPU) |
 | **RULER** `cwe + fwe @ 32K` (`n=20`) | Qwen4 `99.5%` (`344.8s`) · Qwen3.8 `85.0%` (`1194.5s`) | — | **`99.5%`** (`23.6s`*) · **`85.0%`** (`1265.2s`, passthrough sem degradação) |
-| **NoLiMa v2** (`216K > 131K` Qwen4 / `185K > 106K` Qwen3.8) | `HTTP 400` (`cp B`) | — | **0 HTTP 400** (Qwen4: `2/2` literal, `3/6` NoLiMa; Qwen3.8: `1/2` literal, `0/6` NoLiMa) |
+| **NoLiMa v2** (`216K > 131K` Qwen4 / `184K` direct `· 185K` sfoltire `> 106K` Qwen3.8) | `HTTP 400` (`cp B`) | — | **0 HTTP 400** (Qwen4: `2/2` literal, `3/6` NoLiMa; Qwen3.8: `1/2` literal, `0/6` NoLiMa) |
 
 </details>
 
@@ -120,11 +120,11 @@ Cada projeto opera em uma camada distinta; é um mapa factual, não um ranking.
 | Ferramenta | Camada / Arquitetura | Licença e preço |
 | --- | --- | --- |
 | **sfoltire v0.2.0** | Gateway HTTP de contexto transparente + `/mcp` Streamable HTTP + PG17/`pgvector`/`tree-sitter` + Truth Ledger v2.1 + contagem global OOLONG | Apache-2.0 · 100% offline · tokens ilimitados |
-| `Headroom` | Proxy HTTP de contexto transparente (nosso comparador empírico direto em B1–B7) | Apache-2.0 |
-| `HOL Guard + CIGAR` (hol.org) | Firewall comercial de segurança para agentes + proxy de compressão na nuvem com recibos Hedera | Fechado / freemium (grátis até 1M tokens/mês) |
-| `LeanCTX` | Servidor MCP em Rust (49 tools) + camada de shell hooks; camada de ferramentas do agente, não proxy HTTP transparente | Apache-2.0 |
+| `Headroom` | Proxy HTTP de contexto transparente (nosso comparador empírico direto em B1/B2/B3/B5) | Apache-2.0 |
+| `HOL Guard + CIGAR` (hol.org) | App de desktop gratuita (macOS/Windows/Linux) ou `pipx install hol-guard`; runtime local open source, sem modelo/conta/API key. **CIGAR** opcional (Context Intelligence Graph Agentic Runtime): hook de prompt Guard local Apache-2.0 que injeta ponteiros `arquivo:faixa-de-linhas` antes do prompt | Runtime local open source · planos cloud opcionais (HOL = Hashgraph Online): Free $0 / Solo $4.99 / Pro $15 / Team $30 por assento/mês (aprovação cloud + sync de recibos) · sem teto de tokens declarado |
+| `LeanCTX` | Servidor MCP em Rust (~78 tools / 5 pontos de entrada unificados) + camada de shell hooks; camada de ferramentas do agente, não proxy HTTP transparente | Apache-2.0 |
 | `Context Mode` | Sandbox MCP em TypeScript + SQLite FTS5; camada MCP do lado do agente | Elastic License 2.0 (source-available) |
-| `RTK` | Filtro CLI em Rust para stdout; camada complementar de terminal, não proxy HTTP | Apache-2.0 |
+| `RTK` | Filtro CLI em Rust para stdout; camada complementar de terminal, não proxy HTTP | Apache-2.0 (CLI) + BUSL-1.1 (engine) |
 
 ## Limitações honestas
 
