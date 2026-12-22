@@ -59,6 +59,10 @@ Major release focused on lossless long-horizon compression on a single consumer 
 - Verified benchmark raw outputs stored locally under `assets/Papers/BENCH-V020-RAW/` (benchmark tables in `docs/index.html`, `docs/assets/benchmarks-hero.svg`, and the four READMEs are generated strictly from those JSON files).
 - Quad-lingual READMEs (`English`, `Español`, `Português`, `简体中文`) and refreshed clean showcase screenshots (`docs/assets/ui-dark.png`, `docs/assets/ui-light.png`).
 
+### Licensing
+
+- **Project license migration: Apache-2.0 → AGPL-3.0-only.** The full `LICENSE` text, `Cargo.toml` manifests, the README badges/ecosystem table, and the benchmark hero graphic now declare AGPL-3.0-only. Earlier releases (`v0.1.x`) remain Apache-2.0; no code was relicensed retroactively.
+
 ## [0.1.7] - Previous release
 
 - Baseline local OpenAI-compatible Context Gateway, ReFold, 4-layer architecture, initial Truth Ledger, installer/tray tooling, and Docker stack.

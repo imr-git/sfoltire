@@ -2,7 +2,7 @@
 
 # sfoltire
 
-[![CI](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml/badge.svg)](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/jonidimo/sfoltire)](https://github.com/jonidimo/sfoltire/releases) [![Licença](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![rustls, zero OpenSSL](https://img.shields.io/badge/Rust-rustls%20%C2%B7%20zero--OpenSSL-orange?logo=rust) [![Benchmark Dossier](https://img.shields.io/badge/Benchmark%20Dossier-interactive-blue)](https://jonidimo.github.io/sfoltire/)
+[![CI](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml/badge.svg)](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/jonidimo/sfoltire)](https://github.com/jonidimo/sfoltire/releases) [![Licença](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE) ![rustls, zero OpenSSL](https://img.shields.io/badge/Rust-rustls%20%C2%B7%20zero--OpenSSL-orange?logo=rust) [![Benchmark Dossier](https://img.shields.io/badge/Benchmark%20Dossier-interactive-blue)](https://jonidimo.github.io/sfoltire/)
 
 **Context Gateway** 100% offline em Rust, **RAG híbrido de 4 pernas** e **Livro da Verdade Bitemporal v2.1** sobre PostgreSQL 17 (`pgvector`). Mantém vivas sessões longas de agentes autônomos de código e multimodais em uma única GPU de consumo (ex.: RTX 3090, 24 GB) onde limites de KV-cache (`106K–131K` tokens) normalmente terminam em `HTTP 400 context_length_exceeded`.
 
@@ -119,7 +119,7 @@ Cada projeto opera em uma camada distinta; é um mapa factual, não um ranking.
 
 | Ferramenta | Camada / Arquitetura | Licença e preço |
 | --- | --- | --- |
-| **sfoltire v0.2.0** | Gateway HTTP de contexto transparente + `/mcp` Streamable HTTP + PG17/`pgvector`/`tree-sitter` + Truth Ledger v2.1 + contagem global OOLONG | Apache-2.0 · 100% offline · tokens ilimitados |
+| **sfoltire v0.2.0** | Gateway HTTP de contexto transparente + `/mcp` Streamable HTTP + PG17/`pgvector`/`tree-sitter` + Truth Ledger v2.1 + contagem global OOLONG | AGPL-3.0-only · 100% offline · tokens ilimitados |
 | `Headroom` | Proxy HTTP de contexto transparente (nosso comparador empírico direto em B1/B2/B3/B5) | Apache-2.0 |
 | `HOL Guard + CIGAR` (hol.org) | App de desktop gratuita (macOS/Windows/Linux) ou `pipx install hol-guard`; runtime local open source, sem modelo/conta/API key. **CIGAR** opcional (Context Intelligence Graph Agentic Runtime): hook de prompt Guard local Apache-2.0 que injeta ponteiros `arquivo:faixa-de-linhas` antes do prompt | Runtime local open source · planos cloud opcionais (HOL = Hashgraph Online): Free $0 / Solo $4.99 / Pro $15 / Team $30 por assento/mês (aprovação cloud + sync de recibos) · sem teto de tokens declarado |
 | `LeanCTX` | Servidor MCP em Rust (~78 tools / 5 pontos de entrada unificados) + camada de shell hooks; camada de ferramentas do agente, não proxy HTTP transparente | Apache-2.0 |

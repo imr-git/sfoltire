@@ -3,7 +3,7 @@ name = "sfoltire-tray"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 description = "Windows system-tray companion for sfoltire (status icon, shortcuts, process supervisor)"
 publish = false
 

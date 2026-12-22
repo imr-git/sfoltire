@@ -2,7 +2,7 @@
 
 # sfoltire
 
-[![CI](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml/badge.svg)](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/jonidimo/sfoltire)](https://github.com/jonidimo/sfoltire/releases) [![许可证](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![rustls, zero OpenSSL](https://img.shields.io/badge/Rust-rustls%20%C2%B7%20zero--OpenSSL-orange?logo=rust) [![Benchmark Dossier](https://img.shields.io/badge/Benchmark%20Dossier-interactive-blue)](https://jonidimo.github.io/sfoltire/)
+[![CI](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml/badge.svg)](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/jonidimo/sfoltire)](https://github.com/jonidimo/sfoltire/releases) [![许可证](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE) ![rustls, zero OpenSSL](https://img.shields.io/badge/Rust-rustls%20%C2%B7%20zero--OpenSSL-orange?logo=rust) [![Benchmark Dossier](https://img.shields.io/badge/Benchmark%20Dossier-interactive-blue)](https://jonidimo.github.io/sfoltire/)
 
 基于 Rust + PostgreSQL 17（`pgvector`）的 100% 离线**上下文网关（Context Gateway）**、**四路混合 RAG** 与 **双时态真相账本 v2.1**。在单张消费级 GPU（如 RTX 3090 24 GB）上，当 KV 缓存上限（`106K–131K` tokens）本会触发 `HTTP 400 context_length_exceeded` 时，仍能让长时自主编码与多模态智能体会话稳定运行。
 
@@ -119,7 +119,7 @@ docker compose up -d
 
 | 工具 | 层级 / 架构 | 许可与定价 |
 | --- | --- | --- |
-| **sfoltire v0.2.0** | 透明 HTTP 上下文网关 + Streamable HTTP `/mcp` + PG17/`pgvector`/`tree-sitter` + Truth Ledger v2.1 + OOLONG 全局计数 | Apache-2.0 · 100% 离线 · 无限 token |
+| **sfoltire v0.2.0** | 透明 HTTP 上下文网关 + Streamable HTTP `/mcp` + PG17/`pgvector`/`tree-sitter` + Truth Ledger v2.1 + OOLONG 全局计数 | AGPL-3.0-only · 100% 离线 · 无限 token |
 | `Headroom` | 透明 HTTP 上下文代理（B1/B2/B3/B5 的直接实证对比对象） | Apache-2.0 |
 | `HOL Guard + CIGAR` (hol.org) | 免费桌面应用（macOS/Windows/Linux）或 `pipx install hol-guard`；开源本地运行时，无需模型/账户/API 密钥。可选 **CIGAR**（Context Intelligence Graph Agentic Runtime）：本地 Apache-2.0 Guard 提示钩子，在提示前注入 `文件:行范围` 指针 | 开源本地运行时 · 可选云方案（HOL = Hashgraph Online）：Free $0 / Solo $4.99 / Pro $15 / Team $30 每席位/月（云端审批 + 收据同步）· 未声明 token 上限 |
 | `LeanCTX` | Rust MCP 服务器（约 78 工具 / 5 个统一入口）+ shell hooks；智能体侧工具层，非透明 HTTP 代理 | Apache-2.0 |

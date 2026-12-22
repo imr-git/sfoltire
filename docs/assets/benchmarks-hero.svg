@@ -106,6 +106,6 @@
 
     <!-- Footer Disclosure -->
     <text x="28" y="444" font-size="10.2" fill="#64748b">*Disclosure: B2 Qwen4 xhigh EOQ recheck scored 1/8 on 1st attempt (emitted tool_calls in single-shot harness) → 8/8 on retry (33.7K vs 98.9K, -65.9%). Headroom B2 low/xhigh ticks reflect master run (97.8K / 100.0K).</text>
-    <text x="1172" y="444" text-anchor="end" font-size="10.2" font-weight="600" fill="#475569">Apache-2.0 · 100% offline</text>
+    <text x="1172" y="444" text-anchor="end" font-size="10.2" font-weight="600" fill="#475569">AGPL-3.0-only · 100% offline</text>
   </g>
 </svg>
