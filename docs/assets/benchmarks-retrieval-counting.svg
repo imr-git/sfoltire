@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="440" viewBox="0 0 1200 440" role="img" aria-labelledby="rt rd">
+  <title id="rt">sfoltire v0.2.0 — 4-Leg Hybrid Retrieval Progression and OOLONG Global Counting</title>
+  <desc id="rd">B6 Retrieval Progression (299 blocks, 317 chunks, Harrier 1024d): FTS only R@5 0.200 MRR 0.200, Trigram R@5 0.640 MRR 0.493, Vector R@5 0.800 MRR 0.653, 3-Leg R@5 0.800 MRR 0.773, 4-Leg+PPR/CSLS R@5 0.880 MRR 0.738, 4-Leg+expand_terms R@5 1.000 MRR 0.788 (Graph 2-Hop 0.00 to 1.00@5; 5K scale hybrid 59.2 ms P50). B8 OOLONG Global Counting: Top-K (k=5) 0/30 (0%), count_exact literal 30/30, regex 30/30, symbols 12/12, events 5/5 (100% VERIFIED_TRUE). count_semantic cache: 3215 ms cold (5 LLM) to 4.8 ms cached (0 GPU calls, 22 hits).</desc>
+  <rect width="1200" height="440" rx="18" fill="#0b1120"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="438.5" rx="17.25" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+  <g font-family="ui-sans-serif,-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+    <!-- Header -->
+    <rect x="28" y="24" width="6" height="44" rx="3" fill="#14b8a6"/>
+    <text x="46" y="45" font-size="21" font-weight="800" fill="#f8fafc" letter-spacing="-0.4">sfoltire v0.2.0 · 4-Leg Hybrid Retrieval &amp; Exact Global Counting</text>
+    <text x="46" y="65" font-size="12" fill="#94a3b8">PostgreSQL 17 + pgvector (halfvec 1024d HNSW) + pg_trgm + FTS + recursive CTEs · Harrier-OSS-0.6B · Verified v0.2.0 JSON</text>
+    <!-- Legend -->
+    <g transform="translate(888, 36)">
+      <rect x="0" y="0" width="11" height="9" rx="2" fill="#14b8a6"/>
+      <text x="16" y="8.5" font-size="10.5" font-weight="700" fill="#cbd5e1">R@5 (top bar)</text>
+      <rect x="102" y="1" width="11" height="7" rx="2" fill="#5eead4" opacity="0.65"/>
+      <text x="118" y="8.5" font-size="10.5" font-weight="600" fill="#94a3b8">MRR (lower bar)</text>
+    </g>
+
+    <!-- Left Panel: B6 -->
+    <rect x="28" y="92" width="558" height="306" rx="12" fill="#111827" stroke="#1f2937" stroke-width="1.2"/>
+    <text x="48" y="118" font-size="14.5" font-weight="800" fill="#f8fafc">B6 · Retrieval Progression (R@5 &amp; MRR)</text>
+    <text x="48" y="135" font-size="11" fill="#94a3b8">299 blocks · 317 Small-to-Big chunks · 25 hard queries · 5K scale hybrid P50: 59.2 ms</text>
+
+    <text x="48" y="164" font-size="11.2" font-weight="600" fill="#e2e8f0">FTS only</text><text x="48" y="176" font-size="9" fill="#64748b">1.76 ms P50</text><rect x="204" y="153" width="270" height="10" rx="3" fill="#1e293b"/><rect x="204" y="153" width="54.0" height="10" rx="3" fill="#64748b" opacity="0.85"/><rect x="204" y="166" width="270" height="7" rx="2.5" fill="#1e293b"/><rect x="204" y="166" width="54.0" height="7" rx="2.5" fill="#5eead4" opacity="0.55"/><text x="484" y="162" font-size="10" font-weight="700" fill="#e2e8f0">R@5 0.200</text><text x="484" y="174" font-size="9.5" font-weight="600" fill="#94a3b8">MRR 0.200</text><text x="48" y="201" font-size="11.2" font-weight="600" fill="#e2e8f0">Trigram (pg_trgm)</text><text x="48" y="213" font-size="9" fill="#64748b">6.11 ms P50</text><rect x="204" y="190" width="270" height="10" rx="3" fill="#1e293b"/><rect x="204" y="190" width="172.8" height="10" rx="3" fill="#64748b" opacity="0.85"/><rect x="204" y="203" width="270" height="7" rx="2.5" fill="#1e293b"/><rect x="204" y="203" width="133.1" height="7" rx="2.5" fill="#5eead4" opacity="0.55"/><text x="484" y="199" font-size="10" font-weight="700" fill="#e2e8f0">R@5 0.640</text><text x="484" y="211" font-size="9.5" font-weight="600" fill="#94a3b8">MRR 0.493</text><text x="48" y="238" font-size="11.2" font-weight="600" fill="#e2e8f0">Vector (Harrier 1024d)</text><text x="48" y="250" font-size="9" fill="#64748b">4.25 ms P50</text><rect x="204" y="227" width="270" height="10" rx="3" fill="#1e293b"/><rect x="204" y="227" width="216.0" height="10" rx="3" fill="#38bdf8" opacity="0.85"/><rect x="204" y="240" width="270" height="7" rx="2.5" fill="#1e293b"/><rect x="204" y="240" width="176.3" height="7" rx="2.5" fill="#5eead4" opacity="0.55"/><text x="484" y="236" font-size="10" font-weight="700" fill="#e2e8f0">R@5 0.800</text><text x="484" y="248" font-size="9.5" font-weight="600" fill="#94a3b8">MRR 0.653</text><text x="48" y="275" font-size="11.2" font-weight="600" fill="#e2e8f0">3-Leg (no PPR)</text><text x="48" y="287" font-size="9" fill="#64748b">8.11 ms P50</text><rect x="204" y="264" width="270" height="10" rx="3" fill="#1e293b"/><rect x="204" y="264" width="216.0" height="10" rx="3" fill="#f59e0b" opacity="0.85"/><rect x="204" y="277" width="270" height="7" rx="2.5" fill="#1e293b"/><rect x="204" y="277" width="208.7" height="7" rx="2.5" fill="#5eead4" opacity="0.55"/><text x="484" y="273" font-size="10" font-weight="700" fill="#e2e8f0">R@5 0.800</text><text x="484" y="285" font-size="9.5" font-weight="600" fill="#94a3b8">MRR 0.773</text><text x="48" y="312" font-size="11.2" font-weight="600" fill="#e2e8f0">4-Leg + PPR/CSLS</text><text x="48" y="324" font-size="9" fill="#64748b">8.77 ms P50</text><rect x="204" y="301" width="270" height="10" rx="3" fill="#1e293b"/><rect x="204" y="301" width="237.6" height="10" rx="3" fill="#0d9488" opacity="0.85"/><rect x="204" y="314" width="270" height="7" rx="2.5" fill="#1e293b"/><rect x="204" y="314" width="199.3" height="7" rx="2.5" fill="#5eead4" opacity="0.55"/><text x="484" y="310" font-size="10" font-weight="700" fill="#e2e8f0">R@5 0.880</text><text x="484" y="322" font-size="9.5" font-weight="600" fill="#94a3b8">MRR 0.738</text><text x="48" y="349" font-size="11.2" font-weight="800" fill="#5eead4">4-Leg + expand_terms</text><text x="48" y="361" font-size="9" fill="#64748b">9.09 ms P50</text><rect x="204" y="338" width="270" height="10" rx="3" fill="#1e293b"/><rect x="204" y="338" width="270.0" height="10" rx="3" fill="#14b8a6" opacity="1"/><rect x="204" y="351" width="270" height="7" rx="2.5" fill="#1e293b"/><rect x="204" y="351" width="212.8" height="7" rx="2.5" fill="#5eead4" opacity="0.95"/><text x="484" y="347" font-size="10" font-weight="700" fill="#5eead4">R@5 1.000</text><text x="484" y="359" font-size="9.5" font-weight="600" fill="#94a3b8">MRR 0.788</text>
+
+    <!-- Callout pill -->
+    <rect x="48" y="374" width="518" height="16" rx="4" fill="#042f2e"/>
+    <text x="307" y="385.5" text-anchor="middle" font-size="9.8" font-weight="700" fill="#5eead4">Graph 2-Hop: 0.00@5 → 1.00@5 (MRR 0.340) · Trade-off: ES+ZH R@1 0.80→0.20 (1.00@5 preserved)</text>
+
+    <!-- Right Panel: B8 -->
+    <rect x="614" y="92" width="558" height="306" rx="12" fill="#111827" stroke="#1f2937" stroke-width="1.2"/>
+    <text x="634" y="118" font-size="14.5" font-weight="800" fill="#f8fafc">B8 · OOLONG Global Counting (100% Recall vs Top-K)</text>
+    <text x="634" y="135" font-size="11" fill="#94a3b8">Exhaustive SQL counting eliminates Top-K truncation &amp; AST double-counting</text>
+
+    <text x="634" y="166" font-size="11.2" font-weight="700" fill="#fca5a5">Top-K Search (k=5)</text><rect x="796" y="155" width="246" height="16" rx="4" fill="#1e293b"/><rect x="796" y="155" width="4.0" height="16" rx="4" fill="#ef4444"/><text x="1052" y="167" font-size="10.5" font-weight="800" fill="#fca5a5">0/30 (0%)</text><rect x="808" y="156" width="76" height="14" rx="3" fill="#450a0a" stroke="#ef4444" stroke-width="0.8"/><text x="846" y="166" text-anchor="middle" font-size="8.5" font-weight="800" fill="#fca5a5">TRUNCATED</text><text x="634" y="199" font-size="11.2" font-weight="700" fill="#e2e8f0">count_exact · literal</text><rect x="796" y="188" width="246" height="16" rx="4" fill="#1e293b"/><rect x="796" y="188" width="246.0" height="16" rx="4" fill="#14b8a6"/><text x="1052" y="200" font-size="10.5" font-weight="800" fill="#5eead4">30/30 (100%)</text><text x="804" y="199.5" font-size="9" font-weight="800" fill="#042f2e">VERIFIED_TRUE</text><text x="634" y="232" font-size="11.2" font-weight="700" fill="#e2e8f0">count_exact · regex</text><rect x="796" y="221" width="246" height="16" rx="4" fill="#1e293b"/><rect x="796" y="221" width="246.0" height="16" rx="4" fill="#14b8a6"/><text x="1052" y="233" font-size="10.5" font-weight="800" fill="#5eead4">30/30 (100%)</text><text x="804" y="232.5" font-size="9" font-weight="800" fill="#042f2e">VERIFIED_TRUE</text><text x="634" y="265" font-size="11.2" font-weight="700" fill="#e2e8f0">count_exact · symbols</text><rect x="796" y="254" width="246" height="16" rx="4" fill="#1e293b"/><rect x="796" y="254" width="246.0" height="16" rx="4" fill="#14b8a6"/><text x="1052" y="266" font-size="10.5" font-weight="800" fill="#5eead4">12/12 (100%)</text><text x="804" y="265.5" font-size="9" font-weight="800" fill="#042f2e">VERIFIED_TRUE</text><text x="634" y="298" font-size="11.2" font-weight="700" fill="#e2e8f0">count_exact · events</text><rect x="796" y="287" width="246" height="16" rx="4" fill="#1e293b"/><rect x="796" y="287" width="246.0" height="16" rx="4" fill="#14b8a6"/><text x="1052" y="299" font-size="10.5" font-weight="800" fill="#5eead4">5/5 (100%)</text><text x="804" y="298.5" font-size="9" font-weight="800" fill="#042f2e">VERIFIED_TRUE</text>
+
+    <!-- Semantic cache speedup callout -->
+    <rect x="634" y="324" width="518" height="58" rx="9" fill="#0f172a" stroke="#14b8a6" stroke-width="1.2"/>
+    <text x="650" y="344" font-size="10.2" font-weight="800" fill="#5eead4">count_semantic SQL Cache Speedup (SEMANTIC_ESTIMATE · negations rejected)</text>
+    <text x="650" y="368" font-size="13" font-weight="700" fill="#f8fafc">3,215 ms cold</text>
+    <text x="748" y="368" font-size="10.5" fill="#94a3b8">(5 LLM calls)</text>
+    <text x="826" y="368" font-size="14" font-weight="800" fill="#5eead4">→</text>
+    <text x="846" y="368" font-size="13" font-weight="800" fill="#5eead4">4.8 ms cached</text>
+    <text x="955" y="368" font-size="10.5" fill="#94a3b8">(0 GPU · 22 hits)</text>
+    <rect x="1078" y="347" width="60" height="24" rx="6" fill="#042f2e" stroke="#5eead4" stroke-width="0.9"/>
+    <text x="1108" y="363" text-anchor="middle" font-size="11.5" font-weight="800" fill="#5eead4">~670×</text>
+
+    <!-- Footer -->
+    <text x="28" y="421" font-size="10.2" fill="#64748b">SQL legs (FTS/Trigram/Vector) measured sql_server_only; hybrid legs measured warm_e2e_http. All counts verified directly against BENCH-V020-RAW JSON.</text>
+    <text x="1172" y="421" text-anchor="end" font-size="10.2" font-weight="600" fill="#475569">RTX 3090 · Harrier 1024d</text>
+  </g>
+</svg>

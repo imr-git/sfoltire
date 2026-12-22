@@ -1,5 +1,7 @@
-target
+**/target
 .git
 .env
 *.log
 *.bak
+assets
+docs

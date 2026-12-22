@@ -1,48 +1,111 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="288" viewBox="0 0 900 288" role="img" aria-labelledby="t d">
-  <title id="t">sfoltire v0.2.0 headline benchmarks</title>
-  <desc id="d">B5 overflow on Qwen4 (185K raw vs 131K ctx): Direct 0/8 HTTP 400, Headroom 0/8 HTTP 400, sfoltire 8/8 (41.0K-41.8K peak). B2 peak context (~65K Python code, Qwen4): Direct 96.7K-98.9K, Headroom 96.7K-100.0K, sfoltire 29.8K-33.7K (-65.9% to -69.2%). B7/B8 Truth v2.1 and OOLONG exact counting: Direct/Headroom Truth 0/4 and Top-K literal count 0/30, sfoltire 4/4 Truth (T1-T9) and 30/30 exact count.</desc>
-  <rect width="900" height="288" rx="16" fill="#0d1117"/>
-  <rect x="0.5" y="0.5" width="899" height="287" rx="16" fill="none" stroke="#30363d"/>
-  <g font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
-    <text x="450" y="34" text-anchor="middle" font-size="16" font-weight="700" fill="#f0f6fc">sfoltire v0.2.0 · verified headline results (RTX 3090 24 GB)</text>
-    <g>
-      <rect x="20" y="52" width="270" height="216" rx="12" fill="#161b22" stroke="#30363d"/>
-      <text x="36" y="80" font-size="14" font-weight="700" fill="#f0f6fc">B5 True &gt;131K Overflow</text>
-      <text x="36" y="98" font-size="12" fill="#9da7b3">Qwen4 · 185K raw vs 131K ctx</text>
-      <text x="36" y="132" font-size="13" fill="#9da7b3">Direct</text>
-      <text x="274" y="132" text-anchor="end" font-size="13" font-weight="600" fill="#ff7b72">0/8 (HTTP 400)</text>
-      <text x="36" y="158" font-size="13" fill="#9da7b3">Headroom</text>
-      <text x="274" y="158" text-anchor="end" font-size="13" font-weight="600" fill="#ff7b72">0/8 (HTTP 400)</text>
-      <rect x="32" y="180" width="246" height="72" rx="8" fill="#0f2d1a" stroke="#3fb950"/>
-      <text x="44" y="200" font-size="12" font-weight="700" fill="#7ee787">sfoltire (low / xhigh)</text>
-      <text x="44" y="236" font-size="26" font-weight="800" fill="#56d364">8/8</text>
-      <text x="268" y="236" text-anchor="end" font-size="13" font-weight="700" fill="#7ee787">41.0K–41.8K peak</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="464" viewBox="0 0 1200 464" role="img" aria-labelledby="ht hd">
+  <title id="ht">sfoltire v0.2.0 — Context Overflow Survival and Peak Reduction</title>
+  <desc id="hd">B5 Overflow Survival (low effort): Qwen4 185.3K raw vs 131.1K ceiling — Direct 0/8 HTTP 400 (185.3K), Headroom 0/8 HTTP 400 (177.7K), sfoltire 8/8 (41.0K low, 41.8K xhigh). Qwen3.8 116.3K raw vs 106.5K ceiling — Direct &amp; Headroom 0/8 HTTP 400, sfoltire 8/8 (40.7K low, 41.2K xhigh). Peak Context Reduction: B2 Qwen4 off 96.7K to 29.8K (-69.2%), low EOQ 97.3K to 31.5K (-67.7%), xhigh retry 98.9K to 33.7K (-65.9%), B2 Qwen3.8 low 97.5K to 31.8K (-67.3%), Pi B4 Qwen4 low n=3 median 17.8K to 6.8K (-62.0%).</desc>
+  <rect width="1200" height="464" rx="18" fill="#0b1120"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="462.5" rx="17.25" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+  <g font-family="ui-sans-serif,-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+    <!-- Header -->
+    <rect x="28" y="24" width="6" height="44" rx="3" fill="#14b8a6"/>
+    <text x="46" y="45" font-size="21" font-weight="800" fill="#f8fafc" letter-spacing="-0.4">sfoltire v0.2.0 · Context Overflow Survival &amp; Peak Reduction</text>
+    <text x="46" y="65" font-size="12" fill="#94a3b8">Single consumer GPU (RTX 3090 24 GB) · Verified v0.2.0 raw JSON outputs · Lower peak tokens = more headroom before KV-cache crash</text>
+    <!-- Legend -->
+    <g transform="translate(806, 36)">
+      <rect x="0" y="0" width="11" height="11" rx="2" fill="#64748b"/>
+      <text x="16" y="9.5" font-size="11" font-weight="600" fill="#cbd5e1">Direct</text>
+      <rect x="64" y="0" width="11" height="11" rx="2" fill="#f59e0b"/>
+      <text x="80" y="9.5" font-size="11" font-weight="600" fill="#cbd5e1">Headroom 0.46</text>
+      <rect x="174" y="0" width="11" height="11" rx="2" fill="#14b8a6"/>
+      <text x="190" y="9.5" font-size="11" font-weight="700" fill="#5eead4">sfoltire v0.2.0</text>
+      <line x1="282" y1="5.5" x2="300" y2="5.5" stroke="#ef4444" stroke-width="2" stroke-dasharray="4,3"/>
+      <text x="306" y="9.5" font-size="11" font-weight="600" fill="#fca5a5">Ctx ceiling</text>
     </g>
-    <g>
-      <rect x="315" y="52" width="270" height="216" rx="12" fill="#161b22" stroke="#30363d"/>
-      <text x="331" y="80" font-size="14" font-weight="700" fill="#f0f6fc">B2 Peak Context</text>
-      <text x="331" y="98" font-size="12" fill="#9da7b3">Qwen4 · ~65K Python code</text>
-      <text x="331" y="132" font-size="13" fill="#9da7b3">Direct</text>
-      <text x="569" y="132" text-anchor="end" font-size="13" font-weight="600" fill="#f0f6fc">96.7K–98.9K</text>
-      <text x="331" y="158" font-size="13" fill="#9da7b3">Headroom</text>
-      <text x="569" y="158" text-anchor="end" font-size="13" font-weight="600" fill="#f0f6fc">96.7K–100.0K</text>
-      <rect x="327" y="180" width="246" height="72" rx="8" fill="#0f2d1a" stroke="#3fb950"/>
-      <text x="339" y="200" font-size="12" font-weight="700" fill="#7ee787">sfoltire (off / low / xhigh*)</text>
-      <text x="339" y="236" font-size="25" font-weight="800" fill="#56d364">29.8K</text>
-      <text x="563" y="236" text-anchor="end" font-size="13" font-weight="700" fill="#7ee787">to 33.7K (-66%+)</text>
+
+    <!-- Left Panel: B5 Overflow -->
+    <rect x="28" y="92" width="558" height="326" rx="12" fill="#111827" stroke="#1f2937" stroke-width="1.2"/>
+    <text x="48" y="118" font-size="14.5" font-weight="800" fill="#f8fafc">B5 · Context Overflow Survival (low effort)</text>
+    <text x="48" y="135" font-size="11" fill="#94a3b8">Requested raw prompt tokens vs hard GPU context ceiling (xhigh: 41.8K / 41.2K, both 8/8)</text>
+
+    <!-- Horizontal gridlines -->
+    <g stroke="#1e293b" stroke-width="1">
+      <line x1="88" y1="356.0" x2="564" y2="356.0" stroke="#334155"/>
+      <line x1="88" y1="308.9" x2="564" y2="308.9" stroke-dasharray="3,4"/>
+      <line x1="88" y1="261.7" x2="564" y2="261.7" stroke-dasharray="3,4"/>
+      <line x1="88" y1="214.6" x2="564" y2="214.6" stroke-dasharray="3,4"/>
+      <line x1="88" y1="167.4" x2="564" y2="167.4" stroke-dasharray="3,4"/>
     </g>
-    <g>
-      <rect x="610" y="52" width="270" height="216" rx="12" fill="#161b22" stroke="#30363d"/>
-      <text x="626" y="80" font-size="14" font-weight="700" fill="#f0f6fc">B8 Exact Count &amp; B7 Truth</text>
-      <text x="626" y="98" font-size="12" fill="#9da7b3">OOLONG corpus + Truth v2.1</text>
-      <text x="626" y="132" font-size="13" fill="#9da7b3">Top-K Search (k=5)</text>
-      <text x="864" y="132" text-anchor="end" font-size="13" font-weight="600" fill="#ff7b72">0/30 (0%)</text>
-      <text x="626" y="158" font-size="13" fill="#9da7b3">Direct/Headroom Truth</text>
-      <text x="864" y="158" text-anchor="end" font-size="13" font-weight="600" fill="#ff7b72">0/4 stale</text>
-      <rect x="622" y="180" width="246" height="72" rx="8" fill="#0f2d1a" stroke="#3fb950"/>
-      <text x="634" y="200" font-size="12" font-weight="700" fill="#7ee787">sfoltire count_exact · T1–T9</text>
-      <text x="634" y="236" font-size="26" font-weight="800" fill="#56d364">30/30</text>
-      <text x="858" y="236" text-anchor="end" font-size="13" font-weight="700" fill="#7ee787">T7–T9 PASS</text>
+    <g font-size="10" fill="#64748b" text-anchor="end">
+      <text x="80" y="359.5">0</text>
+      <text x="80" y="312.4">50K</text>
+      <text x="80" y="265.2">100K</text>
+      <text x="80" y="218.1">150K</text>
+      <text x="80" y="170.9">200K</text>
     </g>
+
+    <!-- Bars -->
+      <rect x="106" y="181.3" width="54" height="174.7" rx="5" fill="#64748b"/>
+      <rect x="106" y="181.3" width="54" height="4" rx="2" fill="#ef4444"/>
+      <rect x="105" y="155.3" width="56" height="18" rx="4" fill="#450a0a" stroke="#ef4444" stroke-width="1"/>
+      <text x="133.0" y="167.8" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fca5a5">400 · 0/8</text>
+      <text x="133.0" y="150.3" text-anchor="middle" font-size="11" font-weight="700" fill="#f8fafc">185.3K</text>
+      <rect x="170" y="188.5" width="54" height="167.5" rx="5" fill="#f59e0b"/>
+      <rect x="170" y="188.5" width="54" height="4" rx="2" fill="#ef4444"/>
+      <rect x="169" y="162.5" width="56" height="18" rx="4" fill="#450a0a" stroke="#ef4444" stroke-width="1"/>
+      <text x="197.0" y="175.0" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fca5a5">400 · 0/8</text>
+      <text x="197.0" y="157.5" text-anchor="middle" font-size="11" font-weight="700" fill="#f8fafc">177.7K</text>
+      <rect x="234" y="317.3" width="54" height="38.7" rx="5" fill="#14b8a6"/>
+      <rect x="237" y="323.3" width="48" height="18" rx="4" fill="#042f2e" stroke="#5eead4" stroke-width="0.9"/>
+      <text x="261.0" y="335.8" text-anchor="middle" font-size="9.5" font-weight="800" fill="#5eead4">8/8 OK</text>
+      <text x="261.0" y="309.3" text-anchor="middle" font-size="12" font-weight="800" fill="#5eead4">41.0K</text>
+      <rect x="364" y="246.4" width="54" height="109.6" rx="5" fill="#64748b"/>
+      <rect x="364" y="246.4" width="54" height="4" rx="2" fill="#ef4444"/>
+      <rect x="363" y="220.4" width="56" height="18" rx="4" fill="#450a0a" stroke="#ef4444" stroke-width="1"/>
+      <text x="391.0" y="232.9" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fca5a5">400 · 0/8</text>
+      <text x="391.0" y="215.4" text-anchor="middle" font-size="11" font-weight="700" fill="#f8fafc">116.3K</text>
+      <rect x="428" y="246.4" width="54" height="109.6" rx="5" fill="#f59e0b"/>
+      <rect x="428" y="246.4" width="54" height="4" rx="2" fill="#ef4444"/>
+      <rect x="427" y="220.4" width="56" height="18" rx="4" fill="#450a0a" stroke="#ef4444" stroke-width="1"/>
+      <text x="455.0" y="232.9" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fca5a5">400 · 0/8</text>
+      <text x="455.0" y="215.4" text-anchor="middle" font-size="11" font-weight="700" fill="#f8fafc">116.3K</text>
+      <rect x="492" y="317.6" width="54" height="38.4" rx="5" fill="#14b8a6"/>
+      <rect x="495" y="323.6" width="48" height="18" rx="4" fill="#042f2e" stroke="#5eead4" stroke-width="0.9"/>
+      <text x="519.0" y="336.1" text-anchor="middle" font-size="9.5" font-weight="800" fill="#5eead4">8/8 OK</text>
+      <text x="519.0" y="309.6" text-anchor="middle" font-size="12" font-weight="800" fill="#5eead4">40.7K</text>
+
+    <!-- Ceiling lines -->
+    <line x1="94" y1="232.4" x2="306" y2="232.4" stroke="#ef4444" stroke-width="2" stroke-dasharray="6,4"/>
+    <rect x="200" y="222.4" width="106" height="17" rx="4" fill="#1f1215" stroke="#ef4444" stroke-width="0.9"/>
+    <text x="253" y="234.4" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fca5a5">131.1K ceiling</text>
+
+    <line x1="352" y1="255.6" x2="560" y2="255.6" stroke="#ef4444" stroke-width="2" stroke-dasharray="6,4"/>
+    <rect x="454" y="245.6" width="106" height="17" rx="4" fill="#1f1215" stroke="#ef4444" stroke-width="0.9"/>
+    <text x="507" y="257.6" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fca5a5">106.5K ceiling</text>
+
+    <!-- Group Labels -->
+    <text x="197" y="378" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">Qwen4-35B-A3B</text>
+    <text x="197" y="394" text-anchor="middle" font-size="10" fill="#94a3b8">TabbyAPI EXL3 · 131,072 ctx</text>
+    <text x="455" y="378" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">Qwen3.8-27B</text>
+    <text x="455" y="394" text-anchor="middle" font-size="10" fill="#94a3b8">llama.cpp Q4_K_M · 106,496 ctx</text>
+
+    <!-- Right Panel: B2 & Pi B4 -->
+    <rect x="614" y="92" width="558" height="326" rx="12" fill="#111827" stroke="#1f2937" stroke-width="1.2"/>
+    <text x="634" y="118" font-size="14.5" font-weight="800" fill="#f8fafc">B2 &amp; Real Agent Pi (B4) · Peak Context Reduction</text>
+    <text x="634" y="135" font-size="11" fill="#94a3b8">Exact unrounded deltas vs Direct · Amber tick marks Headroom 0.46.0 peak (where measured)</text>
+
+    <g stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4">
+      <line x1="804" y1="148" x2="804" y2="394" stroke="#334155" stroke-dasharray="none"/>
+      <line x1="936.4" y1="148" x2="936.4" y2="394"/>
+      <line x1="1068.8" y1="148" x2="1068.8" y2="394"/>
+    </g>
+    <g font-size="9.5" fill="#64748b" text-anchor="middle">
+      <text x="804" y="408">0</text>
+      <text x="936.4" y="408">50K</text>
+      <text x="1068.8" y="408">100K</text>
+    </g>
+
+    <text x="632" y="164" font-size="11.5" font-weight="700" fill="#f1f5f9">B2 Qwen4 · off</text><text x="632" y="178" font-size="9.5" fill="#94a3b8">~65K Python</text><rect x="804" y="152" width="256.1" height="12" rx="3" fill="#64748b"/><text x="1066.1" y="161.5" font-size="10" font-weight="600" fill="#cbd5e1">96.7K</text><line x1="1060.0" y1="150" x2="1060.0" y2="166" stroke="#f59e0b" stroke-width="2.5"/><rect x="804" y="167" width="79.0" height="14" rx="3" fill="#14b8a6"/><text x="889.0" y="177.5" font-size="10.5" font-weight="800" fill="#5eead4">29.8K</text><rect x="1100" y="163" width="54" height="19" rx="5" fill="#042f2e" stroke="#14b8a6" stroke-width="1"/><text x="1127" y="176" text-anchor="middle" font-size="10.5" font-weight="800" fill="#5eead4">-69.2%</text><text x="632" y="212" font-size="11.5" font-weight="700" fill="#f1f5f9">B2 Qwen4 · low (EOQ)</text><text x="632" y="226" font-size="9.5" fill="#94a3b8">recheck 12fe3aa</text><rect x="804" y="200" width="257.7" height="12" rx="3" fill="#64748b"/><text x="1067.7" y="209.5" font-size="10" font-weight="600" fill="#cbd5e1">97.3K</text><line x1="1063.0" y1="198" x2="1063.0" y2="214" stroke="#f59e0b" stroke-width="2.5"/><rect x="804" y="215" width="83.3" height="14" rx="3" fill="#14b8a6"/><text x="893.3" y="225.5" font-size="10.5" font-weight="800" fill="#5eead4">31.5K</text><rect x="1100" y="211" width="54" height="19" rx="5" fill="#042f2e" stroke="#14b8a6" stroke-width="1"/><text x="1127" y="224" text-anchor="middle" font-size="10.5" font-weight="800" fill="#5eead4">-67.7%</text><text x="632" y="260" font-size="11.5" font-weight="700" fill="#f1f5f9">B2 Qwen4 · xhigh (retry)*</text><text x="632" y="274" font-size="9.5" fill="#94a3b8">1st try 1/8 → 8/8</text><rect x="804" y="248" width="261.9" height="12" rx="3" fill="#64748b"/><text x="1071.9" y="257.5" font-size="10" font-weight="600" fill="#cbd5e1">98.9K</text><line x1="1068.8" y1="246" x2="1068.8" y2="262" stroke="#f59e0b" stroke-width="2.5"/><rect x="804" y="263" width="89.4" height="14" rx="3" fill="#14b8a6"/><text x="899.4" y="273.5" font-size="10.5" font-weight="800" fill="#5eead4">33.7K</text><rect x="1100" y="259" width="54" height="19" rx="5" fill="#042f2e" stroke="#14b8a6" stroke-width="1"/><text x="1127" y="272" text-anchor="middle" font-size="10.5" font-weight="800" fill="#5eead4">-65.9%</text><text x="632" y="308" font-size="11.5" font-weight="700" fill="#f1f5f9">B2 Qwen3.8 · low</text><text x="632" y="322" font-size="9.5" fill="#94a3b8">llama.cpp 106K</text><rect x="804" y="296" width="258.2" height="12" rx="3" fill="#64748b"/><text x="1068.2" y="305.5" font-size="10" font-weight="600" fill="#cbd5e1">97.5K</text><line x1="1062.2" y1="294" x2="1062.2" y2="310" stroke="#f59e0b" stroke-width="2.5"/><rect x="804" y="311" width="84.3" height="14" rx="3" fill="#14b8a6"/><text x="894.3" y="321.5" font-size="10.5" font-weight="800" fill="#5eead4">31.8K</text><rect x="1100" y="307" width="54" height="19" rx="5" fill="#042f2e" stroke="#14b8a6" stroke-width="1"/><text x="1127" y="320" text-anchor="middle" font-size="10.5" font-weight="800" fill="#5eead4">-67.3%</text><text x="632" y="356" font-size="11.5" font-weight="700" fill="#f1f5f9">Pi B4 Qwen4 · low (n=3)</text><text x="632" y="370" font-size="9.5" fill="#94a3b8">median peak · 9/9</text><rect x="804" y="344" width="47.0" height="12" rx="3" fill="#64748b"/><text x="857.0" y="353.5" font-size="10" font-weight="600" fill="#cbd5e1">17.8K</text><rect x="804" y="359" width="17.9" height="14" rx="3" fill="#14b8a6"/><text x="827.9" y="369.5" font-size="10.5" font-weight="800" fill="#5eead4">6.8K</text><rect x="1100" y="355" width="54" height="19" rx="5" fill="#042f2e" stroke="#14b8a6" stroke-width="1"/><text x="1127" y="368" text-anchor="middle" font-size="10.5" font-weight="800" fill="#5eead4">-62.0%</text>
+
+    <!-- Footer Disclosure -->
+    <text x="28" y="444" font-size="10.2" fill="#64748b">*Disclosure: B2 Qwen4 xhigh EOQ recheck scored 1/8 on 1st attempt (emitted tool_calls in single-shot harness) → 8/8 on retry (33.7K vs 98.9K, -65.9%). Headroom B2 low/xhigh ticks reflect master run (97.8K / 100.0K).</text>
+    <text x="1172" y="444" text-anchor="end" font-size="10.2" font-weight="600" fill="#475569">Apache-2.0 · 100% offline</text>
   </g>
 </svg>

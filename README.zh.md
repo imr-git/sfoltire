@@ -6,6 +6,12 @@
 
 基于 Rust + PostgreSQL 17（`pgvector`）的 100% 离线**上下文网关（Context Gateway）**、**四路混合 RAG** 与 **双时态真相账本 v2.1**。在单张消费级 GPU（如 RTX 3090 24 GB）上，当 KV 缓存上限（`106K–131K` tokens）本会触发 `HTTP 400 context_length_exceeded` 时，仍能让长时自主编码与多模态智能体会话稳定运行。
 
+**快速开始：** `docker compose up -d`（Linux/macOS）· `irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex`（Windows）— 然后打开 `http://localhost:8083`。
+
+<p align="center"><img src="docs/assets/benchmarks-hero.svg" alt="sfoltire v0.2.0：B5 溢出存活 8/8 vs 0/8 及 B2 峰值上下文缩减" width="900"></p>
+<p align="center"><img src="docs/assets/benchmarks-retrieval-counting.svg" alt="sfoltire v0.2.0：B6 检索递进至 R@5 1.000 及 OOLONG 精确计数 30/30 vs 0/30" width="900"></p>
+
+
 **零手动数据库配置：**
 - **Windows：** 一键安装脚本内置用户态便携版 **PostgreSQL 17 + 预编译 `pgvector`**（无需 Docker、无需管理员权限；由托盘程序像嵌入式数据库一样自动启停）。
 - **Linux / macOS：** 运行 `docker compose up -d`（自动拉起网关、PostgreSQL 17 + `pgvector` 以及轻量化多架构 `Harrier-OSS-0.6B` ONNX INT8 嵌入服务，权重仅约 373 MB，对比 `bge-m3` TEI 约 2.3 GB）。
@@ -31,7 +37,8 @@
 
 在 RTX 3090（24 GB）上使用 **Qwen4-35B-A3B**（TabbyAPI EXL3，`131,072` ctx）与 **Qwen3.8-27B**（`llama.cpp` Q4_K_M，`106,496` ctx）配合 `Harrier-0.6B`（`1024d` CPU）实测。以下数据均来自 `v0.2.0` 原始 JSON 验证输出。
 
-<p align="center"><img src="docs/assets/benchmarks-hero.svg" alt="sfoltire v0.2.0 基准结果：B5 溢出 8/8 vs 0/8，B2 峰值 29.8K-33.7K vs 96.7K-100.0K，B8 精确计数 30/30 vs 0/30" width="900"></p>
+<details>
+<summary><strong>完整基准表（全部套件）</strong></summary>
 
 | 套件 | Direct | Headroom `0.46.0` | **sfoltire `v0.2.0`** |
 | --- | --- | --- | --- |
@@ -47,9 +54,11 @@
 | **RULER** `cwe + fwe @ 32K`（`n=20`） | Qwen4 `99.5%`（`344.8s`）· Qwen3.8 `85.0%`（`1194.5s`） | — | **`99.5%`**（`23.6s`*）· **`85.0%`**（`1265.2s`，零损耗透传） |
 | **NoLiMa v2**（Qwen4 `216K > 131K` / Qwen3.8 `185K > 106K`） | `HTTP 400`（`cp B`） | — | **0 次 HTTP 400**（Qwen4：字面 `2/2`、NoLiMa `3/6`；Qwen3.8：字面 `1/2`、NoLiMa `0/6`） |
 
+</details>
+
 *\*如实披露：在 Qwen4 `RULER`（`99.5%` vs `99.5%`）与 `LongMemEval`（`3/5` vs `4/5`，正则启发式评估，1 例在 `max_tokens=500` 触发 `finish_reason: "length"`）中，`direct` 紧接在 `sfoltire` 之前运行并预热了 TabbyAPI 前缀缓存。在无工具执行闭环的合成单次 `B1/B2` 中，`xhigh` 偶发输出 `tool_calls` 而非最终代码（Qwen4 `B1 xhigh sfoltire` `0/8`；Qwen4 `B2 xhigh` 重测 EOQ 首次 `1/8` → 重试 `8/8`）；Qwen3.8 `B2 xhigh sfoltire` 提前停止（`0/8`，输出 `758` tokens），`low` 通过 `8/8`。详见 [`docs/index.html`](docs/index.html)。*
 
-### 👉 [**打开交互式基准报告**](https://jonidimo.github.io/sfoltire/) — 三语（`ES`/`EN`/`ZH`）、深色/浅色、无外部 CDN
+### 👉 [**打开交互式基准报告**](https://jonidimo.github.io/sfoltire/) — 四语（`ES`/`EN`/`ZH`）、深色/浅色、无外部 CDN
 
 ## `v0.2.0` 主要更新
 
@@ -106,12 +115,16 @@ docker compose up -d
 
 ## 与生态方案对比
 
-| 层级 | 示例 | 工作方式 | 关系 |
-| --- | --- | --- | --- |
-| CLI 输出过滤 | `RTK` | 在命令输出进入智能体前过滤 | 互补 |
-| MCP 插件 | `Context Mode`、`LeanCTX` | 智能体侧工具/钩子 | 不同层 |
-| 透明 HTTP 网关 | `Headroom` | 零插件 OpenAI 兼容代理 | 同一层 |
-| 透明 HTTP 网关 | **`sfoltire`** | 面向单卡本地 GPU：EOQ `EpochPolicy` + KV 前缀保留、多媒体挽救、四路 `DBSF` RAG、Truth Ledger `v2.1`、`/v1/messages`、`/v1/responses`、`/mcp` | — |
+各方案处于不同架构层；以下为事实对照，而非排名。
+
+| 工具 | 层级 / 架构 | 许可与定价 |
+| --- | --- | --- |
+| **sfoltire v0.2.0** | 透明 HTTP 上下文网关 + Streamable HTTP `/mcp` + PG17/`pgvector`/`tree-sitter` + Truth Ledger v2.1 + OOLONG 全局计数 | Apache-2.0 · 100% 离线 · 无限 token |
+| `Headroom` | 透明 HTTP 上下文代理（B1–B7 的直接实证对比对象） | Apache-2.0 |
+| `HOL Guard + CIGAR` (hol.org) | 商业智能体安全防火墙 + 带 Hedera 收据的云 API 压缩代理 | 闭源 / 免费增值（免费版上限 1M tokens/月） |
+| `LeanCTX` | Rust MCP 服务器（49 工具）+ shell hooks；智能体侧工具层，非透明 HTTP 代理 | Apache-2.0 |
+| `Context Mode` | TypeScript MCP 沙箱 + SQLite FTS5；智能体侧 MCP 层 | Elastic License 2.0（源码可用） |
+| `RTK` | Rust CLI stdout 过滤器；互补终端层，非 HTTP 代理 | Apache-2.0 |
 
 ## 坦诚的局限
 
@@ -135,4 +148,4 @@ sfoltire serve | migrate | doctor | init | integrate | index | watch | mcp | que
 
 ## 更多信息
 
-完整技术参考（HTTP 路由、环境变量、`integrate` 细节与基准表）请参见 [README.md](README.md)（英文）、[CHANGELOG.md](CHANGELOG.md) 以及三语[交互式报告](https://jonidimo.github.io/sfoltire/)。
+完整技术参考（HTTP 路由、环境变量、`integrate` 细节与基准表）请参见 [README.md](README.md)（英文）、[CHANGELOG.md](CHANGELOG.md) 以及四语[交互式报告](https://jonidimo.github.io/sfoltire/)。

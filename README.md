@@ -6,6 +6,12 @@
 
 A 100% offline Rust **Context Gateway**, **4-Leg Hybrid RAG**, and **Bi-Temporal Truth Ledger v2.1** built on PostgreSQL 17 (`pgvector`). It keeps long autonomous coding and multimodal agent sessions alive on a single consumer GPU (e.g. RTX 3090, 24 GB) where KV-cache limits (`106K–131K` tokens) otherwise crash with `HTTP 400 context_length_exceeded`.
 
+**Quickstart:** `docker compose up -d` (Linux/macOS) · `irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex` (Windows) — then open `http://localhost:8083`.
+
+<p align="center"><img src="docs/assets/benchmarks-hero.svg" alt="sfoltire v0.2.0: B5 overflow survival 8/8 vs 0/8 and B2 peak context reduction" width="900"></p>
+<p align="center"><img src="docs/assets/benchmarks-retrieval-counting.svg" alt="sfoltire v0.2.0: B6 retrieval progression to R@5 1.000 and OOLONG exact counting 30/30 vs 0/30" width="900"></p>
+
+
 **Zero manual DB setup:**
 - **Windows:** the 1-line installer bundles a user-space portable **PostgreSQL 17 + precompiled `pgvector`** (no Docker, no Administrator rights — auto-started and cleanly stopped by the tray app like an embedded DB).
 - **Linux / macOS:** run `docker compose up -d` (pulls the gateway, PostgreSQL 17 + `pgvector`, and the lightweight multi-arch `Harrier-OSS-0.6B` ONNX INT8 embedder, ~373 MB weights vs ~2.3 GB `bge-m3` TEI).
@@ -31,7 +37,8 @@ A 100% offline Rust **Context Gateway**, **4-Leg Hybrid RAG**, and **Bi-Temporal
 
 Measured on an RTX 3090 (24 GB) with **Qwen4-35B-A3B** (TabbyAPI EXL3, `131,072` ctx) and **Qwen3.8-27B** (`llama.cpp` Q4_K_M, `106,496` ctx) using `Harrier-0.6B` (`1024d` CPU). Every number below comes from verified raw JSON runs under `v0.2.0`.
 
-<p align="center"><img src="docs/assets/benchmarks-hero.svg" alt="sfoltire v0.2.0 headline benchmarks: B5 overflow 8/8 vs 0/8, B2 peak 29.8K-33.7K vs 96.7K-100.0K, B8 exact count 30/30 vs 0/30" width="900"></p>
+<details>
+<summary><strong>Full benchmark table (all suites)</strong></summary>
 
 | Suite | Direct | Headroom `0.46.0` | **sfoltire `v0.2.0`** |
 | --- | --- | --- | --- |
@@ -47,9 +54,11 @@ Measured on an RTX 3090 (24 GB) with **Qwen4-35B-A3B** (TabbyAPI EXL3, `131,072`
 | **RULER** `cwe + fwe @ 32K` (`n=20`) | Qwen4 `99.5%` (`344.8s`) · Qwen3.8 `85.0%` (`1194.5s`) | — | **`99.5%`** (`23.6s`*) · **`85.0%`** (`1265.2s`, exact zero-degradation passthrough) |
 | **NoLiMa v2** (`216K > 131K` Qwen4 / `185K > 106K` Qwen3.8) | `HTTP 400` (`cp B`) | — | **0 HTTP 400** (Qwen4: `2/2` literal, `3/6` NoLiMa; Qwen3.8: `1/2` literal, `0/6` NoLiMa) |
 
+</details>
+
 *\*Honest disclosures: In Qwen4 `RULER` (`99.5%` vs `99.5%`) and `LongMemEval` (`3/5` vs `4/5`, regex heuristic, 1 `finish_reason: "length"` at `max_tokens=500`), `direct` ran immediately before `sfoltire` and warmed TabbyAPI's prefix cache. On single-shot synthetic `B1/B2` without an executing tool loop, `xhigh` occasionally emitted `tool_calls` instead of final code (Qwen4 `B1 xhigh sfoltire` `0/8`; Qwen4 `B2 xhigh` EOQ recheck `1/8` first try → `8/8` retry); Qwen3.8 `B2 xhigh sfoltire` stopped early (`0/8`, `758` completion tokens) while `low` passed `8/8`. Full disclosures live in [`docs/index.html`](docs/index.html).*
 
-### 👉 [**Open the interactive benchmark dossier**](https://jonidimo.github.io/sfoltire/) — trilingual (`ES`/`EN`/`ZH`), dark/light, zero external CDNs
+### 👉 [**Open the interactive benchmark dossier**](https://jonidimo.github.io/sfoltire/) — quadrilingual (`ES`/`EN`/`PT`/`ZH`), dark/light, zero external CDNs
 
 ## What's New in `v0.2.0`
 
@@ -106,12 +115,16 @@ Open `http://localhost:8083` (Web UI) and point your coding agent at:
 
 ## How sfoltire Compares to the Ecosystem
 
-| Layer | Examples | How it works | Relationship |
-| --- | --- | --- | --- |
-| CLI output filter | `RTK` | Filters command stdout before it reaches the agent | Complementary |
-| MCP plugins | `Context Mode`, `LeanCTX` | Agent-side tools/hooks the agent must opt into | Different layer |
-| Transparent HTTP gateway | `Headroom` | Zero-plugin OpenAI-compatible proxy | Same layer |
-| Transparent HTTP gateway | **`sfoltire`** | Single-GPU optimized gateway: EOQ `EpochPolicy` + KV-prefix preservation, local media rescue, 4-leg `DBSF` RAG, Truth Ledger `v2.1`, `/v1/messages`, `/v1/responses`, `/mcp` | — |
+Each project sits at a different layer; this is a factual map, not a ranking.
+
+| Tool | Layer / Architecture | License & Pricing |
+| --- | --- | --- |
+| **sfoltire v0.2.0** | Transparent HTTP Context Gateway + Streamable HTTP `/mcp` + PG17/`pgvector`/`tree-sitter` + Truth Ledger v2.1 + OOLONG global counting | Apache-2.0 · 100% offline · unlimited tokens |
+| `Headroom` | Transparent HTTP context proxy (our direct empirical comparator in B1–B7) | Apache-2.0 |
+| `HOL Guard + CIGAR` (hol.org) | Commercial agent security firewall + cloud-API compression proxy with Hedera receipts | Closed / freemium (free tier capped at 1M tokens/month) |
+| `LeanCTX` | Rust MCP server (49 tools) + shell hook layer; agent-side tool layer, not a transparent HTTP proxy | Apache-2.0 |
+| `Context Mode` | TypeScript MCP sandbox + SQLite FTS5; agent-side MCP layer | Elastic License 2.0 (source-available) |
+| `RTK` | Rust CLI shell stdout filter; complementary terminal layer, not an HTTP proxy | Apache-2.0 |
 
 ## Honest Limitations
 
